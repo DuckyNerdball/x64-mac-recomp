@@ -163,7 +163,7 @@
       144
     ],
     "SSE4 / BIT": [
-      28,
+      29,
       29
     ],
     "ATOMIC / STR": [
@@ -171,7 +171,7 @@
       25
     ],
     "AVX / FMA": [
-      1,
+      36,
       36
     ],
     "DXBC SM4/5": [
@@ -183,8 +183,8 @@
     "libraries_pct": 100.0,
     "libraries_done": 916,
     "libraries_total": 916,
-    "isa_pct": 88.54,
-    "isa_done": 278,
+    "isa_pct": 100.0,
+    "isa_done": 314,
     "isa_total": 314,
     "dxbc_pct": 98.15,
     "dxbc_done": 53,

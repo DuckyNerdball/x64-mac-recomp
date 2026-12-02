@@ -52,7 +52,7 @@ Static **x86_64 -> C -> ARM64 macOS** recompiler targeting Windows PE32+ (Win64 
    - Lifts 8/16/32/64-bit GPRs (mandatory 32->64 zero-extension), `[rip + disp]`, `fs:`/`gs:` TLS/canary/TEB, PIC switch tables, `lock` atomics, `rep` string ops, 128-bit `imul`/`idiv`, and SSE/SSE2/SSE4.1/SSE4.2 (`pcmpistri`).
 3. **Runtime & Graphics Bridges (`runtime/`)**
    - Core: `cpu64.h`, `runtime64.c` (exact-VA `mmap`, O(1) dispatch, `rt_invoke64` + `rt_invoke_win64`, TLS + `%fs:0x28` canary + `%gs:0x30` Windows TEB/PEB, crash backtrace handler).
-   - Windows/Direct3D 11: `win64_abi.h`, `win32_64.c`, `win32_crt_extra.c` (`kernel32`/`ucrtbase`/`user32` -> SDL2), `dxbc_msl.c` (DXBC SM4/SM5 -> MSL translator), `d3d11_metal.m` (Windows x64 COM vtables -> native Apple Metal).
+   - Windows/Direct3D 11: `win64_abi.h`, `win32_64.c`, `win32_crt_extra.c` (`kernel32`/`ucrtbase`/`user32` + `.pdata` SEH -> SDL2), `win32_gdi.c` (CoreText/CoreGraphics GDI), `win32_audio.c` (XAudio2/WinMM -> SDL2), `win32_net.c` (Winsock/DNS), `win32_steam.c` (native `libsteam_api.dylib` bridge), `dxbc_msl.c` (DXBC SM4/SM5 -> MSL translator), `d3d11_metal.m` (Windows x64 COM vtables -> native Apple Metal).
    - Linux/Vulkan: `libc64.c`, `sdl2_64.c`, `tools/gen_vulkan64.py` + `vulkan64.c` (865+ Vulkan commands from Khronos `vk.xml` -> `libMoltenVK.dylib`).
 
 ## Requirements (macOS Apple Silicon)

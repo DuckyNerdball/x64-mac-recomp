@@ -63,6 +63,7 @@ typedef struct {
     uint32_t         width;
     uint32_t         height;
     uint32_t         mip_levels;
+    uint32_t         populated_mips;
     uint32_t         array_size;
     int              is_cube;
     uint32_t         dxgi_fmt;
@@ -119,6 +120,7 @@ typedef struct {
 typedef struct {
     ComBase             base;
     id<MTLSamplerState> mtl_sampler;
+    id<MTLSamplerState> mtl_sampler_nomip;
 } D3D11SamplerObj;
 
 typedef struct {
@@ -494,6 +496,7 @@ static D3D11Texture2DObj *create_tex2d_ex(D3D11DeviceObj *dev, uint32_t w, uint3
             : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead));
     id<MTLTexture> tex = [dev->mtl_dev newTextureWithDescriptor:td];
     if (!tex) return NULL;
+    uint32_t populated_mips = 0;
     if (init_arr_va && !is_depth) {
         uint32_t nslices = is_cube ? 6 : array_size;
         for (uint32_t sl = 0; sl < nslices; sl++) {
@@ -508,6 +511,7 @@ static D3D11Texture2DObj *create_tex2d_ex(D3D11DeviceObj *dev, uint32_t w, uint3
                 if (pitch < min_pitch) pitch = min_pitch;
                 [tex replaceRegion:MTLRegionMake2D(0, 0, mw, mh) mipmapLevel:m slice:sl
                          withBytes:(const void *)(uintptr_t)src_va bytesPerRow:pitch bytesPerImage:0];
+                if (m < 32) populated_mips |= (1U << m);
             }
         }
     }
@@ -519,6 +523,7 @@ static D3D11Texture2DObj *create_tex2d_ex(D3D11DeviceObj *dev, uint32_t w, uint3
     obj->width = w;
     obj->height = h;
     obj->mip_levels = mip_levels;
+    obj->populated_mips = populated_mips;
     obj->array_size = is_cube ? 6 : array_size;
     obj->is_cube = is_cube;
     obj->dxgi_fmt = dxgi_fmt;
@@ -796,21 +801,38 @@ static void dev_CreateSamplerState(CPU64 *c, void *ud) {
         if (desc_va) {
             uint32_t filt = R32(desc_va + 0);
             uint32_t au = R32(desc_va + 4), av = R32(desc_va + 8), aw = R32(desc_va + 12);
-            int point_min = ((filt & 0x10) == 0 && filt != 0x55 && filt != 0x15);
-            int point_mag = ((filt & 0x04) == 0 && filt != 0x55 && filt != 0x15);
+            uint32_t max_aniso = R32(desc_va + 20);
+            float min_lod = 0.0f, max_lod = 1000.0f;
+            memcpy(&min_lod, (const void *)(uintptr_t)(desc_va + 44), 4);
+            memcpy(&max_lod, (const void *)(uintptr_t)(desc_va + 48), 4);
+            if (!(min_lod >= 0.0f)) min_lod = 0.0f;
+            if (!(max_lod >= min_lod)) max_lod = min_lod;
+            int is_aniso  = (filt == 0x55 || filt == 0xd5 || filt == 0x155);
+            int point_min = (!is_aniso && (filt & 0x10) == 0);
+            int point_mag = (!is_aniso && (filt & 0x04) == 0);
+            int point_mip = (!is_aniso && (filt & 0x01) == 0);
             sd.minFilter = point_min ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
             sd.magFilter = point_mag ? MTLSamplerMinMagFilterNearest : MTLSamplerMinMagFilterLinear;
-            sd.mipFilter = MTLSamplerMipFilterNotMipmapped; /* shortcut: avoid sampling unpopulated mip levels; switch to linear once all subresource mips are tracked */
+            sd.mipFilter = point_mip ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
+            sd.maxAnisotropy = is_aniso ? (max_aniso < 1 ? 1 : (max_aniso > 16 ? 16 : max_aniso)) : 1;
+            sd.lodMinClamp = min_lod;
+            sd.lodMaxClamp = max_lod;
             sd.sAddressMode = d3d_to_mtl_addr(au);
             sd.tAddressMode = d3d_to_mtl_addr(av);
             sd.rAddressMode = d3d_to_mtl_addr(aw);
         } else {
             sd.minFilter = MTLSamplerMinMagFilterLinear;
             sd.magFilter = MTLSamplerMinMagFilterLinear;
+            sd.mipFilter = MTLSamplerMipFilterLinear;
             sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
             sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
         }
         smp->mtl_sampler = [dev->mtl_dev newSamplerStateWithDescriptor:sd];
+        sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+        sd.maxAnisotropy = 1;
+        sd.lodMinClamp = 0.0f;
+        sd.lodMaxClamp = 0.0f;
+        smp->mtl_sampler_nomip = [dev->mtl_dev newSamplerStateWithDescriptor:sd];
     }
     W64(out_va, (uint64_t)(uintptr_t)smp);
     c->rax = S_OK_HR;
@@ -1426,17 +1448,34 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             }
         }
         for (int i = 0; i < 16; i++) {
-            if (ctx->ps_srvs[i] && ctx->ps_srvs[i]->tex && ctx->ps_srvs[i]->tex->mtl_tex) {
-                [enc setFragmentTexture:ctx->ps_srvs[i]->tex->mtl_tex atIndex:(NSUInteger)i];
+            D3D11Texture2DObj *ptex = (ctx->ps_srvs[i] && ctx->ps_srvs[i]->tex) ? ctx->ps_srvs[i]->tex : NULL;
+            D3D11Texture2DObj *vtex = (ctx->vs_srvs[i] && ctx->vs_srvs[i]->tex) ? ctx->vs_srvs[i]->tex : NULL;
+            if (ptex && ptex->mtl_tex) {
+                [enc setFragmentTexture:ptex->mtl_tex atIndex:(NSUInteger)i];
             }
-            if (ctx->vs_srvs[i] && ctx->vs_srvs[i]->tex && ctx->vs_srvs[i]->tex->mtl_tex) {
-                [enc setVertexTexture:ctx->vs_srvs[i]->tex->mtl_tex atIndex:(NSUInteger)i];
+            if (vtex && vtex->mtl_tex) {
+                [enc setVertexTexture:vtex->mtl_tex atIndex:(NSUInteger)i];
             }
-            id<MTLSamplerState> psmp = (ctx->ps_samplers[i] && ctx->ps_samplers[i]->mtl_sampler)
-                ? ctx->ps_samplers[i]->mtl_sampler : ctx->dev->default_sampler;
+            uint32_t pneed = (ptex && ptex->mip_levels > 1)
+                ? (ptex->mip_levels >= 32 ? ~0U : ((1U << ptex->mip_levels) - 1U)) : 0;
+            int pmip_ok = (pneed != 0 && (ptex->populated_mips & pneed) == pneed);
+            id<MTLSamplerState> psmp = ctx->dev->default_sampler;
+            if (ctx->ps_samplers[i]) {
+                psmp = (pmip_ok && ctx->ps_samplers[i]->mtl_sampler)
+                    ? ctx->ps_samplers[i]->mtl_sampler
+                    : (ctx->ps_samplers[i]->mtl_sampler_nomip ? ctx->ps_samplers[i]->mtl_sampler_nomip : ctx->ps_samplers[i]->mtl_sampler);
+            }
             if (psmp) [enc setFragmentSamplerState:psmp atIndex:(NSUInteger)i];
-            id<MTLSamplerState> vsmp = (ctx->vs_samplers[i] && ctx->vs_samplers[i]->mtl_sampler)
-                ? ctx->vs_samplers[i]->mtl_sampler : ctx->dev->default_sampler;
+
+            uint32_t vneed = (vtex && vtex->mip_levels > 1)
+                ? (vtex->mip_levels >= 32 ? ~0U : ((1U << vtex->mip_levels) - 1U)) : 0;
+            int vmip_ok = (vneed != 0 && (vtex->populated_mips & vneed) == vneed);
+            id<MTLSamplerState> vsmp = ctx->dev->default_sampler;
+            if (ctx->vs_samplers[i]) {
+                vsmp = (vmip_ok && ctx->vs_samplers[i]->mtl_sampler)
+                    ? ctx->vs_samplers[i]->mtl_sampler
+                    : (ctx->vs_samplers[i]->mtl_sampler_nomip ? ctx->vs_samplers[i]->mtl_sampler_nomip : ctx->vs_samplers[i]->mtl_sampler);
+            }
             if (vsmp) [enc setVertexSamplerState:vsmp atIndex:(NSUInteger)i];
         }
 
@@ -1498,6 +1537,7 @@ static void ctx_GenerateMips(CPU64 *c, void *ud) {
         [blit generateMipmapsForTexture:srv->tex->mtl_tex];
         [blit endEncoding];
     }
+    srv->tex->populated_mips = (srv->tex->mip_levels >= 32) ? ~0U : ((1U << srv->tex->mip_levels) - 1U);
 }
 
 static void ctx_ResolveSubresource(CPU64 *c, void *ud) {
@@ -1525,6 +1565,7 @@ static void ctx_ResolveSubresource(CPU64 *c, void *ud) {
             destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
     }
+    if (dmip < 32) dt->populated_mips |= (1U << dmip);
 }
 
 static void ctx_Flush(CPU64 *c, void *ud) {
@@ -1545,11 +1586,18 @@ static void ctx_CopyResource(CPU64 *c, void *ud) {
             ctx_end_pass(ctx);
             id<MTLCommandBuffer> cb = ctx_ensure_cb(ctx);
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-            [blit copyFromTexture:st->mtl_tex sourceSlice:0 sourceLevel:0
-                     sourceOrigin:MTLOriginMake(0, 0, 0)
-                       sourceSize:MTLSizeMake(st->width, st->height, 1)
-                        toTexture:dt->mtl_tex destinationSlice:0 destinationLevel:0
-                destinationOrigin:MTLOriginMake(0, 0, 0)];
+            uint32_t nm = st->mip_levels < dt->mip_levels ? st->mip_levels : dt->mip_levels;
+            if (nm == 0) nm = 1;
+            for (uint32_t m = 0; m < nm; m++) {
+                uint32_t mw = st->width >> m; if (mw == 0) mw = 1;
+                uint32_t mh = st->height >> m; if (mh == 0) mh = 1;
+                [blit copyFromTexture:st->mtl_tex sourceSlice:0 sourceLevel:m
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(mw, mh, 1)
+                            toTexture:dt->mtl_tex destinationSlice:0 destinationLevel:m
+                    destinationOrigin:MTLOriginMake(0, 0, 0)];
+                if (m < 32) dt->populated_mips |= (1U << m);
+            }
             [blit endEncoding];
         }
     } else if (dst->kind == COM_BUFFER && src->kind == COM_BUFFER) {
@@ -1605,6 +1653,7 @@ static void ctx_CopySubresourceRegion(CPU64 *c, void *ud) {
                 destinationOrigin:MTLOriginMake(dst_x, dst_y, 0)];
             [blit endEncoding];
         }
+        if (dmip < 32) dt->populated_mips |= (1U << dmip);
     } else if (dst->kind == COM_BUFFER && src->kind == COM_BUFFER) {
         ctx_flush_gpu(ctx, 1);
         D3D11BufferObj *db = (D3D11BufferObj *)dst;
@@ -1693,6 +1742,7 @@ static void ctx_Unmap(CPU64 *c, void *ud) {
                 uint32_t mh = t->height >> mip; if (mh == 0) mh = 1;
                 [t->mtl_tex replaceRegion:MTLRegionMake2D(0, 0, mw, mh) mipmapLevel:mip
                                 withBytes:t->mapped_cpu bytesPerRow:t->mapped_pitch];
+                if (mip < 32) t->populated_mips |= (1U << mip);
             }
             free(t->mapped_cpu);
             t->mapped_cpu = NULL;
@@ -1741,6 +1791,7 @@ static void ctx_UpdateSubresource(CPU64 *c, void *ud) {
         uint32_t pitch = (src_pitch >= min_pitch) ? src_pitch : min_pitch;
         [t->mtl_tex replaceRegion:MTLRegionMake2D(x, y, rw, rh) mipmapLevel:mip slice:sl
                         withBytes:(const void *)(uintptr_t)src_va bytesPerRow:pitch bytesPerImage:0];
+        if (mip < 32) t->populated_mips |= (1U << mip);
     }
 }
 

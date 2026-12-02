@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -322,6 +323,17 @@ static void init_data_imports(char **argv, char **envp) {
     }
 }
 
+typedef struct {
+    void     *stack_base;
+    size_t    stack_size;
+    void     *tls_mem;
+    void     *teb;
+    void     *peb;
+    void     *pparams;
+    uint64_t *tls_arr;
+    size_t    tls_arr_len;
+} RTThreadAllocs;
+
 void rt_init_thread_cpu(CPU64 *c, size_t stack_size) {
     memset(c, 0, sizeof(*c));
     c->mxcsr = 0x1F80;
@@ -333,11 +345,17 @@ void rt_init_thread_cpu(CPU64 *c, size_t stack_size) {
     /* Leave 64 bytes of headroom and keep 16-byte alignment. */
     c->rsp = ((uint64_t)(uintptr_t)stk + stack_size - 64ULL) & ~15ULL;
 
+    RTThreadAllocs *ta = (RTThreadAllocs *)calloc(1, sizeof(RTThreadAllocs));
+    if (!ta) abort();
+    ta->stack_base = stk;
+    ta->stack_size = stack_size;
+
     /* Allocate Variant II TLS block: [static_tls_bytes][TCB (>= 0x100 bytes)]. */
     size_t tls_sz = (size_t)((g_rt_total_tls_size + 63ULL) & ~63ULL);
     size_t tcb_sz = 0x200;
     uint8_t *tls_mem = (uint8_t *)calloc(1, tls_sz + tcb_sz);
     if (!tls_mem) abort();
+    ta->tls_mem = tls_mem;
     uint8_t *tcb = tls_mem + tls_sz;
 
     if (!g_rt_is_win64) {
@@ -359,8 +377,14 @@ void rt_init_thread_cpu(CPU64 *c, size_t stack_size) {
         uint8_t *teb = (uint8_t *)calloc(1, 0x2000);
         uint8_t *peb = (uint8_t *)calloc(1, 0x1000);
         uint8_t *pparams = (uint8_t *)calloc(1, 0x400);
-        uint64_t *tls_arr = (uint64_t *)calloc(g_rt_module_count + 16, sizeof(uint64_t));
+        size_t tls_arr_len = g_rt_module_count + 16;
+        uint64_t *tls_arr = (uint64_t *)calloc(tls_arr_len, sizeof(uint64_t));
         if (!teb || !peb || !pparams || !tls_arr) abort();
+        ta->teb = teb;
+        ta->peb = peb;
+        ta->pparams = pparams;
+        ta->tls_arr = tls_arr;
+        ta->tls_arr_len = tls_arr_len;
         for (size_t i = 0; i < g_rt_module_count; i++) {
             const RTModuleSpec *m = &g_rt_modules[i];
             size_t bsz = (m->tls_memsz > 0) ? (size_t)m->tls_memsz : 64;
@@ -370,7 +394,8 @@ void rt_init_thread_cpu(CPU64 *c, size_t stack_size) {
                 memcpy(blk, (const void *)(uintptr_t)m->tls_vaddr, (size_t)m->tls_filesz);
             }
             size_t slot = (size_t)m->tls_tpoff;
-            if (slot < g_rt_module_count + 16) tls_arr[slot] = (uint64_t)(uintptr_t)blk;
+            if (slot < tls_arr_len) tls_arr[slot] = (uint64_t)(uintptr_t)blk;
+            else free(blk);
         }
         uint64_t teb_va = (uint64_t)(uintptr_t)teb;
         uint64_t peb_va = (uint64_t)(uintptr_t)peb;
@@ -385,12 +410,28 @@ void rt_init_thread_cpu(CPU64 *c, size_t stack_size) {
         W64(peb_va + 0x20, (uint64_t)(uintptr_t)pparams);  /* PEB.ProcessParameters */
         c->gs_base = teb_va;
     }
+    c->rt_thread_allocs = ta;
     g_tls_cpu = c;
 }
 
 void rt_destroy_thread_cpu(CPU64 *c) {
-    /* shortcut: thread stack/TLS are not munmap'd until thread teardown helper tracks base ptrs; add base ptrs when spawning many short-lived threads. */
-    (void)c;
+    if (!c) return;
+    if (g_tls_cpu == c) g_tls_cpu = NULL;
+    RTThreadAllocs *ta = (RTThreadAllocs *)c->rt_thread_allocs;
+    if (!ta) return;
+    c->rt_thread_allocs = NULL;
+    if (ta->tls_arr) {
+        for (size_t i = 0; i < ta->tls_arr_len; i++) {
+            if (ta->tls_arr[i]) free((void *)(uintptr_t)ta->tls_arr[i]);
+        }
+        free(ta->tls_arr);
+    }
+    free(ta->pparams);
+    free(ta->peb);
+    free(ta->teb);
+    free(ta->tls_mem);
+    if (ta->stack_base && ta->stack_size) munmap(ta->stack_base, ta->stack_size);
+    free(ta);
 }
 
 __attribute__((weak)) void rt_register_win32_64(void) {}
@@ -492,10 +533,314 @@ void rt_init(int argc, char **argv, char **envp) {
     }
 }
 
+/* ---- Compact x86_64 fallback interpreter for dynamic/unlifted thunks ---- */
+static int thunk_addr_readable(uint64_t addr) {
+    if (addr < 0x10000ULL) return 0;
+    vm_address_t raddr = (vm_address_t)addr;
+    vm_size_t rsize = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t obj = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info, &cnt, &obj);
+    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+    return kr == KERN_SUCCESS && addr >= (uint64_t)raddr &&
+           addr + 16ULL <= (uint64_t)raddr + (uint64_t)rsize &&
+           (info.protection & VM_PROT_READ);
+}
+
+static uint64_t *thunk_gpr(CPU64 *c, int idx) {
+    switch (idx & 15) {
+        case 0: return &c->rax;  case 1: return &c->rcx;
+        case 2: return &c->rdx;  case 3: return &c->rbx;
+        case 4: return &c->rsp;  case 5: return &c->rbp;
+        case 6: return &c->rsi;  case 7: return &c->rdi;
+        case 8: return &c->r8;   case 9: return &c->r9;
+        case 10: return &c->r10; case 11: return &c->r11;
+        case 12: return &c->r12; case 13: return &c->r13;
+        case 14: return &c->r14; default: return &c->r15;
+    }
+}
+
+static int thunk_cc(const CPU64 *c, uint8_t cc) {
+    switch (cc & 0xFU) {
+        case 0x0: return c->of;
+        case 0x1: return !c->of;
+        case 0x2: return c->cf;
+        case 0x3: return !c->cf;
+        case 0x4: return c->zf;
+        case 0x5: return !c->zf;
+        case 0x6: return c->cf || c->zf;
+        case 0x7: return !c->cf && !c->zf;
+        case 0x8: return c->sf;
+        case 0x9: return !c->sf;
+        case 0xA: return c->pf;
+        case 0xB: return !c->pf;
+        case 0xC: return c->sf != c->of;
+        case 0xD: return c->sf == c->of;
+        case 0xE: return c->zf || (c->sf != c->of);
+        default:  return !c->zf && (c->sf == c->of);
+    }
+}
+
+static uint64_t thunk_decode_rm(CPU64 *c, uint64_t pc_modrm, uint8_t rex, int imm_tail,
+                                int *out_len, int *out_reg, int *out_is_reg, int *out_rm_reg) {
+    uint8_t modrm = R8(pc_modrm);
+    uint8_t mod = modrm >> 6;
+    int reg = ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0);
+    int rm  = (modrm & 7) | ((rex & 1) ? 8 : 0);
+    int len = 1;
+    *out_reg = reg;
+    if (mod == 3) {
+        *out_is_reg = 1;
+        *out_rm_reg = rm;
+        *out_len = len;
+        return 0;
+    }
+    *out_is_reg = 0;
+    *out_rm_reg = 0;
+    uint64_t ea = 0;
+    if ((modrm & 7) == 4) { /* SIB */
+        uint8_t sib = R8(pc_modrm + (uint64_t)len);
+        len++;
+        int scale = 1 << (sib >> 6);
+        int idx = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
+        int base = (sib & 7) | ((rex & 1) ? 8 : 0);
+        if (idx != 4) ea += (*thunk_gpr(c, idx)) * (uint64_t)scale;
+        if (mod == 0 && (sib & 7) == 5) {
+            ea += (uint64_t)(int64_t)(int32_t)R32(pc_modrm + (uint64_t)len);
+            len += 4;
+        } else {
+            ea += *thunk_gpr(c, base);
+        }
+    } else if (mod == 0 && (modrm & 7) == 5) { /* RIP-relative */
+        int32_t disp = (int32_t)R32(pc_modrm + (uint64_t)len);
+        len += 4;
+        ea = pc_modrm + (uint64_t)len + (uint64_t)imm_tail + (uint64_t)(int64_t)disp;
+        *out_len = len;
+        return ea;
+    } else {
+        ea = *thunk_gpr(c, rm);
+    }
+    if (mod == 1) {
+        ea += (uint64_t)(int64_t)(int8_t)R8(pc_modrm + (uint64_t)len);
+        len += 1;
+    } else if (mod == 2) {
+        ea += (uint64_t)(int64_t)(int32_t)R32(pc_modrm + (uint64_t)len);
+        len += 4;
+    }
+    *out_len = len;
+    return ea;
+}
+
+static uint64_t thunk_read_rm(CPU64 *c, int is_reg, int rm_reg, uint64_t ea, int bits) {
+    if (is_reg) {
+        uint64_t v = *thunk_gpr(c, rm_reg);
+        return (bits == 64) ? v : (uint64_t)(uint32_t)v;
+    }
+    return (bits == 64) ? R64(ea) : (uint64_t)R32(ea);
+}
+
+static void thunk_write_rm(CPU64 *c, int is_reg, int rm_reg, uint64_t ea, uint64_t val, int bits) {
+    if (is_reg) {
+        uint64_t *gp = thunk_gpr(c, rm_reg);
+        *gp = (bits == 64) ? val : (uint64_t)(uint32_t)val;
+    } else if (bits == 64) {
+        W64(ea, val);
+    } else {
+        W32(ea, (uint32_t)val);
+    }
+}
+
+static uint64_t thunk_alu(CPU64 *c, int op, uint64_t a, uint64_t b, int bits, int *write_back) {
+    *write_back = 1;
+    switch (op & 7) {
+        case 0: return f_add(c, a, b, bits);
+        case 1: return f_logic(c, a | b, bits);
+        case 4: return f_logic(c, a & b, bits);
+        case 5: return f_sub(c, a, b, bits);
+        case 6: return f_logic(c, a ^ b, bits);
+        case 7: *write_back = 0; return f_sub(c, a, b, bits);
+        default: *write_back = 0; return a;
+    }
+}
+
+static int rt_try_exec_thunk(CPU64 *c, uint64_t target) {
+    if (!thunk_addr_readable(target)) return 0;
+    uint64_t pc = target;
+    for (int step = 0; step < 4096; step++) {
+        if (c->halted) return 1;
+        if (!thunk_addr_readable(pc)) return step > 0 ? 0 : 0;
+        /* Check ENDBR64 (F3 0F 1E FA) */
+        if (R32(pc) == 0xFA1E0FF3U) { pc += 4; continue; }
+        uint8_t rex = 0;
+        int pfx66 = 0;
+        uint64_t p = pc;
+        for (int k = 0; k < 4; k++) {
+            uint8_t b = R8(p);
+            if (b == 0x66) { pfx66 = 1; p++; }
+            else if (b == 0x2E || b == 0x3E || b == 0xF2 || b == 0xF3) { p++; }
+            else if (b >= 0x40 && b <= 0x4F) { rex = b; p++; break; }
+            else break;
+        }
+        (void)pfx66;
+        uint8_t op = R8(p++);
+        int bits = (rex & 8) ? 64 : 32;
+
+        if (op == 0x90) { pc = p; continue; } /* nop */
+        if (op == 0xC3) { c->rip = pop64(c); return 1; } /* ret */
+        if (op == 0xC2) { uint16_t imm = R16(p); c->rip = pop64(c); c->rsp += imm; return 1; }
+        if (op >= 0x50 && op <= 0x57) { /* push r64 */
+            int r = (op - 0x50) | ((rex & 1) ? 8 : 0);
+            push64(c, *thunk_gpr(c, r));
+            pc = p; continue;
+        }
+        if (op >= 0x58 && op <= 0x5F) { /* pop r64 */
+            int r = (op - 0x58) | ((rex & 1) ? 8 : 0);
+            *thunk_gpr(c, r) = pop64(c);
+            pc = p; continue;
+        }
+        if (op >= 0xB8 && op <= 0xBF) { /* mov r, imm32/imm64 */
+            int r = (op - 0xB8) | ((rex & 1) ? 8 : 0);
+            if (bits == 64) { *thunk_gpr(c, r) = R64(p); pc = p + 8; }
+            else            { *thunk_gpr(c, r) = (uint64_t)R32(p); pc = p + 4; }
+            continue;
+        }
+        if (op == 0xEB || op == 0xE9) { /* jmp rel8 / rel32 */
+            int64_t rel = (op == 0xEB) ? (int64_t)(int8_t)R8(p) : (int64_t)(int32_t)R32(p);
+            uint64_t dest = p + (op == 0xEB ? 1ULL : 4ULL) + (uint64_t)rel;
+            if (disp_lookup(dest)) { rt_tailcall(c, dest); return 1; }
+            pc = dest; continue;
+        }
+        if (op == 0xE8) { /* call rel32 */
+            int64_t rel = (int64_t)(int32_t)R32(p);
+            uint64_t next_pc = p + 4ULL;
+            uint64_t dest = next_pc + (uint64_t)rel;
+            push64(c, next_pc);
+            rt_call(c, dest);
+            pc = next_pc; continue;
+        }
+        if (op >= 0x70 && op <= 0x7F) { /* jcc rel8 */
+            int64_t rel = (int64_t)(int8_t)R8(p);
+            uint64_t next_pc = p + 1ULL;
+            if (thunk_cc(c, op)) {
+                uint64_t dest = next_pc + (uint64_t)rel;
+                if (disp_lookup(dest)) { rt_tailcall(c, dest); return 1; }
+                pc = dest;
+            } else {
+                pc = next_pc;
+            }
+            continue;
+        }
+        if (op == 0x0F) {
+            uint8_t op2 = R8(p++);
+            if (op2 == 0x1F) { /* multi-byte nop */
+                int mlen, reg, is_reg, rm_reg;
+                (void)thunk_decode_rm(c, p, rex, 0, &mlen, &reg, &is_reg, &rm_reg);
+                pc = p + (uint64_t)mlen; continue;
+            }
+            if (op2 >= 0x80 && op2 <= 0x8F) { /* jcc rel32 */
+                int64_t rel = (int64_t)(int32_t)R32(p);
+                uint64_t next_pc = p + 4ULL;
+                if (thunk_cc(c, op2)) {
+                    uint64_t dest = next_pc + (uint64_t)rel;
+                    if (disp_lookup(dest)) { rt_tailcall(c, dest); return 1; }
+                    pc = dest;
+                } else {
+                    pc = next_pc;
+                }
+                continue;
+            }
+            return 0;
+        }
+        if (op == 0x89 || op == 0x8B || op == 0x8D) { /* mov / lea */
+            int mlen, reg, is_reg, rm_reg;
+            uint64_t ea = thunk_decode_rm(c, p, rex, 0, &mlen, &reg, &is_reg, &rm_reg);
+            if (op == 0x89) {
+                uint64_t v = *thunk_gpr(c, reg);
+                thunk_write_rm(c, is_reg, rm_reg, ea, v, bits);
+            } else if (op == 0x8B) {
+                uint64_t v = thunk_read_rm(c, is_reg, rm_reg, ea, bits);
+                *thunk_gpr(c, reg) = (bits == 64) ? v : (uint64_t)(uint32_t)v;
+            } else {
+                if (is_reg) return 0;
+                *thunk_gpr(c, reg) = (bits == 64) ? ea : (uint64_t)(uint32_t)ea;
+            }
+            pc = p + (uint64_t)mlen; continue;
+        }
+        if (op == 0xC7) { /* mov r/m, imm32 */
+            int mlen, reg, is_reg, rm_reg;
+            uint64_t ea = thunk_decode_rm(c, p, rex, 4, &mlen, &reg, &is_reg, &rm_reg);
+            if ((reg & 7) != 0) return 0;
+            uint64_t imm = (uint64_t)(int64_t)(int32_t)R32(p + (uint64_t)mlen);
+            thunk_write_rm(c, is_reg, rm_reg, ea, imm, bits);
+            pc = p + (uint64_t)mlen + 4ULL; continue;
+        }
+        if (op == 0x81 || op == 0x83) { /* alu r/m, imm32/imm8 */
+            int imm_sz = (op == 0x83) ? 1 : 4;
+            int mlen, reg, is_reg, rm_reg;
+            uint64_t ea = thunk_decode_rm(c, p, rex, imm_sz, &mlen, &reg, &is_reg, &rm_reg);
+            uint64_t imm = (op == 0x83) ? (uint64_t)(int64_t)(int8_t)R8(p + (uint64_t)mlen)
+                                        : (uint64_t)(int64_t)(int32_t)R32(p + (uint64_t)mlen);
+            uint64_t a = thunk_read_rm(c, is_reg, rm_reg, ea, bits);
+            int wb = 0;
+            uint64_t r = thunk_alu(c, reg & 7, a, imm, bits, &wb);
+            if (wb) thunk_write_rm(c, is_reg, rm_reg, ea, r, bits);
+            pc = p + (uint64_t)mlen + (uint64_t)imm_sz; continue;
+        }
+        if (op == 0x01 || op == 0x03 || op == 0x09 || op == 0x0B ||
+            op == 0x21 || op == 0x23 || op == 0x29 || op == 0x2B ||
+            op == 0x31 || op == 0x33 || op == 0x39 || op == 0x3B || op == 0x85) {
+            int mlen, reg, is_reg, rm_reg;
+            uint64_t ea = thunk_decode_rm(c, p, rex, 0, &mlen, &reg, &is_reg, &rm_reg);
+            uint64_t rv = (bits == 64) ? *thunk_gpr(c, reg) : (uint64_t)(uint32_t)*thunk_gpr(c, reg);
+            uint64_t rmv = thunk_read_rm(c, is_reg, rm_reg, ea, bits);
+            if (op == 0x85) {
+                f_logic(c, rmv & rv, bits);
+            } else {
+                int alu_op = (op >> 3) & 7;
+                int to_reg = (op & 2) != 0;
+                int wb = 0;
+                uint64_t r = thunk_alu(c, alu_op, to_reg ? rv : rmv, to_reg ? rmv : rv, bits, &wb);
+                if (wb) {
+                    if (to_reg) *thunk_gpr(c, reg) = (bits == 64) ? r : (uint64_t)(uint32_t)r;
+                    else        thunk_write_rm(c, is_reg, rm_reg, ea, r, bits);
+                }
+            }
+            pc = p + (uint64_t)mlen; continue;
+        }
+        if (op == 0xFF) { /* call/jmp/push r/m64 */
+            int mlen, reg, is_reg, rm_reg;
+            uint64_t ea = thunk_decode_rm(c, p, rex, 0, &mlen, &reg, &is_reg, &rm_reg);
+            int sub = reg & 7;
+            uint64_t v = thunk_read_rm(c, is_reg, rm_reg, ea, 64);
+            uint64_t next_pc = p + (uint64_t)mlen;
+            if (sub == 4) { /* jmp r/m64 */
+                if (disp_lookup(v)) { rt_tailcall(c, v); return 1; }
+                pc = v; continue;
+            }
+            if (sub == 2) { /* call r/m64 */
+                push64(c, next_pc);
+                rt_call(c, v);
+                pc = next_pc; continue;
+            }
+            if (sub == 6) { /* push r/m64 */
+                push64(c, v);
+                pc = next_pc; continue;
+            }
+            return 0;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 void rt_call(CPU64 *c, uint64_t target) {
     if (c->halted) return;
     const DispatchSlot *s = disp_lookup(target);
     if (!s) {
+        if (rt_try_exec_thunk(c, target)) return;
         fprintf(stderr, "elf64-recomp: FATAL unmapped call target 0x%llx (rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rdi=0x%llx)\n",
                 (unsigned long long)target, (unsigned long long)c->rip, (unsigned long long)c->rsp,
                 (unsigned long long)c->rax, (unsigned long long)c->rcx, (unsigned long long)c->rdx, (unsigned long long)c->rdi);

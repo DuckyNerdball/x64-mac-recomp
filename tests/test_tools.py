@@ -112,6 +112,70 @@ class TestLift64(unittest.TestCase):
         self.assertIn("sigjmp_buf _sjb_0;", code)
         self.assertIn("rt_setjmp_save(c->rcx, &_sjb_0, c);", code)
 
+    def test_avx_fma_and_crc32(self):
+        for txt in (
+            "vzeroupper",
+            "vzeroall",
+            "vmovdqu ymm0, ymmword ptr [rdi]",
+            "vmovdqu ymmword ptr [rdi], ymm0",
+            "vmovaps ymm1, ymm2",
+            "vmovups xmm0, xmmword ptr [rsi]",
+            "vmovss xmm0, xmm1, xmm2",
+            "vmovsd xmm0, xmm1, xmm2",
+            "vaddps ymm0, ymm1, ymm2",
+            "vsubpd xmm0, xmm1, xmm2",
+            "vmulss xmm0, xmm1, dword ptr [rdi]",
+            "vdivsd xmm0, xmm1, xmm2",
+            "vpxor ymm0, ymm1, ymm2",
+            "vpand xmm0, xmm1, xmm2",
+            "vpor ymm0, ymm1, ymmword ptr [rdi]",
+            "vpshufd ymm0, ymm1, 0x1b",
+            "vinsertf128 ymm0, ymm1, xmm2, 0x1",
+            "vextractf128 xmm0, ymm1, 0x1",
+            "vbroadcastss ymm0, dword ptr [rdi]",
+            "vbroadcastsd ymm0, qword ptr [rdi]",
+            "vfmadd213ss xmm0, xmm1, xmm2",
+            "vfmadd231sd xmm0, xmm1, xmm2",
+            "vfmsub213ss xmm0, xmm1, xmm2",
+            "vfnmadd231sd xmm0, xmm1, xmm2",
+            "vfmadd213ps ymm0, ymm1, ymm2",
+            "vfmadd231pd ymm0, ymm1, ymm2",
+            "vcomiss xmm0, xmm1",
+            "vucomisd xmm0, xmm1",
+            "vcvtdq2pd ymm0, xmm1",
+            "vpmovmskb eax, ymm0",
+            "crc32 eax, dword ptr [rdi]",
+            "crc32 rax, rcx",
+        ):
+            pfx, mnem, ops = lift64.parse_insn_text(txt)
+            ins = lift64.Insn(0x1000, 4, txt, pfx, mnem, ops)
+            unimpl = []
+            code = lift64.lift_insn(ins, {0x1000}, False, unimpl)
+            self.assertEqual(unimpl, [], f"failed on {txt}")
+            self.assertTrue(len(code) > 0)
+
+    def test_dead_flag_elimination(self):
+        insns = [
+            lift64.Insn(0x1000, 3, "xor eax, eax", "", "xor", ["eax", "eax"]),
+            lift64.Insn(0x1003, 3, "add rax, rbx", "", "add", ["rax", "rbx"]),
+            lift64.Insn(0x1006, 3, "shl rax, 2", "", "shl", ["rax", "2"]),
+            lift64.Insn(0x1009, 3, "cmp rax, rcx", "", "cmp", ["rax", "rcx"]),
+            lift64.Insn(0x100c, 2, "je 0x1014", "", "je", ["0x1014"]),
+            lift64.Insn(0x100e, 3, "add rax, 1", "", "add", ["rax", "1"]),
+            lift64.Insn(0x1011, 3, "adc rdx, 0", "", "adc", ["rdx", "0"]),
+            lift64.Insn(0x1014, 1, "ret", "", "ret", []),
+        ]
+        dead = lift64.compute_dead_flags(insns)
+        # First three ALU ops are killed by cmp; cmp and add-before-adc stay live.
+        self.assertEqual(dead[:5], [True, True, True, False, False])
+        self.assertFalse(dead[5])
+        unimpl = []
+        code = lift64.emit_function_c(lift64.LiftedFunc(0x1000, "f", insns), unimpl)
+        self.assertEqual(unimpl, [])
+        self.assertNotIn("f_shl(", code)
+        self.assertIn("f_add(c, c->rax, 0x1ULL, 64)", code)
+        self.assertIn("f_adc(c, c->rdx, 0x0ULL, 64)", code)
+
 
 class TestGenVulkan64(unittest.TestCase):
     def test_vk_xml_parses_core_commands(self):

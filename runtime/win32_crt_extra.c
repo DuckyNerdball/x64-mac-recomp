@@ -2,9 +2,6 @@
 #include "win64_abi.h"
 #include <SDL.h>
 
-#include <CoreGraphics/CoreGraphics.h>
-#include <CoreText/CoreText.h>
-#include <arpa/inet.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -15,17 +12,13 @@
 #include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <math.h>
-#include <netdb.h>
-#include <netinet/in.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/resource.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysctl.h>
@@ -35,7 +28,7 @@
 #include <wctype.h>
 
 /* ---- Local UTF-16 helpers + Windows->POSIX path normalization ---- */
-static size_t w16_to_u8(const uint16_t *src, char *dst, size_t cap) {
+size_t win32_w16_to_u8(const uint16_t *src, char *dst, size_t cap) {
     size_t out = 0;
     if (!src) { if (cap) dst[0] = '\0'; return 0; }
     while (*src && out + 4 < cap) {
@@ -54,7 +47,7 @@ static size_t w16_to_u8(const uint16_t *src, char *dst, size_t cap) {
     return out;
 }
 
-static size_t u8_to_w16(const char *src, uint16_t *dst, size_t cap) {
+size_t win32_u8_to_w16(const char *src, uint16_t *dst, size_t cap) {
     size_t out = 0;
     if (!src) { if (cap) dst[0] = 0; return 0; }
     while (*src && out + 1 < cap) dst[out++] = (uint8_t)*src++;
@@ -73,7 +66,7 @@ static size_t posix_to_win_path(const char *px, char *out, size_t cap) {
     return j;
 }
 
-static void win_path_to_posix(const char *in, char *out, size_t cap) {
+void win32_path_to_posix(const char *in, char *out, size_t cap) {
     if (!in || cap == 0) { if (cap) out[0] = '\0'; return; }
     /* Strip optional \\?\ prefix or X: drive prefix */
     if (strncmp(in, "\\\\?\\", 4) == 0) in += 4;
@@ -84,6 +77,10 @@ static void win_path_to_posix(const char *in, char *out, size_t cap) {
     }
     out[j] = '\0';
 }
+
+#define w16_to_u8 win32_w16_to_u8
+#define u8_to_w16 win32_u8_to_w16
+#define win_path_to_posix win32_path_to_posix
 
 /* ---- Time & FILETIME (100ns ticks since 1601-01-01) ---- */
 static uint64_t unix_to_filetime(time_t sec, long nsec) {
@@ -461,9 +458,211 @@ static void w_SleepEx(CPU64 *c, void *ud) { (void)ud; usleep((useconds_t)c->rcx 
 static void w_SetUnhandledExceptionFilter(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
 static void w_UnhandledExceptionFilter(CPU64 *c, void *ud)    { (void)ud; c->rax = 0; }
 static void w_RtlCaptureStackBackTrace(CPU64 *c, void *ud)    { (void)ud; c->rax = 0; }
-static void w_RtlLookupFunctionEntry(CPU64 *c, void *ud)      { (void)ud; c->rax = 0; }
-static void w_RtlCaptureContext(CPU64 *c, void *ud)           { (void)ud; if (c->rcx) memset((void *)(uintptr_t)c->rcx, 0, 1232); }
-static void w_RtlPcToFileHeader(CPU64 *c, void *ud)           { (void)ud; if (c->rdx) W64(c->rdx, 0); c->rax = 0; }
+/* ---- Win64 .pdata / SEH / Vectored Exception Handlers ---- */
+static const RTModuleSpec *seh_find_module(uint64_t pc) {
+    for (size_t i = 0; i < g_rt_module_count; i++) {
+        uint64_t lo = g_rt_modules[i].map_addr;
+        uint64_t hi = lo + g_rt_modules[i].mem_size;
+        if (pc >= lo && pc < hi) return &g_rt_modules[i];
+    }
+    return NULL;
+}
+
+static uint64_t seh_lookup_pdata(uint64_t pc, uint64_t *out_base) {
+    const RTModuleSpec *m = seh_find_module(pc);
+    if (!m || m->mem_size < 0x100) {
+        if (out_base) *out_base = 0;
+        return 0;
+    }
+    uint64_t base = m->map_addr;
+    if (out_base) *out_base = base;
+    if (R16(base) != 0x5A4DU) return 0; /* "MZ" */
+    uint32_t pe = R32(base + 0x3C);
+    if ((uint64_t)pe + 0x108 > m->mem_size) return 0;
+    if (R32(base + pe) != 0x00004550U || R16(base + pe + 24) != 0x020BU) return 0;
+    /* PE32+ OptionalHeader DataDirectory[3] = Exception Table (.pdata) */
+    uint32_t pdata_rva = R32(base + pe + 24 + 112 + 3 * 8);
+    uint32_t pdata_sz  = R32(base + pe + 24 + 112 + 3 * 8 + 4);
+    if (!pdata_rva || pdata_sz < 12 || (uint64_t)pdata_rva + pdata_sz > m->mem_size) return 0;
+    uint32_t rva = (uint32_t)(pc - base);
+    size_t lo = 0, hi = pdata_sz / 12;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint64_t ent = base + pdata_rva + mid * 12ULL;
+        uint32_t beg = R32(ent + 0);
+        uint32_t end = R32(ent + 4);
+        if (rva < beg) hi = mid;
+        else if (rva >= end) lo = mid + 1;
+        else return ent;
+    }
+    return 0;
+}
+
+static void seh_capture_context(const CPU64 *c, uint64_t ctx_va) {
+    if (!ctx_va) return;
+    memset((void *)(uintptr_t)ctx_va, 0, 1232);
+    W32(ctx_va + 0x30, 0x0010001FU); /* CONTEXT_AMD64 | CONTEXT_FULL */
+    W32(ctx_va + 0x34, c->mxcsr);
+    uint32_t ef = 0x202U | (c->cf & 1U) | ((c->pf & 1U) << 2) | ((c->af & 1U) << 4)
+                | ((c->zf & 1U) << 6) | ((c->sf & 1U) << 7) | ((c->df & 1U) << 10) | ((c->of & 1U) << 11);
+    W32(ctx_va + 0x44, ef);
+    W64(ctx_va + 0x78, c->rax); W64(ctx_va + 0x80, c->rcx);
+    W64(ctx_va + 0x88, c->rdx); W64(ctx_va + 0x90, c->rbx);
+    W64(ctx_va + 0x98, c->rsp + 8ULL); W64(ctx_va + 0xA0, c->rbp);
+    W64(ctx_va + 0xA8, c->rsi); W64(ctx_va + 0xB0, c->rdi);
+    W64(ctx_va + 0xB8, c->r8);  W64(ctx_va + 0xC0, c->r9);
+    W64(ctx_va + 0xC8, c->r10); W64(ctx_va + 0xD0, c->r11);
+    W64(ctx_va + 0xD8, c->r12); W64(ctx_va + 0xE0, c->r13);
+    W64(ctx_va + 0xE8, c->r14); W64(ctx_va + 0xF0, c->r15);
+    W64(ctx_va + 0xF8, c->rsp ? R64(c->rsp) : c->rip);
+    for (int i = 0; i < 16; i++) W128(ctx_va + 0x1A0ULL + (uint64_t)i * 16ULL, c->xmm[i]);
+}
+
+static void w_RtlLookupFunctionEntry(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t base = 0;
+    uint64_t ent = seh_lookup_pdata(c->rcx, &base);
+    if (c->rdx) W64(c->rdx, base);
+    c->rax = ent;
+}
+
+static void w_RtlCaptureContext(CPU64 *c, void *ud) {
+    (void)ud;
+    seh_capture_context(c, c->rcx);
+}
+
+static void w_RtlPcToFileHeader(CPU64 *c, void *ud) {
+    (void)ud;
+    const RTModuleSpec *m = seh_find_module(c->rcx);
+    uint64_t base = m ? m->map_addr : 0;
+    if (c->rdx) W64(c->rdx, base);
+    c->rax = base;
+}
+
+static void w_RtlVirtualUnwind(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t handler_type = (uint32_t)c->rcx;
+    uint64_t image_base   = c->rdx;
+    uint64_t control_pc   = c->r8;
+    uint64_t fn_entry     = c->r9;
+    uint64_t ctx_va       = win64_arg_i(c, 4);
+    uint64_t p_hdata      = win64_arg_i(c, 5);
+    uint64_t p_est_frame  = win64_arg_i(c, 6);
+    if (!ctx_va || !fn_entry || !image_base) { c->rax = 0; return; }
+    uint32_t beg_rva = R32(fn_entry + 0);
+    uint32_t uw_rva  = R32(fn_entry + 8);
+    if (uw_rva & 1U) { /* chained RUNTIME_FUNCTION */
+        uint64_t ch = image_base + (uw_rva & ~1U);
+        beg_rva = R32(ch + 0);
+        uw_rva  = R32(ch + 8);
+    }
+    uint64_t uw = image_base + uw_rva;
+    uint8_t ver_flags = R8(uw + 0);
+    uint8_t flags = ver_flags >> 3;
+    uint8_t ncodes = R8(uw + 2);
+    uint8_t fpreg_off = R8(uw + 3);
+    uint8_t fpreg = fpreg_off & 0x0FU;
+    uint8_t fpoff = fpreg_off >> 4;
+    uint64_t rsp = R64(ctx_va + 0x98);
+    uint64_t est = fpreg ? (R64(ctx_va + 0x78ULL + (uint64_t)fpreg * 8ULL) - (uint64_t)fpoff * 16ULL) : rsp;
+    uint32_t prolog_off = (control_pc >= image_base + beg_rva) ? (uint32_t)(control_pc - (image_base + beg_rva)) : 0xFFFFU;
+    /* Walk UNWIND_CODE array (2 bytes each) */
+    for (uint32_t i = 0; i < ncodes; ) {
+        uint8_t coff = R8(uw + 4 + i * 2ULL);
+        uint8_t op_info = R8(uw + 4 + i * 2ULL + 1);
+        uint8_t op = op_info & 0x0FU;
+        uint8_t info = op_info >> 4;
+        uint32_t step = 1;
+        if (op == 1) step = (info == 0) ? 2 : 3;
+        else if (op == 4 || op == 8) step = 2;
+        else if (op == 5 || op == 9) step = 3;
+        if (coff <= prolog_off) {
+            if (op == 0) { /* UWOP_PUSH_NONVOL */
+                W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp));
+                rsp += 8;
+            } else if (op == 1) { /* UWOP_ALLOC_LARGE */
+                uint64_t sz = (info == 0) ? ((uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 8ULL)
+                                          : (uint64_t)R32(uw + 4 + (i + 1) * 2ULL);
+                rsp += sz;
+            } else if (op == 2) { /* UWOP_ALLOC_SMALL */
+                rsp += ((uint64_t)info + 1ULL) * 8ULL;
+            } else if (op == 3 && fpreg) { /* UWOP_SET_FPREG */
+                rsp = R64(ctx_va + 0x78ULL + (uint64_t)fpreg * 8ULL) - (uint64_t)fpoff * 16ULL;
+            } else if (op == 4) { /* UWOP_SAVE_NONVOL */
+                uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 8ULL;
+                W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
+            } else if (op == 5) { /* UWOP_SAVE_NONVOL_FAR */
+                uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
+                W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
+            } else if (op == 8) { /* UWOP_SAVE_XMM128 */
+                uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 16ULL;
+                W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
+            } else if (op == 9) { /* UWOP_SAVE_XMM128_FAR */
+                uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
+                W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
+            } else if (op == 10) { /* UWOP_PUSH_MACHFRAME */
+                rsp += info ? 48ULL : 40ULL;
+            }
+        }
+        i += step;
+    }
+    uint64_t ret_ip = R64(rsp);
+    W64(ctx_va + 0xF8, ret_ip);
+    W64(ctx_va + 0x98, rsp + 8ULL);
+    if (p_est_frame) W64(p_est_frame, est);
+    uint64_t handler_va = 0;
+    uint32_t aligned_codes = (ncodes + 1U) & ~1U;
+    uint64_t tail = uw + 4ULL + (uint64_t)aligned_codes * 2ULL;
+    if ((flags & handler_type) && (flags & 0x3U)) {
+        uint32_t hrva = R32(tail);
+        if (hrva) handler_va = image_base + hrva;
+        if (p_hdata) W64(p_hdata, tail + 4ULL);
+    } else if (p_hdata) {
+        W64(p_hdata, 0);
+    }
+    c->rax = handler_va;
+}
+
+#define MAX_VEH 32
+static uint64_t g_veh_list[MAX_VEH];
+static int      g_veh_count = 0;
+static pthread_mutex_t g_veh_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void w_AddVectoredExceptionHandler(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t first = (uint32_t)c->rcx;
+    uint64_t fn = c->rdx;
+    if (!fn) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_veh_mu);
+    if (g_veh_count < MAX_VEH) {
+        if (first && g_veh_count > 0) {
+            memmove(&g_veh_list[1], &g_veh_list[0], (size_t)g_veh_count * sizeof(uint64_t));
+            g_veh_list[0] = fn;
+        } else {
+            g_veh_list[g_veh_count] = fn;
+        }
+        g_veh_count++;
+    }
+    pthread_mutex_unlock(&g_veh_mu);
+    c->rax = fn;
+}
+
+static void w_RemoveVectoredExceptionHandler(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t h = c->rcx;
+    int removed = 0;
+    pthread_mutex_lock(&g_veh_mu);
+    for (int i = 0; i < g_veh_count; i++) {
+        if (g_veh_list[i] == h) {
+            memmove(&g_veh_list[i], &g_veh_list[i + 1], (size_t)(g_veh_count - 1 - i) * sizeof(uint64_t));
+            g_veh_count--;
+            removed = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_veh_mu);
+    c->rax = (uint64_t)removed;
+}
 static void w_TerminateProcess(CPU64 *c, void *ud) {
     (void)ud;
     if (getenv("ELF64_TRACE")) {
@@ -859,8 +1058,37 @@ static void w_CryptGenRandom(CPU64 *c, void *ud) {
 static void w_CryptReleaseContext(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
 static void w_RaiseException(CPU64 *c, void *ud) {
     (void)ud;
-    fprintf(stderr, "elf64-recomp: guest RaiseException code=0x%x flags=0x%x\n",
-            (uint32_t)c->rcx, (uint32_t)c->rdx);
+    uint32_t code = (uint32_t)c->rcx;
+    uint32_t flags = (uint32_t)c->rdx;
+    uint32_t nargs = (uint32_t)c->r8;
+    uint64_t args_va = c->r9;
+    /* MS_VC_EXCEPTION (SetThreadName) is informational — ignore silently. */
+    if (code == 0x406D1388U) return;
+    if (nargs > 15) nargs = 15;
+    uint8_t exc_rec[152];
+    uint8_t ctx_buf[1232];
+    memset(exc_rec, 0, sizeof(exc_rec));
+    W32((uint64_t)(uintptr_t)exc_rec + 0, code);
+    W32((uint64_t)(uintptr_t)exc_rec + 4, flags);
+    W64((uint64_t)(uintptr_t)exc_rec + 16, c->rsp ? R64(c->rsp) : c->rip);
+    W32((uint64_t)(uintptr_t)exc_rec + 24, nargs);
+    if (args_va && nargs) {
+        memcpy(exc_rec + 32, (const void *)(uintptr_t)args_va, (size_t)nargs * 8);
+    }
+    seh_capture_context(c, (uint64_t)(uintptr_t)ctx_buf);
+    uint64_t exc_ptrs[2] = { (uint64_t)(uintptr_t)exc_rec, (uint64_t)(uintptr_t)ctx_buf };
+
+    uint64_t vehs[MAX_VEH];
+    int nveh = 0;
+    pthread_mutex_lock(&g_veh_mu);
+    nveh = g_veh_count;
+    for (int i = 0; i < nveh; i++) vehs[i] = g_veh_list[i];
+    pthread_mutex_unlock(&g_veh_mu);
+    for (int i = 0; i < nveh; i++) {
+        int32_t disp = (int32_t)rt_invoke_win64(c, vehs[i], (uint64_t)(uintptr_t)exc_ptrs, 0, 0, 0, 0, 0);
+        if (disp == -1 /* EXCEPTION_CONTINUE_EXECUTION */) return;
+    }
+    fprintf(stderr, "elf64-recomp: guest RaiseException code=0x%x flags=0x%x\n", code, flags);
 }
 
 static void w_GetConsoleMode(CPU64 *c, void *ud) { (void)ud; if (c->rdx) W32(c->rdx, 7); c->rax = 1; }
@@ -1033,227 +1261,6 @@ static void w_BCryptGenRandom(CPU64 *c, void *ud) {
     (void)ud;
     if (c->rdx && c->r8) arc4random_buf((void *)(uintptr_t)c->rdx, (size_t)(uint32_t)c->r8);
     c->rax = 0; /* STATUS_SUCCESS */
-}
-static void w_SteamAPI_GetSteamInstallPath(CPU64 *c, void *ud) {
-    (void)ud;
-    static char path[1024];
-    if (!path[0]) {
-        const char *home = getenv("HOME");
-        snprintf(path, sizeof(path), "%s/Library/Application Support/Steam", home ? home : "");
-    }
-    c->rax = (uint64_t)(uintptr_t)path;
-}
-
-/* ---- Native macOS ARM64 libsteam_api.dylib bridge ---- */
-static void *g_steam_dl = NULL;
-static int   g_steam_dl_tried = 0;
-static uint64_t g_steam_ctx_gen = 1;
-static uint64_t g_steam_vt[128];
-static int      g_steam_vt_init = 0;
-
-typedef struct {
-    uint64_t *lpVtbl;
-    void     *real_obj;
-    char      ver[48];
-} SteamProxy;
-
-static SteamProxy *g_steam_proxies[64];
-static int g_steam_proxy_cnt = 0;
-static pthread_mutex_t g_steam_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static void *steam_dl(void) {
-    if (g_steam_dl_tried) return g_steam_dl;
-    g_steam_dl_tried = 1;
-    const char *env = getenv("ELF64_STEAM_DYLIB");
-    if (env && *env) g_steam_dl = dlopen(env, RTLD_LAZY | RTLD_LOCAL);
-    if (!g_steam_dl) {
-        const char *home = getenv("HOME");
-        if (home && *home) {
-            char p[1024];
-            snprintf(p, sizeof(p),
-                     "%s/Library/Application Support/Steam/Steam.AppBundle/Steam/Contents/MacOS/"
-                     "Frameworks/Steam Helper.app/Contents/MacOS/libsteam_api.dylib", home);
-            g_steam_dl = dlopen(p, RTLD_LAZY | RTLD_LOCAL);
-        }
-    }
-    return g_steam_dl;
-}
-
-static uint64_t steam_wrap_iface(void *real_obj, const char *ver);
-
-static int looks_like_steam_ver(uint64_t va) {
-    if (va < 0x100000ULL) return 0;
-    const char *s = (const char *)(uintptr_t)va;
-    return (strncmp(s, "Steam", 5) == 0 || strncmp(s, "STEAM", 5) == 0);
-}
-
-static void steam_noop_cb(void) {}
-
-static void steam_vt_trampoline(CPU64 *c, void *ud) {
-    size_t slot = (size_t)(uintptr_t)ud;
-    SteamProxy *px = (SteamProxy *)(uintptr_t)c->rcx;
-    if (!px || !px->real_obj) { c->rax = 0; return; }
-    int is_csteamid_sret =
-        ((strncasecmp(px->ver, "SteamUser", 9) == 0 && px->ver[9] >= '0' && px->ver[9] <= '9' && slot == 2) ||
-         (strncasecmp(px->ver, "SteamApps", 9) == 0 && slot == 17));
-    void **rvt = *(void ***)px->real_obj;
-    /* Itanium ABI puts 2 vtable slots (D1, D0) for virtual ~ISteamHTMLSurface(); MSVC puts 1. */
-    if (strncmp(px->ver, "STEAMHTMLSURFACE", 16) == 0) {
-        if (slot == 0) { c->rax = 0; return; }
-        slot += 1;
-    }
-    /* shortcut: return NULL from ISteamNetworkingSockets::CreateFakeUDPPort (slot 46) because it returns a native ARM64 ISteamNetworkingFakeUDPPort* whose messages contain native m_pfnRelease callbacks; wrap FakeUDPPort + SteamNetworkingMessage_t if Valve SDR FakeIP is needed. */
-    if (strncmp(px->ver, "SteamNetworkingSockets", 22) == 0 && slot == 46) {
-        c->rax = 0;
-        return;
-    }
-    typedef uint64_t (*Arm64Fn)(uint64_t, uint64_t, uint64_t, uint64_t,
-                                uint64_t, uint64_t, uint64_t, uint64_t);
-    Arm64Fn fn = (Arm64Fn)rvt[slot];
-    if (is_csteamid_sret) {
-        uint64_t id = fn((uint64_t)(uintptr_t)px->real_obj, c->r8, c->r9,
-                         win64_arg_i(c, 4), win64_arg_i(c, 5), win64_arg_i(c, 6), 0, 0);
-        if (c->rdx) W64(c->rdx, id);
-        c->rax = c->rdx;
-        return;
-    }
-    /* Never hand raw guest x86_64 callback pointers (e.g. SetDebugOutputFunction/SetWarningMessageHook) to native ARM64 steamclient.dylib. */
-    uint64_t a1 = rt_is_lifted_code(c->rdx) ? (uint64_t)(uintptr_t)steam_noop_cb : c->rdx;
-    uint64_t a2 = rt_is_lifted_code(c->r8)  ? (uint64_t)(uintptr_t)steam_noop_cb : c->r8;
-    uint64_t a3 = rt_is_lifted_code(c->r9)  ? (uint64_t)(uintptr_t)steam_noop_cb : c->r9;
-    uint64_t r = fn((uint64_t)(uintptr_t)px->real_obj, a1, a2, a3,
-                    win64_arg_i(c, 4), win64_arg_i(c, 5), win64_arg_i(c, 6), win64_arg_i(c, 7));
-    if (r && strncmp(px->ver, "SteamClient", 11) == 0) {
-        const char *subver = NULL;
-        if (looks_like_steam_ver(c->r9)) subver = (const char *)(uintptr_t)c->r9;
-        else if (looks_like_steam_ver(c->r8)) subver = (const char *)(uintptr_t)c->r8;
-        if (subver) r = steam_wrap_iface((void *)(uintptr_t)r, subver);
-    }
-    c->rax = r;
-}
-
-static uint64_t steam_wrap_iface(void *real_obj, const char *ver) {
-    if (!real_obj) return 0;
-    pthread_mutex_lock(&g_steam_mu);
-    if (!g_steam_vt_init) {
-        for (size_t i = 0; i < 128; i++) {
-            g_steam_vt[i] = rt_alloc_dynamic_thunk("ISteam::vcall", steam_vt_trampoline, (void *)(uintptr_t)i);
-        }
-        g_steam_vt_init = 1;
-    }
-    for (int i = 0; i < g_steam_proxy_cnt; i++) {
-        if (g_steam_proxies[i]->real_obj == real_obj) {
-            uint64_t res = (uint64_t)(uintptr_t)g_steam_proxies[i];
-            pthread_mutex_unlock(&g_steam_mu);
-            return res;
-        }
-    }
-    SteamProxy *px = (SteamProxy *)calloc(1, sizeof(SteamProxy));
-    px->lpVtbl = g_steam_vt;
-    px->real_obj = real_obj;
-    if (ver) snprintf(px->ver, sizeof(px->ver), "%s", ver);
-    if (g_steam_proxy_cnt < 64) g_steam_proxies[g_steam_proxy_cnt++] = px;
-    pthread_mutex_unlock(&g_steam_mu);
-    return (uint64_t)(uintptr_t)px;
-}
-
-static void ensure_steam_appid_env(void) {
-    if (getenv("SteamAppId") && getenv("SteamAppId")[0]) return;
-    const char *root = getenv("ELF64_WIN_ROOT");
-    char p[1024];
-    snprintf(p, sizeof(p), "%s/steam_appid.txt", (root && *root) ? root : ".");
-    FILE *f = fopen(p, "r");
-    if (!f) return;
-    char buf[32] = {0};
-    if (fgets(buf, sizeof(buf), f)) {
-        char *nl = strpbrk(buf, "\r\n \t");
-        if (nl) *nl = '\0';
-        if (buf[0]) { setenv("SteamAppId", buf, 0); setenv("SteamGameId", buf, 0); }
-    }
-    fclose(f);
-}
-
-static void w_SteamAPI_InitSafe(CPU64 *c, void *ud) {
-    (void)ud;
-    ensure_steam_appid_env();
-    void *dl = steam_dl();
-    if (!dl) { c->rax = 0; return; }
-    typedef bool (*Fn)(void);
-    Fn fn = (Fn)dlsym(dl, "SteamAPI_InitSafe");
-    bool ok = fn ? fn() : false;
-    if (ok) g_steam_ctx_gen++;
-    c->rax = ok ? 1 : 0;
-}
-static void w_SteamAPI_Shutdown(CPU64 *c, void *ud) {
-    (void)ud;
-    void *dl = steam_dl();
-    typedef void (*Fn)(void);
-    Fn fn = dl ? (Fn)dlsym(dl, "SteamAPI_Shutdown") : NULL;
-    if (fn) fn();
-    c->rax = 0;
-}
-static void w_SteamAPI_RunCallbacks(CPU64 *c, void *ud) {
-    (void)ud;
-    void *dl = steam_dl();
-    typedef void (*Fn)(void);
-    Fn fn = dl ? (Fn)dlsym(dl, "SteamAPI_RunCallbacks") : NULL;
-    if (fn) fn();
-    c->rax = 0;
-}
-static void w_SteamAPI_GetHSteamUser(CPU64 *c, void *ud) {
-    (void)ud;
-    void *dl = steam_dl();
-    typedef int32_t (*Fn)(void);
-    Fn fn = dl ? (Fn)dlsym(dl, "SteamAPI_GetHSteamUser") : NULL;
-    c->rax = fn ? (uint64_t)(uint32_t)fn() : 0;
-}
-static void w_SteamAPI_GetHSteamPipe(CPU64 *c, void *ud) {
-    (void)ud;
-    void *dl = steam_dl();
-    typedef int32_t (*Fn)(void);
-    Fn fn = dl ? (Fn)dlsym(dl, "SteamAPI_GetHSteamPipe") : NULL;
-    c->rax = fn ? (uint64_t)(uint32_t)fn() : 0;
-}
-static void w_SteamInternal_CreateInterface(CPU64 *c, void *ud) {
-    (void)ud;
-    void *dl = steam_dl();
-    const char *ver = (const char *)(uintptr_t)c->rcx;
-    typedef void *(*Fn)(const char *);
-    Fn fn = dl ? (Fn)dlsym(dl, "SteamInternal_CreateInterface") : NULL;
-    void *obj = (fn && ver) ? fn(ver) : NULL;
-    c->rax = steam_wrap_iface(obj, ver);
-}
-static void w_SteamInternal_FindOrCreateUserInterface(CPU64 *c, void *ud) {
-    (void)ud;
-    void *dl = steam_dl();
-    int32_t huser = (int32_t)c->rcx;
-    const char *ver = (const char *)(uintptr_t)c->rdx;
-    typedef void *(*Fn)(int32_t, const char *);
-    Fn fn = dl ? (Fn)dlsym(dl, "SteamInternal_FindOrCreateUserInterface") : NULL;
-    void *obj = (fn && ver) ? fn(huser, ver) : NULL;
-    c->rax = steam_wrap_iface(obj, ver);
-}
-static void w_SteamInternal_ContextInit(CPU64 *c, void *ud) {
-    (void)ud;
-    /* Steamworks ContextInitData: [0]=guest init_fn, [8]=counter, [16]=interface_ptr(s). */
-    uint64_t ctx = c->rcx;
-    if (!ctx) { c->rax = 0; return; }
-    uint64_t init_fn = R64(ctx);
-    uint64_t gen = R64(ctx + 8);
-    if (gen != g_steam_ctx_gen) {
-        W64(ctx + 8, g_steam_ctx_gen);
-        W64(ctx + 16, 0);
-        if (init_fn) {
-            uint64_t saved_rcx = c->rcx, saved_rsp = c->rsp;
-            c->rcx = ctx + 16;
-            c->rsp = (c->rsp - 48ULL) & ~15ULL;
-            push64(c, 0ULL);
-            rt_call(c, init_fn);
-            c->rsp = saved_rsp;
-            c->rcx = saved_rcx;
-        }
-    }
-    c->rax = ctx + 16;
 }
 static void w_CreateMutexA(CPU64 *c, void *ud)     { (void)ud; c->rax = 0x30001ULL; }
 static void w_ret_0(CPU64 *c, void *ud)  { (void)ud; c->rax = 0; }
@@ -1574,127 +1581,6 @@ static void w_GetWindowThreadProcessId(CPU64 *c, void *ud) {
     c->rax = pid;
 }
 
-/* ---- Winsock2 (ws2_32.dll) POSIX socket bridge ---- */
-static _Thread_local int g_wsa_err = 0;
-static void win_to_bsd_sa(const uint8_t *wsa, int len, struct sockaddr_storage *out) {
-    memset(out, 0, sizeof(*out));
-    if (!wsa || len < 2) return;
-    if (len > (int)sizeof(*out)) len = (int)sizeof(*out);
-    memcpy(out, wsa, (size_t)len);
-    uint16_t fam = (uint16_t)wsa[0] | ((uint16_t)wsa[1] << 8);
-    ((struct sockaddr *)out)->sa_len = (uint8_t)len;
-    ((struct sockaddr *)out)->sa_family = (sa_family_t)(fam == 23 ? AF_INET6 : fam);
-}
-static void bsd_to_win_sa(const struct sockaddr_storage *in, socklen_t len, uint8_t *wsa) {
-    if (!wsa || !len) return;
-    memcpy(wsa, in, (size_t)len);
-    sa_family_t fam = ((const struct sockaddr *)in)->sa_family;
-    uint16_t wfam = (fam == AF_INET6) ? 23 : (uint16_t)fam;
-    wsa[0] = (uint8_t)(wfam & 0xFF);
-    wsa[1] = (uint8_t)(wfam >> 8);
-}
-static int posix_to_wsa_err(int e) {
-    if (e == EAGAIN || e == EWOULDBLOCK) return 10035;
-    if (e == EINPROGRESS) return 10036;
-    if (e == EADDRINUSE) return 10048;
-    if (e == ECONNREFUSED) return 10061;
-    return 10000 + e;
-}
-static void w_wsa_socket(CPU64 *c, void *ud) {
-    (void)ud;
-    int af = ((int)c->rcx == 23) ? AF_INET6 : (int)c->rcx;
-    int fd = socket(af, (int)c->rdx, (int)c->r8);
-    if (fd < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
-    c->rax = (uint64_t)fd;
-}
-static void w_wsa_closesocket(CPU64 *c, void *ud) { (void)ud; c->rax = (close((int)c->rcx) == 0) ? 0 : (uint64_t)-1LL; }
-static void w_wsa_bind(CPU64 *c, void *ud) {
-    (void)ud;
-    struct sockaddr_storage ss;
-    int len = (int)c->r8;
-    win_to_bsd_sa((const uint8_t *)(uintptr_t)c->rdx, len, &ss);
-    int r = bind((int)c->rcx, (struct sockaddr *)&ss, (socklen_t)len);
-    if (r < 0) g_wsa_err = posix_to_wsa_err(errno);
-    c->rax = (uint64_t)(int64_t)r;
-}
-static void w_wsa_listen(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)listen((int)c->rcx, (int)c->rdx); }
-static void w_wsa_accept(CPU64 *c, void *ud) {
-    (void)ud;
-    struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
-    int fd = accept((int)c->rcx, c->rdx ? (struct sockaddr *)&ss : NULL, c->r8 ? &sl : NULL);
-    if (fd < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
-    if (c->rdx) bsd_to_win_sa(&ss, sl, (uint8_t *)(uintptr_t)c->rdx);
-    if (c->r8) W32(c->r8, (uint32_t)sl);
-    c->rax = (uint64_t)fd;
-}
-static void w_wsa_recv(CPU64 *c, void *ud) {
-    (void)ud;
-    ssize_t n = recv((int)c->rcx, (void *)(uintptr_t)c->rdx, (size_t)(int)c->r8, (int)c->r9);
-    if (n < 0) g_wsa_err = posix_to_wsa_err(errno);
-    c->rax = (uint64_t)(int64_t)n;
-}
-static void w_wsa_send(CPU64 *c, void *ud) {
-    (void)ud;
-    ssize_t n = send((int)c->rcx, (const void *)(uintptr_t)c->rdx, (size_t)(int)c->r8, (int)c->r9);
-    if (n < 0) g_wsa_err = posix_to_wsa_err(errno);
-    c->rax = (uint64_t)(int64_t)n;
-}
-static void w_wsa_recvfrom(CPU64 *c, void *ud) {
-    (void)ud;
-    struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
-    uint64_t from_p = win64_arg_i(c, 4), fromlen_p = win64_arg_i(c, 5);
-    ssize_t n = recvfrom((int)c->rcx, (void *)(uintptr_t)c->rdx, (size_t)(int)c->r8, (int)c->r9,
-                         from_p ? (struct sockaddr *)&ss : NULL, fromlen_p ? &sl : NULL);
-    if (n < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
-    if (from_p) bsd_to_win_sa(&ss, sl, (uint8_t *)(uintptr_t)from_p);
-    if (fromlen_p) W32(fromlen_p, (uint32_t)sl);
-    c->rax = (uint64_t)(int64_t)n;
-}
-static void w_wsa_sendto(CPU64 *c, void *ud) {
-    (void)ud;
-    struct sockaddr_storage ss;
-    uint64_t to_p = win64_arg_i(c, 4);
-    int tolen = (int)win64_arg_i(c, 5);
-    win_to_bsd_sa((const uint8_t *)(uintptr_t)to_p, tolen, &ss);
-    ssize_t n = sendto((int)c->rcx, (const void *)(uintptr_t)c->rdx, (size_t)(int)c->r8, (int)c->r9,
-                       to_p ? (struct sockaddr *)&ss : NULL, (socklen_t)tolen);
-    if (n < 0) g_wsa_err = posix_to_wsa_err(errno);
-    c->rax = (uint64_t)(int64_t)n;
-}
-static void w_wsa_setsockopt(CPU64 *c, void *ud) {
-    (void)ud;
-    int lvl = ((int)c->rdx == 0xFFFF) ? SOL_SOCKET : (int)c->rdx;
-    int opt = (int)c->r8;
-    if (lvl == SOL_SOCKET && opt == 0x0004) opt = SO_REUSEADDR;
-    else if (lvl == SOL_SOCKET && opt == 0x0020) opt = SO_BROADCAST;
-    else if (lvl == SOL_SOCKET && opt == 0x1001) opt = SO_SNDBUF;
-    else if (lvl == SOL_SOCKET && opt == 0x1002) opt = SO_RCVBUF;
-    int r = setsockopt((int)c->rcx, lvl, opt, (const void *)(uintptr_t)c->r9, (socklen_t)(int)win64_arg_i(c, 4));
-    c->rax = (uint64_t)(int64_t)r;
-}
-static void w_wsa_htons(CPU64 *c, void *ud)     { (void)ud; c->rax = htons((uint16_t)c->rcx); }
-static void w_wsa_ntohs(CPU64 *c, void *ud)     { (void)ud; c->rax = ntohs((uint16_t)c->rcx); }
-static void w_wsa_inet_addr(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx ? (uint32_t)inet_addr((const char *)(uintptr_t)c->rcx) : 0xFFFFFFFFU; }
-static void w_wsa_gethostname(CPU64 *c, void *ud) {
-    (void)ud;
-    c->rax = (c->rcx && gethostname((char *)(uintptr_t)c->rcx, (size_t)(int)c->rdx) == 0) ? 0 : (uint64_t)-1LL;
-}
-static void w_wsa_GetLastError(CPU64 *c, void *ud) { (void)ud; c->rax = (uint32_t)g_wsa_err; }
-static void w_wsa_inet_pton(CPU64 *c, void *ud) {
-    (void)ud;
-    int af = ((int)c->rcx == 23) ? AF_INET6 : (int)c->rcx;
-    c->rax = (uint64_t)(int64_t)inet_pton(af, (const char *)(uintptr_t)c->rdx, (void *)(uintptr_t)c->r8);
-}
-static void w_wsa_select(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
-static void w_wsa_getaddrinfo(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->r9) W64(c->r9, 0);
-    c->rax = 11001; /* WSAHOST_NOT_FOUND - shortcut: offline stub until multiplayer needed */
-}
-static void w_wsa_freeaddrinfo(CPU64 *c, void *ud) { (void)ud; (void)c; }
-
 /* ---- GlobalAlloc / GDI32 DIB+Font / WinMM / User32 / Shell32 / OLE32 ---- */
 typedef struct { void *ptr; size_t size; } GlobalSlot;
 static GlobalSlot g_globals[256];
@@ -1745,708 +1631,6 @@ static void w_GetLogicalDriveStringsA(CPU64 *c, void *ud) {
     char *dst = (char *)(uintptr_t)c->rdx;
     if (dst && cap >= 5) { memcpy(dst, "C:\\\0\0", 5); }
     c->rax = 4;
-}
-
-typedef struct { int w, h, bpp, top_down; size_t stride; void *bits; } GdiBmp;
-typedef struct {
-    CTFontRef ct;
-    int       height, ascent, descent, leading, ave_w, max_w, weight;
-} GdiFont;
-typedef struct {
-    int      in_use;
-    uint64_t hbmp;
-    uint64_t hfont;
-    uint32_t text_color;
-    uint32_t bk_color;
-    int      bk_mode;
-    uint32_t text_align;
-    int      cur_x, cur_y;
-} GdiDC;
-typedef struct {
-    char      family[128];
-    CGFontRef cg;
-} AddedFont;
-
-#define GDI_MAX_BMPS  2048
-#define GDI_MAX_DCS   2048
-#define GDI_MAX_FONTS 2048
-
-static GdiBmp    g_gdi_bmps[GDI_MAX_BMPS];
-static GdiFont   g_gdi_fonts[GDI_MAX_FONTS];
-static GdiDC     g_gdi_dcs[GDI_MAX_DCS];
-static AddedFont g_added_fonts[128];
-static int       g_added_font_cnt = 0;
-static pthread_mutex_t g_gdi_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static int gdi_strcasecmp_nospace(const char *a, const char *b) {
-    while (*a || *b) {
-        while (*a == ' ' || *a == '-' || *a == '_') a++;
-        while (*b == ' ' || *b == '-' || *b == '_') b++;
-        int ca = tolower((unsigned char)*a);
-        int cb = tolower((unsigned char)*b);
-        if (ca != cb) return ca - cb;
-        if (!*a) break;
-        a++; b++;
-    }
-    return 0;
-}
-
-static void gdi_register_cgfont(CGFontRef cg, const char *fallback_name) {
-    if (!cg) return;
-    CTFontRef tmp = CTFontCreateWithGraphicsFont(cg, 16.0, NULL, NULL);
-    char fam[128] = {0};
-    if (tmp) {
-        CFStringRef cfs = CTFontCopyFamilyName(tmp);
-        if (cfs) {
-            CFStringGetCString(cfs, fam, sizeof(fam), kCFStringEncodingUTF8);
-            CFRelease(cfs);
-        }
-        CFRelease(tmp);
-    }
-    if (!fam[0] && fallback_name) snprintf(fam, sizeof(fam), "%s", fallback_name);
-    pthread_mutex_lock(&g_gdi_mu);
-    if (g_added_font_cnt < 128) {
-        snprintf(g_added_fonts[g_added_font_cnt].family, sizeof(g_added_fonts[0].family), "%s", fam);
-        g_added_fonts[g_added_font_cnt].cg = CGFontRetain(cg);
-        g_added_font_cnt++;
-    }
-    pthread_mutex_unlock(&g_gdi_mu);
-}
-
-static void w_AddFontResourceA(CPU64 *c, void *ud) {
-    (void)ud;
-    if (!c->rcx) { c->rax = 0; return; }
-    char px[1024];
-    win_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
-    CGDataProviderRef prov = CGDataProviderCreateWithFilename(px);
-    if (!prov) { c->rax = 0; return; }
-    CGFontRef cg = CGFontCreateWithDataProvider(prov);
-    CGDataProviderRelease(prov);
-    if (!cg) { c->rax = 0; return; }
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)px, (CFIndex)strlen(px), false);
-    if (url) {
-        CTFontManagerRegisterFontsForURL(url, kCTFontManagerScopeProcess, NULL);
-        CFRelease(url);
-    }
-    const char *base = strrchr(px, '/');
-    gdi_register_cgfont(cg, base ? base + 1 : px);
-    CGFontRelease(cg);
-    c->rax = 1;
-}
-
-static void w_AddFontMemResourceEx(CPU64 *c, void *ud) {
-    (void)ud;
-    const void *data = (const void *)(uintptr_t)c->rcx;
-    uint32_t len = (uint32_t)c->rdx;
-    uint64_t p_num = c->r9;
-    if (!data || !len) { c->rax = 0; return; }
-    void *copy = malloc(len);
-    if (!copy) { c->rax = 0; return; }
-    memcpy(copy, data, len);
-    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, copy, len, NULL);
-    CGFontRef cg = prov ? CGFontCreateWithDataProvider(prov) : NULL;
-    if (prov) CGDataProviderRelease(prov);
-    if (cg) {
-        gdi_register_cgfont(cg, "MemFont");
-        CGFontRelease(cg);
-        if (p_num) W32(p_num, 1);
-        c->rax = 0x53001ULL;
-        return;
-    }
-    free(copy);
-    c->rax = 0;
-}
-
-static void w_EnumFontFamiliesExA(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t lf_va = c->rdx;
-    uint64_t proc = c->r8;
-    uint64_t lparam = c->r9;
-    if (!proc) { c->rax = 1; return; }
-    uint8_t *elf = (uint8_t *)calloc(1, 320);
-    uint8_t *ntm = (uint8_t *)calloc(1, 128);
-    if (lf_va) {
-        memcpy(elf, (const void *)(uintptr_t)lf_va, 60);
-        memcpy(elf + 60, (const void *)(uintptr_t)(lf_va + 28), 32);
-    }
-    W32((uint64_t)(uintptr_t)ntm + 0, 16);
-    W32((uint64_t)(uintptr_t)ntm + 4, 13);
-    W32((uint64_t)(uintptr_t)ntm + 8, 3);
-    W32((uint64_t)(uintptr_t)ntm + 20, 8);
-    W32((uint64_t)(uintptr_t)ntm + 24, 16);
-    W32((uint64_t)(uintptr_t)ntm + 28, 400);
-    uint64_t r = rt_invoke_win64(c, proc, (uint64_t)(uintptr_t)elf,
-                                 (uint64_t)(uintptr_t)ntm, 4 /* TRUETYPE_FONTTYPE */, lparam, 0, 0);
-    free(elf);
-    free(ntm);
-    c->rax = r;
-}
-
-static GdiDC *gdi_dc_get(uint64_t hdc) {
-    if (hdc >= 0x51000ULL && hdc < 0x51000ULL + GDI_MAX_DCS) {
-        GdiDC *dc = &g_gdi_dcs[hdc - 0x51000ULL];
-        if (dc->in_use) return dc;
-    }
-    return NULL;
-}
-static GdiBmp *gdi_bmp_get(uint64_t h) {
-    if (h >= 0x50000ULL && h < 0x50000ULL + GDI_MAX_BMPS) {
-        GdiBmp *b = &g_gdi_bmps[h - 0x50000ULL];
-        if (b->bits) return b;
-    }
-    return NULL;
-}
-static GdiFont *gdi_font_get(uint64_t h) {
-    if (h >= 0x52000ULL && h < 0x52000ULL + GDI_MAX_FONTS) {
-        GdiFont *f = &g_gdi_fonts[h - 0x52000ULL];
-        if (f->ct) return f;
-    }
-    return NULL;
-}
-
-static void w_CreateCompatibleDC(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    for (int i = 0; i < GDI_MAX_DCS; i++) {
-        if (!g_gdi_dcs[i].in_use) {
-            memset(&g_gdi_dcs[i], 0, sizeof(g_gdi_dcs[i]));
-            g_gdi_dcs[i].in_use = 1;
-            g_gdi_dcs[i].text_color = 0x00FFFFFFU;
-            g_gdi_dcs[i].bk_color = 0x00000000U;
-            pthread_mutex_unlock(&g_gdi_mu);
-            c->rax = 0x51000ULL + (uint64_t)i;
-            return;
-        }
-    }
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = 0;
-}
-
-static void w_DeleteDC(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rcx >= 0x51000ULL && c->rcx < 0x51000ULL + GDI_MAX_DCS) {
-        pthread_mutex_lock(&g_gdi_mu);
-        g_gdi_dcs[c->rcx - 0x51000ULL].in_use = 0;
-        pthread_mutex_unlock(&g_gdi_mu);
-    }
-    c->rax = 1;
-}
-
-static void w_CreateFontA(CPU64 *c, void *ud) {
-    (void)ud;
-    int32_t cHeight = (int32_t)c->rcx;
-    int32_t cWeight = (int32_t)win64_arg_i(c, 4);
-    uint32_t bItalic = (uint32_t)win64_arg_i(c, 5);
-    const char *face = (const char *)(uintptr_t)win64_arg_i(c, 13);
-    CGFloat pt = (cHeight < 0) ? (CGFloat)(-cHeight) : (cHeight > 0 ? (CGFloat)cHeight * 0.82 : 16.0);
-    if (pt < 4.0) pt = 4.0;
-
-    CTFontRef ct = NULL;
-    if (face && *face) {
-        pthread_mutex_lock(&g_gdi_mu);
-        for (int i = g_added_font_cnt - 1; i >= 0; i--) {
-            if (gdi_strcasecmp_nospace(g_added_fonts[i].family, face) == 0) {
-                ct = CTFontCreateWithGraphicsFont(g_added_fonts[i].cg, pt, NULL, NULL);
-                break;
-            }
-        }
-        pthread_mutex_unlock(&g_gdi_mu);
-        if (!ct) {
-            const char *mapped = face;
-            if (strcasecmp(face, "Tahoma") == 0 || strcasecmp(face, "Segoe UI") == 0 ||
-                strcasecmp(face, "MS Shell Dlg") == 0 || strcasecmp(face, "MS Sans Serif") == 0)
-                mapped = "Helvetica Neue";
-            CFStringRef cfs = CFStringCreateWithCString(NULL, mapped, kCFStringEncodingUTF8);
-            if (cfs) {
-                CTFontDescriptorRef desc = CTFontDescriptorCreateWithNameAndSize(cfs, pt);
-                CFRelease(cfs);
-                if (desc) {
-                    CTFontRef cand = CTFontCreateWithFontDescriptor(desc, pt, NULL);
-                    CFRelease(desc);
-                    if (cand) ct = cand;
-                }
-            }
-        }
-    }
-    if (!ct) ct = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, pt, NULL);
-    CTFontSymbolicTraits traits = 0;
-    if (cWeight >= 600) traits |= kCTFontBoldTrait;
-    if (bItalic) traits |= kCTFontItalicTrait;
-    if (traits && ct) {
-        CTFontRef styled = CTFontCreateCopyWithSymbolicTraits(ct, pt, NULL, traits, traits);
-        if (styled) { CFRelease(ct); ct = styled; }
-    }
-
-    int asc = (int)ceil(CTFontGetAscent(ct));
-    int des = (int)ceil(CTFontGetDescent(ct));
-    int lead = (int)ceil(CTFontGetLeading(ct));
-    if (asc < 1) asc = (int)ceil(pt * 0.8);
-    if (des < 1) des = (int)ceil(pt * 0.2);
-    int h = asc + des;
-    UniChar sample = 'x';
-    CGGlyph sg = 0;
-    CGSize sadv = { pt * 0.5, 0 };
-    if (CTFontGetGlyphsForCharacters(ct, &sample, &sg, 1))
-        CTFontGetAdvancesForGlyphs(ct, kCTFontOrientationHorizontal, &sg, &sadv, 1);
-
-    pthread_mutex_lock(&g_gdi_mu);
-    for (int i = 0; i < GDI_MAX_FONTS; i++) {
-        if (!g_gdi_fonts[i].ct) {
-            g_gdi_fonts[i].ct = ct;
-            g_gdi_fonts[i].height = h;
-            g_gdi_fonts[i].ascent = asc;
-            g_gdi_fonts[i].descent = des;
-            g_gdi_fonts[i].leading = lead;
-            g_gdi_fonts[i].ave_w = (int)ceil(sadv.width);
-            g_gdi_fonts[i].max_w = (int)ceil(pt * 1.25);
-            g_gdi_fonts[i].weight = cWeight ? cWeight : 400;
-            pthread_mutex_unlock(&g_gdi_mu);
-            c->rax = 0x52000ULL + (uint64_t)i;
-            return;
-        }
-    }
-    pthread_mutex_unlock(&g_gdi_mu);
-    CFRelease(ct);
-    c->rax = 0;
-}
-
-static void w_SelectObject(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    uint64_t h = c->rdx;
-    uint64_t prev = 1;
-    if (dc) {
-        if (h >= 0x50000ULL && h < 0x50000ULL + GDI_MAX_BMPS) { prev = dc->hbmp ? dc->hbmp : 1; dc->hbmp = h; }
-        else if (h >= 0x52000ULL && h < 0x52000ULL + GDI_MAX_FONTS) { prev = dc->hfont ? dc->hfont : 1; dc->hfont = h; }
-    }
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = prev;
-}
-
-static void w_SetTextColor(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    uint32_t prev = dc ? dc->text_color : 0x00FFFFFFU;
-    if (dc) dc->text_color = (uint32_t)c->rdx;
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = prev;
-}
-static void w_GetTextColor(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    c->rax = dc ? dc->text_color : 0x00FFFFFFU;
-    pthread_mutex_unlock(&g_gdi_mu);
-}
-static void w_SetBkColor(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    uint32_t prev = dc ? dc->bk_color : 0;
-    if (dc) dc->bk_color = (uint32_t)c->rdx;
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = prev;
-}
-static void w_GetBkColor(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    c->rax = dc ? dc->bk_color : 0;
-    pthread_mutex_unlock(&g_gdi_mu);
-}
-static void w_SetBkMode(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    int prev = dc ? dc->bk_mode : 1;
-    if (dc) dc->bk_mode = (int)c->rdx;
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = (uint64_t)(uint32_t)prev;
-}
-static void w_SetTextAlign(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    uint32_t prev = dc ? dc->text_align : 0;
-    if (dc) dc->text_align = (uint32_t)c->rdx;
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = prev;
-}
-static void w_MoveToEx(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    if (dc) {
-        if (c->r9) { W32(c->r9, (uint32_t)dc->cur_x); W32(c->r9 + 4, (uint32_t)dc->cur_y); }
-        dc->cur_x = (int32_t)c->rdx;
-        dc->cur_y = (int32_t)c->r8;
-    }
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = 1;
-}
-
-static void w_CreateDIBSection(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t bmi = c->rdx;
-    uint64_t ppv = c->r9;
-    int w = bmi ? (int32_t)R32(bmi + 4) : 16;
-    int raw_h = bmi ? (int32_t)R32(bmi + 8) : -16;
-    int top_down = (raw_h < 0);
-    int h = top_down ? -raw_h : raw_h;
-    if (w <= 0) w = 16;
-    if (h == 0) h = 16;
-    int bpp = bmi ? (int)R16(bmi + 14) : 32;
-    if (bpp < 8) bpp = 32;
-    size_t stride = (((size_t)w * (size_t)bpp + 31) / 32) * 4;
-    void *bits = calloc(1, stride * (size_t)h + 64);
-    if (ppv) W64(ppv, (uint64_t)(uintptr_t)bits);
-    pthread_mutex_lock(&g_gdi_mu);
-    for (int i = 0; i < GDI_MAX_BMPS; i++) {
-        if (!g_gdi_bmps[i].bits) {
-            g_gdi_bmps[i].w = w; g_gdi_bmps[i].h = h; g_gdi_bmps[i].bpp = bpp;
-            g_gdi_bmps[i].top_down = top_down; g_gdi_bmps[i].stride = stride; g_gdi_bmps[i].bits = bits;
-            pthread_mutex_unlock(&g_gdi_mu);
-            c->rax = 0x50000ULL + (uint64_t)i;
-            return;
-        }
-    }
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = 0x50FFFULL;
-}
-static void w_DeleteObject(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_gdi_mu);
-    if (c->rcx >= 0x50000ULL && c->rcx < 0x50000ULL + GDI_MAX_BMPS) {
-        size_t idx = (size_t)(c->rcx - 0x50000ULL);
-        free(g_gdi_bmps[idx].bits);
-        memset(&g_gdi_bmps[idx], 0, sizeof(g_gdi_bmps[idx]));
-    } else if (c->rcx >= 0x52000ULL && c->rcx < 0x52000ULL + GDI_MAX_FONTS) {
-        size_t idx = (size_t)(c->rcx - 0x52000ULL);
-        if (g_gdi_fonts[idx].ct) CFRelease(g_gdi_fonts[idx].ct);
-        memset(&g_gdi_fonts[idx], 0, sizeof(g_gdi_fonts[idx]));
-    }
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = 1;
-}
-static void w_GetObjectA(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t h = c->rcx;
-    int cb = (int)c->rdx;
-    uint64_t out = c->r8;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiBmp *b = gdi_bmp_get(h);
-    if (b && out && cb >= 32) {
-        memset((void *)(uintptr_t)out, 0, (size_t)cb);
-        W32(out + 4, (uint32_t)b->w);
-        W32(out + 8, (uint32_t)b->h);
-        W32(out + 12, (uint32_t)b->stride);
-        W16(out + 16, 1);
-        W16(out + 18, (uint16_t)b->bpp);
-        W64(out + 24, (uint64_t)(uintptr_t)b->bits);
-        pthread_mutex_unlock(&g_gdi_mu);
-        c->rax = 32;
-        return;
-    }
-    pthread_mutex_unlock(&g_gdi_mu);
-    c->rax = 0;
-}
-static void w_GetTextMetricsA(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t tm = c->rdx;
-    if (!tm) { c->rax = 0; return; }
-    memset((void *)(uintptr_t)tm, 0, 56);
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    GdiFont *f = dc ? gdi_font_get(dc->hfont) : NULL;
-    int h = f ? f->height : 16, asc = f ? f->ascent : 13, des = f ? f->descent : 3;
-    int lead = f ? f->leading : 0, ave = f ? f->ave_w : 8, maxw = f ? f->max_w : 16, wt = f ? f->weight : 400;
-    pthread_mutex_unlock(&g_gdi_mu);
-    W32(tm + 0, (uint32_t)h);
-    W32(tm + 4, (uint32_t)asc);
-    W32(tm + 8, (uint32_t)des);
-    W32(tm + 12, 0);
-    W32(tm + 16, (uint32_t)lead);
-    W32(tm + 20, (uint32_t)ave);
-    W32(tm + 24, (uint32_t)maxw);
-    W32(tm + 28, (uint32_t)wt);
-    W8(tm + 48, 32);
-    W8(tm + 49, 255);
-    W8(tm + 50, 32);
-    W8(tm + 51, 32);
-    c->rax = 1;
-}
-static void w_GetCharABCWidths(CPU64 *c, void *ud) {
-    (void)ud;
-    uint32_t first = (uint32_t)c->rdx, last = (uint32_t)c->r8;
-    uint64_t out = c->r9;
-    if (!out || last < first || (last - first) > 65536) { c->rax = 0; return; }
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    GdiFont *f = dc ? gdi_font_get(dc->hfont) : NULL;
-    CTFontRef ct = f ? (CTFontRef)CFRetain(f->ct) : NULL;
-    pthread_mutex_unlock(&g_gdi_mu);
-    for (uint32_t i = 0; i <= last - first; i++) {
-        uint32_t ch = first + i;
-        int32_t a = 0, b = 8, cc = 1;
-        if (ct) {
-            UniChar uc = (UniChar)ch;
-            CGGlyph g = 0;
-            if (CTFontGetGlyphsForCharacters(ct, &uc, &g, 1)) {
-                CGSize adv = {0, 0};
-                CGRect bb = CGRectZero;
-                CTFontGetAdvancesForGlyphs(ct, kCTFontOrientationHorizontal, &g, &adv, 1);
-                CTFontGetBoundingRectsForGlyphs(ct, kCTFontOrientationHorizontal, &g, &bb, 1);
-                int32_t adv_i = (int32_t)llround(adv.width);
-                if (bb.size.width > 0.001) {
-                    a = (int32_t)floor(bb.origin.x);
-                    b = (int32_t)ceil(bb.origin.x + bb.size.width) - a;
-                    if (b < 1) b = 1;
-                    cc = adv_i - a - b;
-                } else {
-                    a = 0; b = 0; cc = adv_i;
-                }
-            } else {
-                a = 0; b = 0; cc = (int32_t)ceil(CTFontGetSize(ct) * 0.35);
-            }
-        }
-        W32(out + i * 12ULL + 0, (uint32_t)a);
-        W32(out + i * 12ULL + 4, (uint32_t)b);
-        W32(out + i * 12ULL + 8, (uint32_t)cc);
-    }
-    if (ct) CFRelease(ct);
-    c->rax = 1;
-}
-static void w_GetTextExtentPoint32A(CPU64 *c, void *ud) {
-    (void)ud;
-    const char *s = (const char *)(uintptr_t)c->rdx;
-    int len = (int)c->r8;
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(c->rcx);
-    GdiFont *f = dc ? gdi_font_get(dc->hfont) : NULL;
-    CTFontRef ct = f ? (CTFontRef)CFRetain(f->ct) : NULL;
-    int fh = f ? f->height : 16;
-    pthread_mutex_unlock(&g_gdi_mu);
-    double w = 0;
-    if (ct && s && len > 0) {
-        for (int i = 0; i < len; i++) {
-            UniChar uc = (UniChar)(uint8_t)s[i];
-            CGGlyph g = 0;
-            if (CTFontGetGlyphsForCharacters(ct, &uc, &g, 1)) {
-                CGSize adv = {0, 0};
-                CTFontGetAdvancesForGlyphs(ct, kCTFontOrientationHorizontal, &g, &adv, 1);
-                w += adv.width;
-            }
-        }
-    } else if (len > 0) {
-        w = len * 8.0;
-    }
-    if (ct) CFRelease(ct);
-    if (c->r9) { W32(c->r9, (uint32_t)llround(w)); W32(c->r9 + 4, (uint32_t)fh); }
-    c->rax = 1;
-}
-static void gdi_ext_text_out(CPU64 *c, int is_wide) {
-    uint64_t hdc = c->rcx;
-    int32_t x = (int32_t)c->rdx;
-    int32_t y = (int32_t)c->r8;
-    uint32_t opts = (uint32_t)c->r9;
-    uint64_t rect_va = win64_arg_i(c, 4);
-    uint64_t str_va = win64_arg_i(c, 5);
-    int count = (int32_t)win64_arg_i(c, 6);
-
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(hdc);
-    GdiBmp *b = dc ? gdi_bmp_get(dc->hbmp) : NULL;
-    GdiFont *f = dc ? gdi_font_get(dc->hfont) : NULL;
-    if (!dc || !b || !b->bits || b->bpp != 32) {
-        pthread_mutex_unlock(&g_gdi_mu);
-        c->rax = 1;
-        return;
-    }
-    uint32_t ta = dc->text_align;
-    if (ta & 1) { x = dc->cur_x; y = dc->cur_y; }
-    uint32_t tc = dc->text_color, bc = dc->bk_color;
-    int bw = b->w, bh = b->h, td = b->top_down;
-    size_t stride = b->stride;
-    void *bits = b->bits;
-    CTFontRef ct = f ? (CTFontRef)CFRetain(f->ct) : NULL;
-    int asc = f ? f->ascent : 13;
-    pthread_mutex_unlock(&g_gdi_mu);
-
-    if ((opts & 2U) && rect_va) {
-        int32_t rl = (int32_t)R32(rect_va + 0), rt = (int32_t)R32(rect_va + 4);
-        int32_t rr = (int32_t)R32(rect_va + 8), rb = (int32_t)R32(rect_va + 12);
-        if (rl < 0) rl = 0; if (rt < 0) rt = 0;
-        if (rr > bw) rr = bw; if (rb > bh) rb = bh;
-        uint32_t bgra = 0xFF000000U | ((bc & 0xFFU) << 16) | (bc & 0xFF00U) | ((bc >> 16) & 0xFFU);
-        for (int py = rt; py < rb; py++) {
-            int row = td ? py : (bh - 1 - py);
-            uint32_t *dst = (uint32_t *)((uint8_t *)bits + (size_t)row * stride);
-            for (int px = rl; px < rr; px++) dst[px] = bgra;
-        }
-    }
-
-    if (ct && str_va && count > 0) {
-        if (count > 256) count = 256;
-        UniChar ucs[256];
-        CGGlyph glyphs[256];
-        for (int i = 0; i < count; i++) {
-            ucs[i] = is_wide ? R16(str_va + (uint64_t)i * 2) : (UniChar)R8(str_va + (uint64_t)i);
-        }
-        CTFontGetGlyphsForCharacters(ct, ucs, glyphs, count);
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-        CGContextRef ctx = CGBitmapContextCreate(bits, (size_t)bw, (size_t)bh, 8, stride, cs,
-                                                 kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-        CGColorSpaceRelease(cs);
-        if (ctx) {
-            if (!td) {
-                CGContextTranslateCTM(ctx, 0, (CGFloat)bh);
-                CGContextScaleCTM(ctx, 1.0, -1.0);
-            }
-            CGContextSetAllowsAntialiasing(ctx, true);
-            CGContextSetShouldAntialias(ctx, true);
-            CGContextSetAllowsFontSmoothing(ctx, false);
-            CGContextSetShouldSmoothFonts(ctx, false);
-            CGContextSetRGBFillColor(ctx, (CGFloat)(tc & 0xFFU) / 255.0,
-                                     (CGFloat)((tc >> 8) & 0xFFU) / 255.0,
-                                     (CGFloat)((tc >> 16) & 0xFFU) / 255.0, 1.0);
-            CGFloat pen_x = (CGFloat)x;
-            CGFloat base_y = (CGFloat)bh - (CGFloat)(y + asc);
-            for (int i = 0; i < count; i++) {
-                if (glyphs[i]) {
-                    CGPoint pt = CGPointMake(pen_x, base_y);
-                    CTFontDrawGlyphs(ct, &glyphs[i], &pt, 1, ctx);
-                }
-                CGSize adv = {0, 0};
-                CTFontGetAdvancesForGlyphs(ct, kCTFontOrientationHorizontal, &glyphs[i], &adv, 1);
-                pen_x += adv.width;
-            }
-            CGContextRelease(ctx);
-            if (ta & 1) {
-                pthread_mutex_lock(&g_gdi_mu);
-                GdiDC *dc2 = gdi_dc_get(hdc);
-                if (dc2) dc2->cur_x = (int32_t)llround(pen_x);
-                pthread_mutex_unlock(&g_gdi_mu);
-            }
-        }
-    }
-    if (ct) CFRelease(ct);
-    c->rax = 1;
-}
-static void w_ExtTextOutA(CPU64 *c, void *ud) { (void)ud; gdi_ext_text_out(c, 0); }
-static void w_ExtTextOutW(CPU64 *c, void *ud) { (void)ud; gdi_ext_text_out(c, 1); }
-
-static void w_GetGlyphOutlineA(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t hdc = c->rcx;
-    uint32_t uChar = (uint32_t)c->rdx;
-    uint32_t fuFormat = (uint32_t)c->r8;
-    uint64_t gm = c->r9;
-    uint32_t cb = (uint32_t)win64_arg_i(c, 4);
-    uint64_t buf = win64_arg_i(c, 5);
-
-    pthread_mutex_lock(&g_gdi_mu);
-    GdiDC *dc = gdi_dc_get(hdc);
-    GdiFont *f = dc ? gdi_font_get(dc->hfont) : NULL;
-    CTFontRef ct = f ? (CTFontRef)CFRetain(f->ct) : NULL;
-    pthread_mutex_unlock(&g_gdi_mu);
-
-    if (!ct) {
-        if (gm) {
-            memset((void *)(uintptr_t)gm, 0, 20);
-            W32(gm + 0, 8); W32(gm + 4, 14); W32(gm + 8, 0); W32(gm + 12, 13);
-            W16(gm + 16, 9); W16(gm + 18, 0);
-        }
-        uint32_t need = 8 * 14;
-        if (buf && cb >= need) memset((void *)(uintptr_t)buf, 0, need);
-        c->rax = need;
-        return;
-    }
-
-    UniChar uc = (UniChar)(uChar & 0xFFFFU);
-    CGGlyph g = 0;
-    CTFontGetGlyphsForCharacters(ct, &uc, &g, 1);
-    CGSize adv = {0, 0};
-    CGRect bb = CGRectZero;
-    if (g) {
-        CTFontGetAdvancesForGlyphs(ct, kCTFontOrientationHorizontal, &g, &adv, 1);
-        CTFontGetBoundingRectsForGlyphs(ct, kCTFontOrientationHorizontal, &g, &bb, 1);
-    }
-    int32_t gx = (bb.size.width > 0.001) ? (int32_t)floor(bb.origin.x) : 0;
-    int32_t gy = (bb.size.height > 0.001) ? (int32_t)ceil(bb.origin.y + bb.size.height) : 0;
-    int32_t bw = (bb.size.width > 0.001) ? (int32_t)ceil(bb.origin.x + bb.size.width) - gx : 0;
-    int32_t bh = (bb.size.height > 0.001) ? gy - (int32_t)floor(bb.origin.y) : 0;
-    if (bw < 0) bw = 0;
-    if (bh < 0) bh = 0;
-
-    if (gm) {
-        memset((void *)(uintptr_t)gm, 0, 20);
-        W32(gm + 0, (uint32_t)bw);
-        W32(gm + 4, (uint32_t)bh);
-        W32(gm + 8, (uint32_t)gx);
-        W32(gm + 12, (uint32_t)gy);
-        W16(gm + 16, (uint16_t)(int16_t)llround(adv.width));
-        W16(gm + 18, 0);
-    }
-
-    uint32_t fmt = fuFormat & 0x7FU;
-    if (fmt == 0 /* GGO_METRICS */ || bw == 0 || bh == 0) {
-        CFRelease(ct);
-        c->rax = 0;
-        return;
-    }
-    uint32_t pitch = (fmt == 1 /* GGO_BITMAP */) ? (uint32_t)(((bw + 31) / 32) * 4) : (uint32_t)((bw + 3) & ~3);
-    uint32_t need = pitch * (uint32_t)bh;
-    if (!buf || cb == 0) {
-        CFRelease(ct);
-        c->rax = need;
-        return;
-    }
-    if (cb < need) {
-        CFRelease(ct);
-        c->rax = 0xFFFFFFFFULL; /* GDI_ERROR */
-        return;
-    }
-
-    uint32_t gray_pitch = (uint32_t)((bw + 3) & ~3);
-    uint8_t *tmp = (uint8_t *)calloc((size_t)gray_pitch, (size_t)bh);
-    if (tmp) {
-        CGColorSpaceRef cs = CGColorSpaceCreateDeviceGray();
-        CGContextRef ctx = CGBitmapContextCreate(tmp, (size_t)bw, (size_t)bh, 8, gray_pitch, cs, kCGImageAlphaNone);
-        CGColorSpaceRelease(cs);
-        if (ctx) {
-            CGContextSetAllowsAntialiasing(ctx, fmt != 1);
-            CGContextSetShouldAntialias(ctx, fmt != 1);
-            CGContextSetAllowsFontSmoothing(ctx, false);
-            CGContextSetShouldSmoothFonts(ctx, false);
-            CGContextSetGrayFillColor(ctx, 1.0, 1.0);
-            CGPoint pt = CGPointMake((CGFloat)(-gx), (CGFloat)(bh - gy));
-            CTFontDrawGlyphs(ct, &g, &pt, 1, ctx);
-            CGContextRelease(ctx);
-        }
-        uint8_t *dst = (uint8_t *)(uintptr_t)buf;
-        memset(dst, 0, need);
-        if (fmt == 1) {
-            for (int y = 0; y < bh; y++) {
-                for (int x = 0; x < bw; x++) {
-                    if (tmp[(size_t)y * gray_pitch + (size_t)x] >= 128)
-                        dst[(size_t)y * pitch + (size_t)(x >> 3)] |= (uint8_t)(0x80U >> (x & 7));
-                }
-            }
-        } else {
-            uint32_t maxv = (fmt == 4) ? 4U : (fmt == 5) ? 16U : 64U;
-            for (int y = 0; y < bh; y++) {
-                for (int x = 0; x < bw; x++) {
-                    uint32_t v = tmp[(size_t)y * gray_pitch + (size_t)x];
-                    dst[(size_t)y * pitch + (size_t)x] = (uint8_t)((v * maxv + 127U) / 255U);
-                }
-            }
-        }
-        free(tmp);
-    }
-    CFRelease(ct);
-    c->rax = need;
 }
 
 static void w_RtlUnwindEx(CPU64 *c, void *ud) {
@@ -2523,506 +1707,6 @@ static void w_MapVirtualKey(CPU64 *c, void *ud) {
 }
 static void w_GetForegroundWindow(CPU64 *c, void *ud) { (void)ud; c->rax = win32_primary_hwnd(); }
 
-static SDL_AudioDeviceID g_sdl_audio_dev = 0;
-static void w_waveOutOpen(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rcx) W64(c->rcx, 0x60001ULL);
-    if (!g_sdl_audio_dev && !getenv("ELF64_HEADLESS") && c->r8) {
-        if (!SDL_WasInit(SDL_INIT_AUDIO)) SDL_InitSubSystem(SDL_INIT_AUDIO);
-        SDL_AudioSpec want;
-        SDL_zero(want);
-        uint16_t ch = R16(c->r8 + 2);
-        uint32_t hz = R32(c->r8 + 4);
-        uint16_t bits = R16(c->r8 + 14);
-        want.freq = (hz >= 8000 && hz <= 96000) ? (int)hz : 44100;
-        want.channels = (ch >= 1 && ch <= 2) ? (Uint8)ch : 2;
-        want.format = (bits == 8) ? AUDIO_U8 : AUDIO_S16LSB;
-        want.samples = 1024;
-        g_sdl_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
-        if (g_sdl_audio_dev) SDL_PauseAudioDevice(g_sdl_audio_dev, 0);
-    }
-    c->rax = 0; /* MMSYSERR_NOERROR */
-}
-static void w_waveOutPrepareHeader(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rdx) W32(c->rdx + 24, R32(c->rdx + 24) | 0x00000002U /* WHDR_PREPARED */);
-    c->rax = 0;
-}
-static void w_waveOutWrite(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rdx) {
-        if (g_sdl_audio_dev) {
-            uint64_t data_va = R64(c->rdx + 0);
-            uint32_t len     = R32(c->rdx + 8);
-            if (data_va && len > 0 && SDL_GetQueuedAudioSize(g_sdl_audio_dev) < 65536U) {
-                SDL_QueueAudio(g_sdl_audio_dev, (const void *)(uintptr_t)data_va, len);
-            }
-        }
-        W32(c->rdx + 24, R32(c->rdx + 24) | 0x00000001U /* WHDR_DONE */);
-    }
-    c->rax = 0;
-}
-static void w_waveOutGetPosition(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rdx) W32(c->rdx + 4, 0);
-    c->rax = 0;
-}
-
-/* ---- MMDeviceEnumerator + XAudio2 2.9 -> SDL2 Audio Bridge ---- */
-typedef struct { const uint64_t *lpVtbl; } AudioComObj;
-
-typedef struct {
-    const uint64_t *lpVtbl;
-    uint32_t        channels;
-    uint32_t        sample_rate;
-} XA2MasterVoice;
-
-typedef struct {
-    uint64_t end_byte;
-    uint64_t ctx_va;
-} XA2PendingBuf;
-
-typedef struct {
-    const uint64_t   *lpVtbl;
-    SDL_AudioDeviceID dev;
-    uint32_t          channels;
-    uint32_t          sample_rate;
-    uint32_t          bits;
-    int               is_float;
-    float             volume;
-    uint64_t          cb_va;
-    uint64_t          total_submitted;
-    uint64_t          samples_played;
-    XA2PendingBuf     pend[32];
-    int               pend_head;
-    int               pend_tail;
-    int               pend_count;
-} XA2SourceVoice;
-
-static uint64_t g_vt_mm_enum[8], g_vt_mm_coll[8], g_vt_mm_dev[8], g_vt_prop_store[8];
-static uint64_t g_vt_xa2[16], g_vt_xa2_27[16], g_vt_xa2_master[24], g_vt_xa2_27_master[24], g_vt_xa2_source[32];
-static int      g_audio_vt_ready = 0;
-static AudioComObj g_mm_enum_obj, g_mm_coll_obj, g_mm_dev_obj, g_prop_store_obj;
-static XA2SourceVoice *g_active_xa2_voice = NULL;
-static pthread_mutex_t g_xa2_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static uint64_t alloc_utf16_ascii(const char *s) {
-    size_t n = strlen(s);
-    uint16_t *w = (uint16_t *)calloc(n + 1, sizeof(uint16_t));
-    if (!w) return 0;
-    for (size_t i = 0; i < n; i++) w[i] = (uint8_t)s[i];
-    return (uint64_t)(uintptr_t)w;
-}
-
-static void ac_qi(CPU64 *c, void *ud)  { (void)ud; if (c->r8) W64(c->r8, c->rcx); c->rax = 0; }
-static void ac_add(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
-static void ac_rel(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
-static void ac_ok(CPU64 *c, void *ud)  { (void)ud; c->rax = 0; }
-static void ac_void(CPU64 *c, void *ud){ (void)ud; }
-
-static void mme_EnumAudioEndpoints(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->r9) W64(c->r9, (uint64_t)(uintptr_t)&g_mm_coll_obj);
-    c->rax = 0;
-}
-static void mme_GetDefaultAudioEndpoint(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->r9) W64(c->r9, (uint64_t)(uintptr_t)&g_mm_dev_obj);
-    c->rax = 0;
-}
-static void mme_GetDevice(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->r8) W64(c->r8, (uint64_t)(uintptr_t)&g_mm_dev_obj);
-    c->rax = 0;
-}
-static void mmc_GetCount(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rdx) W32(c->rdx, 1);
-    c->rax = 0;
-}
-static void mmc_Item(CPU64 *c, void *ud) {
-    (void)ud;
-    if ((uint32_t)c->rdx == 0 && c->r8) { W64(c->r8, (uint64_t)(uintptr_t)&g_mm_dev_obj); c->rax = 0; }
-    else c->rax = 0x80070057ULL;
-}
-static void mmd_Activate(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t ppv = win64_arg_i(c, 4);
-    if (ppv) W64(ppv, 0);
-    c->rax = 0x80004002ULL; /* E_NOINTERFACE */
-}
-static void mmd_OpenPropertyStore(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->r8) W64(c->r8, (uint64_t)(uintptr_t)&g_prop_store_obj);
-    c->rax = 0;
-}
-static void mmd_GetId(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rdx) W64(c->rdx, alloc_utf16_ascii("default"));
-    c->rax = 0;
-}
-static void mmd_GetState(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rdx) W32(c->rdx, 1); /* DEVICE_STATE_ACTIVE */
-    c->rax = 0;
-}
-static void ps_GetCount(CPU64 *c, void *ud) { (void)ud; if (c->rdx) W32(c->rdx, 1); c->rax = 0; }
-static void ps_GetValue(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->r8) {
-        memset((void *)(uintptr_t)c->r8, 0, 24);
-        W16(c->r8 + 0, 31 /* VT_LPWSTR */);
-        W64(c->r8 + 8, alloc_utf16_ascii("Apple Silicon Audio"));
-    }
-    c->rax = 0;
-}
-
-static void xa2_fire_buf_end(CPU64 *c, XA2SourceVoice *v, uint64_t ctx_va) {
-    if (!v || !v->cb_va) return;
-    uint64_t vt = R64(v->cb_va);
-    if (!vt) return;
-    uint64_t fn = R64(vt + 0x20); /* IXAudio2VoiceCallback::OnBufferEnd */
-    if (fn > 0x10000ULL) rt_invoke_win64(c, fn, v->cb_va, ctx_va, 0, 0, 0, 0);
-}
-
-static void xa2_drain_voice(CPU64 *c, XA2SourceVoice *v, int force_all) {
-    if (!v) return;
-    uint64_t done_ctx[32];
-    int n_done = 0;
-    pthread_mutex_lock(&g_xa2_mu);
-    if (v->pend_count > 0) {
-        uint32_t queued = v->dev ? SDL_GetQueuedAudioSize(v->dev) : 0;
-        uint64_t played = (v->total_submitted > queued) ? (v->total_submitted - queued) : 0;
-        while (v->pend_count > 0 && n_done < 32) {
-            XA2PendingBuf top = v->pend[v->pend_head];
-            /* Keep ~93ms (16 KiB) pre-buffered in CoreAudio to prevent underrun crackle. */
-            if (!force_all && v->dev && top.end_byte > played + 16384ULL) break;
-            v->pend_head = (v->pend_head + 1) & 31;
-            v->pend_count--;
-            done_ctx[n_done++] = top.ctx_va;
-        }
-    }
-    pthread_mutex_unlock(&g_xa2_mu);
-    for (int i = 0; i < n_done; i++) xa2_fire_buf_end(c, v, done_ctx[i]);
-}
-
-void win32_poll_audio_callbacks(CPU64 *c) {
-    XA2SourceVoice *v = g_active_xa2_voice;
-    if (v) xa2_drain_voice(c, v, 0);
-}
-
-static void xa2_CreateMasteringVoice(CPU64 *c, void *ud) {
-    int is_27 = (ud != NULL);
-    uint64_t pp = c->rdx;
-    uint32_t ch = (uint32_t)c->r8;
-    uint32_t hz = (uint32_t)c->r9;
-    XA2MasterVoice *mv = (XA2MasterVoice *)calloc(1, sizeof(XA2MasterVoice));
-    mv->lpVtbl = is_27 ? g_vt_xa2_27_master : g_vt_xa2_master;
-    mv->channels = ch ? ch : 2;
-    mv->sample_rate = hz ? hz : 44100;
-    if (pp) W64(pp, (uint64_t)(uintptr_t)mv);
-    c->rax = 0;
-}
-static void xa27_GetDeviceCount(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rdx) W32(c->rdx, 1);
-    c->rax = 0;
-}
-static void xa27_GetDeviceDetails(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t out = c->r8;
-    if (!out) { c->rax = 0x80070057ULL; return; }
-    memset((void *)(uintptr_t)out, 0, 0x430);
-    const char *id = "default";
-    const char *nm = "Apple Silicon Audio";
-    for (int i = 0; id[i]; i++) W16(out + (uint64_t)i * 2ULL, (uint8_t)id[i]);
-    for (int i = 0; nm[i]; i++) W16(out + 0x200ULL + (uint64_t)i * 2ULL, (uint8_t)nm[i]);
-    W32(out + 0x400, 0x0FU);   /* GlobalDefaultDevice */
-    W16(out + 0x404, 1);       /* WAVE_FORMAT_PCM */
-    W16(out + 0x406, 2);       /* nChannels = 2 */
-    W32(out + 0x408, 44100);   /* nSamplesPerSec */
-    W32(out + 0x40C, 176400);  /* nAvgBytesPerSec */
-    W16(out + 0x410, 4);       /* nBlockAlign */
-    W16(out + 0x412, 16);      /* wBitsPerSample */
-    c->rax = 0;
-}
-static void xa27m_GetVoiceDetails(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2MasterVoice *mv = (XA2MasterVoice *)(uintptr_t)c->rcx;
-    if (c->rdx && mv) {
-        W32(c->rdx + 0, 0);
-        W32(c->rdx + 4, mv->channels);
-        W32(c->rdx + 8, mv->sample_rate);
-    }
-}
-static void xa2_CreateSourceVoice(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t pp = c->rdx;
-    uint64_t wfx = c->r8;
-    uint64_t cb_va = win64_arg_i(c, 5);
-    XA2SourceVoice *sv = (XA2SourceVoice *)calloc(1, sizeof(XA2SourceVoice));
-    sv->lpVtbl = g_vt_xa2_source;
-    sv->volume = 1.0f;
-    sv->cb_va = cb_va;
-    uint16_t tag = wfx ? R16(wfx + 0) : 1;
-    uint16_t ch  = wfx ? R16(wfx + 2) : 2;
-    uint32_t hz  = wfx ? R32(wfx + 4) : 44100;
-    uint16_t bits = wfx ? R16(wfx + 14) : 16;
-    int is_flt = (tag == 3) || (tag == 0xFFFE && bits == 32 && wfx && R32(wfx + 24) == 3);
-    sv->channels = (ch >= 1 && ch <= 6) ? ch : 2;
-    sv->sample_rate = (hz >= 8000 && hz <= 96000) ? hz : 44100;
-    sv->bits = (bits == 8 || bits == 16 || bits == 32) ? bits : 16;
-    sv->is_float = is_flt;
-    if (!getenv("ELF64_HEADLESS")) {
-        if (!SDL_WasInit(SDL_INIT_AUDIO)) SDL_InitSubSystem(SDL_INIT_AUDIO);
-        SDL_AudioSpec want;
-        SDL_zero(want);
-        want.freq = (int)sv->sample_rate;
-        want.channels = (Uint8)sv->channels;
-        want.format = is_flt ? AUDIO_F32LSB : ((sv->bits == 8) ? AUDIO_U8 : AUDIO_S16LSB);
-        want.samples = 512;
-        sv->dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
-        if (getenv("ELF64_IO_LOG"))
-            fprintf(stderr, "[audio] XAudio2 CreateSourceVoice %uHz %uch %ubit flt=%d dev=%u cb=0x%llx\n",
-                    sv->sample_rate, sv->channels, sv->bits, is_flt, (unsigned)sv->dev, (unsigned long long)cb_va);
-    }
-    g_active_xa2_voice = sv;
-    if (pp) W64(pp, (uint64_t)(uintptr_t)sv);
-    c->rax = 0;
-}
-static void xa2_GetPerfData(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rdx) memset((void *)(uintptr_t)c->rdx, 0, 64);
-}
-static void xa2m_GetVoiceDetails(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2MasterVoice *mv = (XA2MasterVoice *)(uintptr_t)c->rcx;
-    if (c->rdx && mv) {
-        W32(c->rdx + 0, 0); W32(c->rdx + 4, 0);
-        W32(c->rdx + 8, mv->channels); W32(c->rdx + 12, mv->sample_rate);
-    }
-}
-static void xa2m_GetChannelMask(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rdx) W32(c->rdx, 3 /* SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT */);
-    c->rax = 0;
-}
-static void xa2s_GetVoiceDetails(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (c->rdx && sv) {
-        W32(c->rdx + 0, 0); W32(c->rdx + 4, 0);
-        W32(c->rdx + 8, sv->channels); W32(c->rdx + 12, sv->sample_rate);
-    }
-}
-static void xa2s_SetVolume(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (sv) { float v; memcpy(&v, &c->xmm[1], 4); sv->volume = v; }
-    c->rax = 0;
-}
-static void xa2s_GetVolume(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (c->rdx && sv) { uint32_t u; memcpy(&u, &sv->volume, 4); W32(c->rdx, u); }
-}
-static void xa2s_DestroyVoice(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (sv) {
-        if (sv->dev) { SDL_CloseAudioDevice(sv->dev); sv->dev = 0; }
-        if (g_active_xa2_voice == sv) g_active_xa2_voice = NULL;
-    }
-}
-static void xa2s_Start(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (sv && sv->dev) SDL_PauseAudioDevice(sv->dev, 0);
-    c->rax = 0;
-}
-static void xa2s_Stop(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (sv && sv->dev) SDL_PauseAudioDevice(sv->dev, 1);
-    c->rax = 0;
-}
-static void xa2s_SubmitSourceBuffer(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    uint64_t buf_va = c->rdx;
-    if (sv && buf_va) {
-        xa2_drain_voice(c, sv, 0);
-        uint32_t bytes  = R32(buf_va + 4);
-        uint64_t data   = R64(buf_va + 8);
-        uint64_t ctx_va = R64(buf_va + 40);
-        pthread_mutex_lock(&g_xa2_mu);
-        if (sv->dev && data && bytes > 0) {
-            if (!sv->is_float && sv->bits == 16 && sv->volume >= 0.0f && sv->volume < 0.999f) {
-                int16_t tmp[2048];
-                uint32_t n = bytes / 2;
-                const int16_t *src = (const int16_t *)(uintptr_t)data;
-                uint32_t pos = 0;
-                while (pos < n) {
-                    uint32_t chunk = (n - pos > 2048) ? 2048 : (n - pos);
-                    for (uint32_t i = 0; i < chunk; i++) tmp[i] = (int16_t)(src[pos + i] * sv->volume);
-                    SDL_QueueAudio(sv->dev, tmp, chunk * 2);
-                    pos += chunk;
-                }
-            } else {
-                SDL_QueueAudio(sv->dev, (const void *)(uintptr_t)data, bytes);
-            }
-            sv->total_submitted += bytes;
-        }
-        uint32_t bpf = (sv->channels ? sv->channels : 2) * ((sv->bits ? sv->bits : 16) / 8);
-        if (bpf) sv->samples_played += bytes / bpf;
-        if (sv->pend_count < 32) {
-            sv->pend[sv->pend_tail] = (XA2PendingBuf){ sv->total_submitted, ctx_va };
-            sv->pend_tail = (sv->pend_tail + 1) & 31;
-            sv->pend_count++;
-        }
-        int headless = (sv->dev == 0);
-        pthread_mutex_unlock(&g_xa2_mu);
-        xa2_drain_voice(c, sv, headless);
-    }
-    c->rax = 0;
-}
-static void xa2s_FlushSourceBuffers(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (sv) {
-        if (sv->dev) SDL_ClearQueuedAudio(sv->dev);
-        xa2_drain_voice(c, sv, 1);
-    }
-    c->rax = 0;
-}
-static void xa2s_GetState(CPU64 *c, void *ud) {
-    (void)ud;
-    XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (sv) xa2_drain_voice(c, sv, 0);
-    if (c->rdx && sv) {
-        W64(c->rdx + 0, 0);
-        W32(c->rdx + 8, (uint32_t)sv->pend_count);
-        W64(c->rdx + 16, sv->samples_played);
-    }
-}
-static void xa2s_GetFreqRatio(CPU64 *c, void *ud) { (void)ud; if (c->rdx) W32(c->rdx, 0x3F800000U); }
-
-static void init_audio_vtables(void) {
-    if (g_audio_vt_ready) return;
-    g_audio_vt_ready = 1;
-    uint64_t t_qi   = rt_alloc_dynamic_thunk("Audio::QI", ac_qi, NULL);
-    uint64_t t_add  = rt_alloc_dynamic_thunk("Audio::AddRef", ac_add, NULL);
-    uint64_t t_rel  = rt_alloc_dynamic_thunk("Audio::Release", ac_rel, NULL);
-    uint64_t t_ok   = rt_alloc_dynamic_thunk("Audio::OK", ac_ok, NULL);
-    uint64_t t_void = rt_alloc_dynamic_thunk("Audio::Void", ac_void, NULL);
-    for (int i = 0; i < 8; i++)  { g_vt_mm_enum[i] = t_ok; g_vt_mm_coll[i] = t_ok; g_vt_mm_dev[i] = t_ok; g_vt_prop_store[i] = t_ok; }
-    for (int i = 0; i < 16; i++) { g_vt_xa2[i] = t_ok; g_vt_xa2_27[i] = t_ok; }
-    for (int i = 0; i < 24; i++) { g_vt_xa2_master[i] = t_ok; g_vt_xa2_27_master[i] = t_ok; }
-    for (int i = 0; i < 32; i++) g_vt_xa2_source[i] = t_ok;
-    #define IUNK(vt) do { (vt)[0]=t_qi; (vt)[1]=t_add; (vt)[2]=t_rel; } while(0)
-    IUNK(g_vt_mm_enum); IUNK(g_vt_mm_coll); IUNK(g_vt_mm_dev); IUNK(g_vt_prop_store); IUNK(g_vt_xa2); IUNK(g_vt_xa2_27);
-    #undef IUNK
-    g_vt_mm_enum[3] = rt_alloc_dynamic_thunk("IMMDeviceEnumerator::EnumAudioEndpoints", mme_EnumAudioEndpoints, NULL);
-    g_vt_mm_enum[4] = rt_alloc_dynamic_thunk("IMMDeviceEnumerator::GetDefaultAudioEndpoint", mme_GetDefaultAudioEndpoint, NULL);
-    g_vt_mm_enum[5] = rt_alloc_dynamic_thunk("IMMDeviceEnumerator::GetDevice", mme_GetDevice, NULL);
-    g_vt_mm_coll[3] = rt_alloc_dynamic_thunk("IMMDeviceCollection::GetCount", mmc_GetCount, NULL);
-    g_vt_mm_coll[4] = rt_alloc_dynamic_thunk("IMMDeviceCollection::Item", mmc_Item, NULL);
-    g_vt_mm_dev[3]  = rt_alloc_dynamic_thunk("IMMDevice::Activate", mmd_Activate, NULL);
-    g_vt_mm_dev[4]  = rt_alloc_dynamic_thunk("IMMDevice::OpenPropertyStore", mmd_OpenPropertyStore, NULL);
-    g_vt_mm_dev[5]  = rt_alloc_dynamic_thunk("IMMDevice::GetId", mmd_GetId, NULL);
-    g_vt_mm_dev[6]  = rt_alloc_dynamic_thunk("IMMDevice::GetState", mmd_GetState, NULL);
-    g_vt_prop_store[3] = rt_alloc_dynamic_thunk("IPropertyStore::GetCount", ps_GetCount, NULL);
-    g_vt_prop_store[5] = rt_alloc_dynamic_thunk("IPropertyStore::GetValue", ps_GetValue, NULL);
-    g_mm_enum_obj.lpVtbl = g_vt_mm_enum; g_mm_coll_obj.lpVtbl = g_vt_mm_coll;
-    g_mm_dev_obj.lpVtbl  = g_vt_mm_dev;  g_prop_store_obj.lpVtbl = g_vt_prop_store;
-
-    g_vt_xa2[4]  = t_void;
-    g_vt_xa2[5]  = rt_alloc_dynamic_thunk("IXAudio2::CreateSourceVoice", xa2_CreateSourceVoice, NULL);
-    g_vt_xa2[7]  = rt_alloc_dynamic_thunk("IXAudio2::CreateMasteringVoice", xa2_CreateMasteringVoice, NULL);
-    g_vt_xa2[9]  = t_void;
-    g_vt_xa2[11] = rt_alloc_dynamic_thunk("IXAudio2::GetPerformanceData", xa2_GetPerfData, NULL);
-    g_vt_xa2[12] = t_void;
-
-    g_vt_xa2_27[3]  = rt_alloc_dynamic_thunk("IXAudio2_27::GetDeviceCount", xa27_GetDeviceCount, NULL);
-    g_vt_xa2_27[4]  = rt_alloc_dynamic_thunk("IXAudio2_27::GetDeviceDetails", xa27_GetDeviceDetails, NULL);
-    g_vt_xa2_27[7]  = t_void;
-    g_vt_xa2_27[8]  = g_vt_xa2[5];
-    g_vt_xa2_27[10] = rt_alloc_dynamic_thunk("IXAudio2_27::CreateMasteringVoice", xa2_CreateMasteringVoice, (void *)1);
-    g_vt_xa2_27[12] = t_void;
-    g_vt_xa2_27[14] = g_vt_xa2[11];
-    g_vt_xa2_27[15] = t_void;
-
-    g_vt_xa2_master[0]  = rt_alloc_dynamic_thunk("IXAudio2MasteringVoice::GetVoiceDetails", xa2m_GetVoiceDetails, NULL);
-    g_vt_xa2_master[18] = t_void;
-    g_vt_xa2_master[19] = rt_alloc_dynamic_thunk("IXAudio2MasteringVoice::GetChannelMask", xa2m_GetChannelMask, NULL);
-
-    g_vt_xa2_27_master[0]  = rt_alloc_dynamic_thunk("IXAudio2MasteringVoice27::GetVoiceDetails", xa27m_GetVoiceDetails, NULL);
-    g_vt_xa2_27_master[18] = t_void;
-
-    g_vt_xa2_source[0]  = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::GetVoiceDetails", xa2s_GetVoiceDetails, NULL);
-    g_vt_xa2_source[12] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::SetVolume", xa2s_SetVolume, NULL);
-    g_vt_xa2_source[13] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::GetVolume", xa2s_GetVolume, NULL);
-    g_vt_xa2_source[18] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::DestroyVoice", xa2s_DestroyVoice, NULL);
-    g_vt_xa2_source[19] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::Start", xa2s_Start, NULL);
-    g_vt_xa2_source[20] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::Stop", xa2s_Stop, NULL);
-    g_vt_xa2_source[21] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::SubmitSourceBuffer", xa2s_SubmitSourceBuffer, NULL);
-    g_vt_xa2_source[22] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::FlushSourceBuffers", xa2s_FlushSourceBuffers, NULL);
-    g_vt_xa2_source[25] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::GetState", xa2s_GetState, NULL);
-    g_vt_xa2_source[27] = rt_alloc_dynamic_thunk("IXAudio2SourceVoice::GetFrequencyRatio", xa2s_GetFreqRatio, NULL);
-}
-
-static void w_XAudio2Create(CPU64 *c, void *ud) {
-    (void)ud;
-    init_audio_vtables();
-    AudioComObj *xa = (AudioComObj *)calloc(1, sizeof(AudioComObj));
-    xa->lpVtbl = g_vt_xa2;
-    if (c->rcx) W64(c->rcx, (uint64_t)(uintptr_t)xa);
-    if (getenv("ELF64_IO_LOG")) fprintf(stderr, "[audio] XAudio2Create -> %p\n", (void *)xa);
-    c->rax = 0;
-}
-
-static void w_PropVariantClear(CPU64 *c, void *ud) {
-    (void)ud;
-    if (c->rcx) {
-        if (R16(c->rcx) == 31 /* VT_LPWSTR */) {
-            uint64_t p = R64(c->rcx + 8);
-            if (p) free((void *)(uintptr_t)p);
-        }
-        memset((void *)(uintptr_t)c->rcx, 0, 24);
-    }
-    c->rax = 0;
-}
-
-static void w_CoCreateInstance(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t clsid_va = c->rcx;
-    uint64_t ppv = win64_arg_i(c, 4);
-    /* CLSID_MMDeviceEnumerator = {BCDE0395-E52F-467C-8E3D-C4579291692E} */
-    static const uint8_t k_mmdev[16] = {
-        0x95,0x03,0xDE,0xBC, 0x2F,0xE5, 0x7C,0x46, 0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E
-    };
-    /* CLSID_XAudio2 (2.7) = {5A508685-A254-4FBA-9B82-9A24B00306AF} */
-    static const uint8_t k_xa2_27[16] = {
-        0x85,0x86,0x50,0x5A, 0x54,0xA2, 0xBA,0x4F, 0x9B,0x82,0x9A,0x24,0xB0,0x03,0x06,0xAF
-    };
-    if (clsid_va && memcmp((const void *)(uintptr_t)clsid_va, k_mmdev, 16) == 0) {
-        init_audio_vtables();
-        if (ppv) W64(ppv, (uint64_t)(uintptr_t)&g_mm_enum_obj);
-        c->rax = 0; /* S_OK */
-        return;
-    }
-    if (clsid_va && memcmp((const void *)(uintptr_t)clsid_va, k_xa2_27, 16) == 0) {
-        init_audio_vtables();
-        AudioComObj *xa = (AudioComObj *)calloc(1, sizeof(AudioComObj));
-        xa->lpVtbl = g_vt_xa2_27;
-        if (ppv) W64(ppv, (uint64_t)(uintptr_t)xa);
-        if (getenv("ELF64_IO_LOG")) fprintf(stderr, "[audio] CoCreateInstance(CLSID_XAudio2_27) -> %p\n", (void *)xa);
-        c->rax = 0; /* S_OK */
-        return;
-    }
-    if (ppv) W64(ppv, 0);
-    c->rax = 0x80004002ULL; /* E_NOINTERFACE */
-}
 static void w_CoTaskMemAlloc(CPU64 *c, void *ud) {
     (void)ud;
     c->rax = (uint64_t)(uintptr_t)malloc(c->rcx ? (size_t)c->rcx : 1);
@@ -3112,29 +1796,6 @@ static void w_SHGetSpecialFolderPathA(CPU64 *c, void *ud) {
         snprintf((char *)(uintptr_t)c->rdx, 260, "%s/Library/Application Support/elf64-recomp", home ? home : "/tmp");
     }
     c->rax = 1;
-}
-static void w_wsa_htonl(CPU64 *c, void *ud) { (void)ud; c->rax = htonl((uint32_t)c->rcx); }
-static void w_wsa_ntohl(CPU64 *c, void *ud) { (void)ud; c->rax = ntohl((uint32_t)c->rcx); }
-static void w_wsa_SetLastError(CPU64 *c, void *ud) { (void)ud; g_wsa_err = (int)c->rcx; }
-static void w_wsa_shutdown(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)shutdown((int)c->rcx, (int)c->rdx); }
-static void w_wsa_getpeername(CPU64 *c, void *ud) {
-    (void)ud;
-    struct sockaddr_storage ss;
-    socklen_t sl = sizeof(ss);
-    int r = getpeername((int)c->rcx, (struct sockaddr *)&ss, &sl);
-    if (r == 0) {
-        if (c->rdx) bsd_to_win_sa(&ss, sl, (uint8_t *)(uintptr_t)c->rdx);
-        if (c->r8) W32(c->r8, (uint32_t)sl);
-    }
-    c->rax = (uint64_t)(int64_t)r;
-}
-static void w_wsa_getsockopt(CPU64 *c, void *ud) {
-    (void)ud;
-    int lvl = ((int)c->rdx == 0xFFFF) ? SOL_SOCKET : (int)c->rdx;
-    socklen_t sl = (socklen_t)(win64_arg_i(c, 4) ? R32(win64_arg_i(c, 4)) : 4);
-    int r = getsockopt((int)c->rcx, lvl, (int)c->r8, (void *)(uintptr_t)c->r9, &sl);
-    if (r == 0 && win64_arg_i(c, 4)) W32(win64_arg_i(c, 4), (uint32_t)sl);
-    c->rax = (uint64_t)(int64_t)r;
 }
 static void w_GetComputerNameExW(CPU64 *c, void *ud) {
     (void)ud;
@@ -3734,38 +2395,6 @@ static void w_RegCreateKeyExA(CPU64 *c, void *ud) {
     c->rax = 0; /* ERROR_SUCCESS */
 }
 
-/* Winsock1 extras (connect, ioctlsocket, gethostbyname) */
-static void w_wsa_connect(CPU64 *c, void *ud) {
-    (void)ud;
-    struct sockaddr_storage ss;
-    int len = (int)c->r8;
-    win_to_bsd_sa((const uint8_t *)(uintptr_t)c->rdx, len, &ss);
-    int r = connect((int)c->rcx, (struct sockaddr *)&ss, (socklen_t)len);
-    if (r < 0) g_wsa_err = posix_to_wsa_err(errno);
-    c->rax = (uint64_t)(int64_t)r;
-}
-static void w_wsa_ioctlsocket(CPU64 *c, void *ud) {
-    (void)ud;
-    int fd = (int)c->rcx;
-    uint32_t cmd = (uint32_t)c->rdx;
-    uint32_t arg = c->r8 ? R32(c->r8) : 0;
-    if (cmd == 0x8004667EU /* FIONBIO */) {
-        int fl = fcntl(fd, F_GETFL, 0);
-        if (fl >= 0) fcntl(fd, F_SETFL, arg ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
-        c->rax = 0;
-    } else if (cmd == 0x4004667FU /* FIONREAD */) {
-        int n = 0;
-        ioctl(fd, FIONREAD, &n);
-        if (c->r8) W32(c->r8, (uint32_t)n);
-        c->rax = 0;
-    } else c->rax = 0;
-}
-static void w_wsa_gethostbyname(CPU64 *c, void *ud) {
-    (void)ud;
-    g_wsa_err = 11001;
-    c->rax = 0;
-}
-
 /* SDL2.dll Win64 wrappers for launcher.dll / inputsystem.dll */
 static void w_SDL_SetHint(CPU64 *c, void *ud) {
     (void)ud;
@@ -4148,7 +2777,7 @@ void rt_register_win32_extra(void) {
     REG("RtlCaptureStackBackTrace", w_RtlCaptureStackBackTrace);
     REG("RtlLookupFunctionEntry", w_RtlLookupFunctionEntry);
     REG("RtlCaptureContext", w_RtlCaptureContext); REG("RtlPcToFileHeader", w_RtlPcToFileHeader);
-    REG("RtlUnwind", w_RtlUnwindEx); REG("RtlUnwindEx", w_RtlUnwindEx); REG("RtlVirtualUnwind", w_ret_0);
+    REG("RtlUnwind", w_RtlUnwindEx); REG("RtlUnwindEx", w_RtlUnwindEx); REG("RtlVirtualUnwind", w_RtlVirtualUnwind);
     REG("TerminateProcess", w_TerminateProcess); REG("ExitThread", w_ExitThread);
     REG("FreeLibraryAndExitThread", w_ExitThread);
     /* Filesystem / Console */
@@ -4192,9 +2821,6 @@ void rt_register_win32_extra(void) {
     REG("CryptAcquireContextA", w_CryptAcquireContextA); REG("CryptAcquireContextW", w_CryptAcquireContextA);
     REG("CryptGenRandom", w_CryptGenRandom); REG("CryptReleaseContext", w_CryptReleaseContext);
     REG("SHGetFileInfoW", w_ret_0);
-    REG("SteamAPI_Init", w_SteamAPI_InitSafe); REG("SteamAPI_InitSafe", w_SteamAPI_InitSafe); REG("SteamAPI_GetHSteamUser", w_SteamAPI_GetHSteamUser);
-    REG("SteamInternal_ContextInit", w_SteamInternal_ContextInit);
-    REG("SteamInternal_FindOrCreateUserInterface", w_SteamInternal_FindOrCreateUserInterface);
     REG("GetStringTypeW", w_GetStringTypeW); REG("LCMapStringEx", w_LCMapStringEx);
     REG("LCMapStringW", w_LCMapStringW); REG("CompareStringW", w_CompareStringW);
     REG("GetLocaleInfoW", w_ret_0); REG("GetUserDefaultLCID", w_ret_0);
@@ -4212,9 +2838,6 @@ void rt_register_win32_extra(void) {
     REG("SetCurrentProcessExplicitAppUserModelID", w_ret_0);
     REG("SHGetFolderPathW", w_ret_err2); REG("ShellExecuteA", w_ret_0);
     REG("GetFileVersionInfoSizeW", w_ret_0); REG("GetFileVersionInfoW", w_ret_0); REG("VerQueryValueW", w_ret_0);
-    REG("SteamAPI_GetSteamInstallPath", w_SteamAPI_GetSteamInstallPath);
-    REG("ws2_32.dll!#115", w_ret_0); REG("WSAStartup", w_ret_0);
-    REG("ws2_32.dll!#116", w_ret_0); REG("WSACleanup", w_ret_0);
     REG("SymInitialize", w_ret_0); REG("SymSetOptions", w_ret_0); REG("SymGetOptions", w_ret_0);
     /* Engine Kernel32 / FS / Memory / Process */
     REG("GetLongPathNameA", w_GetLongShortPathA); REG("GetShortPathNameA", w_GetLongShortPathA);
@@ -4257,46 +2880,13 @@ void rt_register_win32_extra(void) {
     REG("GetDlgItemInt", w_ret_0); REG("SetDlgItemInt", w_ret_1); REG("SetDlgItemTextA", w_ret_1);
     REG("ImmIsUIMessageA", w_ret_0);
     /* Winsock2 (ws2_32.dll ordinals + named) */
-    REG("ws2_32.dll!#1", w_wsa_accept); REG("accept", w_wsa_accept);
-    REG("ws2_32.dll!#2", w_wsa_bind); REG("bind", w_wsa_bind);
-    REG("ws2_32.dll!#3", w_wsa_closesocket); REG("closesocket", w_wsa_closesocket);
-    REG("ws2_32.dll!#9", w_wsa_htons); REG("htons", w_wsa_htons);
-    REG("ws2_32.dll!#10", w_wsa_inet_addr); REG("inet_addr", w_wsa_inet_addr);
-    REG("ws2_32.dll!#13", w_wsa_listen); REG("listen", w_wsa_listen);
-    REG("ws2_32.dll!#15", w_wsa_ntohs); REG("ntohs", w_wsa_ntohs);
-    REG("ws2_32.dll!#16", w_wsa_recv); REG("recv", w_wsa_recv);
-    REG("ws2_32.dll!#17", w_wsa_recvfrom); REG("recvfrom", w_wsa_recvfrom);
-    REG("ws2_32.dll!#18", w_wsa_select); REG("select", w_wsa_select);
-    REG("ws2_32.dll!#19", w_wsa_send); REG("send", w_wsa_send);
-    REG("ws2_32.dll!#20", w_wsa_sendto); REG("sendto", w_wsa_sendto);
-    REG("ws2_32.dll!#21", w_wsa_setsockopt); REG("setsockopt", w_wsa_setsockopt);
-    REG("ws2_32.dll!#23", w_wsa_socket); REG("socket", w_wsa_socket);
-    REG("ws2_32.dll!#57", w_wsa_gethostname); REG("gethostname", w_wsa_gethostname);
-    REG("ws2_32.dll!#111", w_wsa_GetLastError); REG("WSAGetLastError", w_wsa_GetLastError);
-    REG("WSACreateEvent", w_ret_1); REG("WSACloseEvent", w_ret_1); REG("WSASetEvent", w_ret_1);
-    REG("WSAEventSelect", w_ret_0); REG("WSAEnumNetworkEvents", w_ret_0); REG("WSAWaitForMultipleEvents", w_ret_0);
-    REG("getaddrinfo", w_wsa_getaddrinfo); REG("freeaddrinfo", w_wsa_freeaddrinfo); REG("inet_pton", w_wsa_inet_pton);
     /* Advapi32 / DbgHelp / WinHTTP / WinINet / IPHlpApi / Video64 / SteamAPI */
     REG("OpenProcessToken", w_ret_0); REG("LookupPrivilegeValueA", w_ret_0); REG("AdjustTokenPrivileges", w_ret_0);
     REG("BuildExplicitAccessWithNameW", w_ret_0); REG("BuildSecurityDescriptorW", w_ret_err2);
     REG("ConvertStringSecurityDescriptorToSecurityDescriptorW", w_ret_0); REG("RegDeleteValueA", w_ret_err2);
     REG("MiniDumpWriteDump", w_ret_0); REG("StackWalk64", w_ret_0); REG("SymFromAddr", w_ret_0);
     REG("SymFunctionTableAccess64", w_ret_0); REG("SymGetModuleBase64", w_ret_0);
-    REG("GetAdaptersInfo", w_ret_err2);
-    REG("WinHttpOpen", w_ret_0); REG("WinHttpConnect", w_ret_0); REG("WinHttpOpenRequest", w_ret_0);
-    REG("WinHttpSendRequest", w_ret_0); REG("WinHttpReceiveResponse", w_ret_0);
-    REG("WinHttpQueryHeaders", w_ret_0); REG("WinHttpCrackUrl", w_ret_0); REG("WinHttpCloseHandle", w_ret_1);
-    REG("InternetOpenA", w_ret_0); REG("InternetOpenUrlA", w_ret_0); REG("InternetReadFile", w_ret_0);
-    REG("InternetCloseHandle", w_ret_1); REG("InternetCrackUrlA", w_ret_0);
-    REG("HttpQueryInfoA", w_ret_0); REG("InternetSetStatusCallback", w_ret_0);
     REG("VideoPlaybackInitialize", w_ret_0); REG("VideoPlaybackShutdown", w_ret_0);
-    REG("SteamAPI_RestartAppIfNecessary", w_ret_0); REG("SteamAPI_Shutdown", w_SteamAPI_Shutdown);
-    REG("SteamAPI_RunCallbacks", w_SteamAPI_RunCallbacks); REG("SteamAPI_SetTryCatchCallbacks", w_ret_0);
-    REG("SteamAPI_RegisterCallback", w_ret_0); REG("SteamAPI_UnregisterCallback", w_ret_0);
-    REG("SteamAPI_RegisterCallResult", w_ret_0); REG("SteamAPI_UnregisterCallResult", w_ret_0);
-    REG("SteamInternal_CreateInterface", w_SteamInternal_CreateInterface); REG("SteamInternal_FindOrCreateGameServerInterface", w_ret_0);
-    REG("SteamInternal_GameServer_Init", w_ret_0); REG("SteamGameServer_GetHSteamUser", w_ret_0);
-    REG("SteamGameServer_RunCallbacks", w_ret_0); REG("SteamGameServer_Shutdown", w_ret_0);
     /* Core engine 18-module shims: Kernel32 Global*, GDI32 DIB/Font, User32, IMM32, WinMM, OLE32, Shell32 */
     REG("GlobalAlloc", w_GlobalAlloc); REG("GlobalLock", w_GlobalLock);
     REG("GlobalUnlock", w_GlobalUnlock); REG("GlobalSize", w_GlobalSize);
@@ -4304,22 +2894,6 @@ void rt_register_win32_extra(void) {
     REG("RegCreateKeyExA", w_RegCreateKeyExA); REG("RegEnumKeyExA", w_ret_err2);
     REG("RegQueryInfoKeyA", w_ret_err2); REG("RegSetValueExA", w_ret_0);
     REG("SHDeleteKeyA", w_ret_err2);
-    REG("CreateDIBSection", w_CreateDIBSection); REG("DeleteObject", w_DeleteObject);
-    REG("GetObjectA", w_GetObjectA); REG("GetTextMetricsA", w_GetTextMetricsA);
-    REG("GetCharABCWidthsA", w_GetCharABCWidths); REG("GetCharABCWidthsW", w_GetCharABCWidths);
-    REG("GetTextExtentPoint32A", w_GetTextExtentPoint32A); REG("GetGlyphOutlineA", w_GetGlyphOutlineA); REG("GetGlyphOutlineW", w_GetGlyphOutlineA);
-    REG("CreateCompatibleDC", w_CreateCompatibleDC); REG("DeleteDC", w_DeleteDC);
-    REG("CreateBitmap", w_ret_1); REG("CreateCompatibleBitmap", w_ret_1);
-    REG("CreateFontA", w_CreateFontA); REG("CreatePen", w_ret_1);
-    REG("CreateRectRgn", w_ret_1); REG("CreateSolidBrush", w_ret_1);
-    REG("SelectObject", w_SelectObject); REG("AddFontMemResourceEx", w_AddFontMemResourceEx);
-    REG("RemoveFontMemResourceEx", w_ret_1); REG("RemoveFontResourceA", w_ret_1);
-    REG("BitBlt", w_ret_1); REG("StretchBlt", w_ret_1); REG("GetDIBits", w_ret_0);
-    REG("ExtTextOutA", w_ExtTextOutA); REG("ExtTextOutW", w_ExtTextOutW);
-    REG("GetBkColor", w_GetBkColor); REG("SetBkColor", w_SetBkColor); REG("SetBkMode", w_SetBkMode);
-    REG("GetTextColor", w_GetTextColor); REG("SetTextColor", w_SetTextColor); REG("SetTextAlign", w_SetTextAlign);
-    REG("SetMapMode", w_ret_1); REG("SetRectRgn", w_ret_1); REG("SetViewportOrgEx", w_ret_1);
-    REG("MoveToEx", w_MoveToEx); REG("Polygon", w_ret_1); REG("Polyline", w_ret_1);
     REG("GetWindowLongPtrA", w_GetWindowLongPtr); REG("SetWindowLongPtrA", w_SetWindowLongPtr);
     REG("GetKeyboardLayout", w_GetKeyboardLayout); REG("GetKeyboardLayoutList", w_GetKeyboardLayoutList);
     REG("ActivateKeyboardLayout", w_GetKeyboardLayout); REG("LoadKeyboardLayoutA", w_GetKeyboardLayout);
@@ -4345,15 +2919,7 @@ void rt_register_win32_extra(void) {
     REG("ImmGetCompositionStringW", w_ret_0); REG("ImmGetConversionStatus", w_ret_0);
     REG("ImmSetConversionStatus", w_ret_1); REG("ImmGetProperty", w_ret_0);
     REG("ImmNotifyIME", w_ret_1); REG("ImmSetCandidateWindow", w_ret_1);
-    REG("waveOutOpen", w_waveOutOpen); REG("waveOutPrepareHeader", w_waveOutPrepareHeader);
-    REG("waveOutWrite", w_waveOutWrite); REG("waveOutUnprepareHeader", w_ret_0);
-    REG("waveOutReset", w_ret_0); REG("waveOutClose", w_ret_0);
-    REG("waveOutGetPosition", w_waveOutGetPosition); REG("PlaySoundA", w_ret_1);
-    REG("joyGetNumDevs", w_ret_0); REG("joyGetDevCapsA", w_ret_err2); REG("joyGetPosEx", w_ret_err2);
-    REG("dsound.dll!#2", w_ret_0); REG("dsound.dll!#9", w_ret_0);
-    REG("DirectSoundEnumerateA", w_ret_0); REG("DirectSoundCreate", w_ret_inv); REG("DirectSoundCaptureCreate", w_ret_inv);
     REG("CoInitializeEx", w_ret_0); REG("OleInitialize", w_ret_0);
-    REG("CoCreateInstance", w_CoCreateInstance);
     REG("CoTaskMemAlloc", w_CoTaskMemAlloc); REG("CoTaskMemRealloc", w_CoTaskMemRealloc);
     REG("CoTaskMemFree", w_CoTaskMemFree);
     REG("VariantInit", w_VariantInit); REG("VariantClear", w_VariantClear); REG("VariantCopy", w_VariantCopy);
@@ -4361,7 +2927,7 @@ void rt_register_win32_extra(void) {
     REG("SysAllocStringLen", w_SysAllocStringLen); REG("SysFreeString", w_SysFreeString);
     REG("SysReAllocString", w_SysReAllocString); REG("SysReAllocStringLen", w_SysReAllocStringLen);
     REG("SysStringByteLen", w_SysStringByteLen); REG("SysStringLen", w_SysStringLen);
-    REG("PropVariantClear", w_PropVariantClear); REG("RegisterDragDrop", w_ret_0);
+    REG("RegisterDragDrop", w_ret_0);
     REG("RevokeDragDrop", w_ret_0); REG("ReleaseStgMedium", w_ret_0);
     REG("oleaut32.dll!#9", w_ret_0);
     REG("DragQueryFileA", w_ret_0); REG("SHGetFileInfoA", w_ret_0);
@@ -4376,26 +2942,8 @@ void rt_register_win32_extra(void) {
     REG("ImmGetOpenStatus", w_ret_0); REG("ImmGetVirtualKey", w_ret_0);
     REG("ImmIsUIMessageW", w_ret_0); REG("ImmSetCompositionStringW", w_ret_0);
     REG("ImmSetCompositionWindow", w_ret_1); REG("ImmSetOpenStatus", w_ret_1);
-    REG("wsock32.dll!#1", w_wsa_accept); REG("wsock32.dll!#2", w_wsa_bind);
-    REG("wsock32.dll!#3", w_wsa_closesocket); REG("wsock32.dll!#8", w_wsa_htonl);
-    REG("wsock32.dll!#9", w_wsa_htons); REG("wsock32.dll!#13", w_wsa_listen);
-    REG("wsock32.dll!#16", w_wsa_recv); REG("wsock32.dll!#18", w_wsa_select);
-    REG("wsock32.dll!#19", w_wsa_send); REG("wsock32.dll!#23", w_wsa_socket);
-    REG("wsock32.dll!#115", w_ret_0); REG("wsock32.dll!#116", w_ret_0);
-    REG("wsock32.dll!#151", w_ret_0);
     REG("CreateVideoPlayer", w_ret_0); REG("DeleteVideoPlayer", w_ret_0);
-    REG("SteamAPI_GetHSteamPipe", w_SteamAPI_GetHSteamPipe); REG("SteamGameServer_GetHSteamPipe", w_ret_0);
     /* engineaudio.dll: WinMM mixer, DirectSound, XAudio2, Steam Audio (phonon) */
-    REG("mixerGetNumDevs", w_ret_0); REG("mixerOpen", w_ret_err2); REG("mixerClose", w_ret_0);
-    REG("mixerGetDevCapsA", w_ret_err2); REG("mixerGetLineInfoA", w_ret_err2);
-    REG("mixerGetLineControlsA", w_ret_err2); REG("mixerGetControlDetailsA", w_ret_err2);
-    REG("mixerSetControlDetails", w_ret_err2);
-    REG("dsound.dll!#11", w_ret_err2); REG("dsound.dll!#12", w_ret_err2);
-    REG("xaudio2_9redist.dll!#1", w_XAudio2Create); REG("XAudio2Create", w_XAudio2Create);
-    REG("iplContextCreate", w_ret_err2); REG("iplHRTFCreate", w_ret_err2);
-    REG("iplBinauralEffectCreate", w_ret_err2); REG("iplBinauralEffectApply", w_ret_0);
-    REG("iplBinauralEffectRelease", w_ret_0); REG("iplDirectEffectCreate", w_ret_err2);
-    REG("iplDirectEffectApply", w_ret_0); REG("iplAudioBufferInterleave", w_ret_0);
     REG("DiscordCreate", w_ret_err2);
     /* Panorama Win32 / IOCP / Winsock2 / MSWSock / Shlwapi */
     REG("CreateIoCompletionPort", w_CreateIoCompletionPort);
@@ -4406,12 +2954,6 @@ void rt_register_win32_extra(void) {
     REG("ReadDirectoryChangesW", w_ret_0);
     REG("GetComputerNameExW", w_GetComputerNameExW);
     REG("VerSetConditionMask", w_ret_0); REG("VerifyVersionInfoA", w_ret_1);
-    REG("ws2_32.dll!#5", w_wsa_getpeername); REG("ws2_32.dll!#7", w_wsa_getsockopt);
-    REG("ws2_32.dll!#8", w_wsa_htonl); REG("ws2_32.dll!#14", w_wsa_ntohl);
-    REG("ws2_32.dll!#22", w_wsa_shutdown); REG("ws2_32.dll!#112", w_wsa_SetLastError);
-    REG("WSASocketW", w_wsa_socket); REG("WSARecv", w_ret_inv); REG("WSASend", w_ret_inv);
-    REG("WSAAddressToStringW", w_ret_inv);
-    REG("AcceptEx", w_ret_0); REG("GetAcceptExSockaddrs", w_ret_0);
     REG("timeEndPeriod", w_ret_0); REG("VideoPlaybackRunFrame", w_ret_0);
     REG("GetDlgItem", w_ret_0); REG("AssocQueryStringA", w_ret_err2);
     /* Team Fortress 2 / Source 1 x64: MSVCRT, SDL2, Kernel32, User32, Winsock1, Steam, HarfBuzz, FBX */
@@ -4451,7 +2993,7 @@ void rt_register_win32_extra(void) {
     REG("strtol", w_strtol); REG("strtoul", w_strtoul);
     REG("SDL_GetError", w_SDL_GetError); REG("SDL_InitSubSystem", w_ret_0); REG("SDL_PollEvent", w_ret_0);
     /* Kernel32 TF2 */
-    REG("AddVectoredExceptionHandler", w_ret_1); REG("RemoveVectoredExceptionHandler", w_ret_1);
+    REG("AddVectoredExceptionHandler", w_AddVectoredExceptionHandler); REG("RemoveVectoredExceptionHandler", w_RemoveVectoredExceptionHandler);
     REG("__C_specific_handler", w_ret_0);
     REG("CopyFileA", w_CopyFileA); REG("MoveFileExA", w_MoveFileExA);
     REG("SetCurrentDirectoryA", w_SetCurrentDirectoryA);
@@ -4491,7 +3033,6 @@ void rt_register_win32_extra(void) {
     REG("OffsetRect", w_OffsetRect); REG("SetRect", w_SetRect);
     REG("PostMessageA", w_ret_1); REG("PostMessageW", w_ret_1);
     REG("SetProcessDPIAware", w_ret_1);
-    REG("AddFontResourceA", w_AddFontResourceA); REG("EnumFontFamiliesExA", w_EnumFontFamiliesExA); REG("GetStockObject", w_ret_1);
     REG("oleaut32.dll!#2", w_SysAllocString);
     REG("oleaut32.dll!#6", w_SysFreeString);
     REG("oleaut32.dll!#8", w_SysStringLen);
@@ -4499,17 +3040,8 @@ void rt_register_win32_extra(void) {
     REG("RegNotifyChangeKeyValue", w_ret_err2); REG("RegOpenKeyA", w_ret_err2);
     REG("CoSetProxyBlanket", w_ret_0);
     /* Winsock1 (wsock32.dll) ordinals */
-    REG("wsock32.dll!#4", w_wsa_connect); REG("wsock32.dll!#7", w_wsa_getsockopt);
-    REG("wsock32.dll!#10", w_wsa_inet_addr); REG("wsock32.dll!#12", w_wsa_ioctlsocket);
-    REG("wsock32.dll!#14", w_wsa_ntohl); REG("wsock32.dll!#15", w_wsa_ntohs);
-    REG("wsock32.dll!#20", w_wsa_sendto); REG("wsock32.dll!#21", w_wsa_setsockopt);
-    REG("wsock32.dll!#52", w_wsa_gethostbyname); REG("wsock32.dll!#57", w_wsa_gethostname);
-    REG("wsock32.dll!#111", w_wsa_GetLastError);
+    REG("RtlDllShutdownInProgress", w_ret_0);
     /* SteamAPI TF2 */
-    REG("SteamAPI_IsSteamRunning", w_ret_1);
-    REG("SteamAPI_SetBreakpadAppID", w_ret_0); REG("SteamAPI_SetMiniDumpComment", w_ret_0);
-    REG("SteamAPI_UseBreakpadCrashHandler", w_ret_0); REG("SteamAPI_WriteMiniDump", w_ret_0);
-    REG("SteamGameServer_BSecure", w_ret_0); REG("SteamGameServer_GetIPCCallCount", w_ret_0);
     /* SDL2.dll TF2 */
     REG("SDL_AddEventWatch", w_ret_0); REG("SDL_DelEventWatch", w_ret_0);
     REG("SDL_GameControllerClose", w_ret_0); REG("SDL_GameControllerGetJoystick", w_ret_0);
@@ -4648,4 +3180,8 @@ void rt_register_win32_extra(void) {
     REG("vstdlib.dll!Coroutine_DebugBreak", w_ret_0);
     REG("vstdlib.dll!Coroutine_DebugAssert", w_ret_0);
     #undef REG
+    rt_register_win32_steam();
+    rt_register_win32_net();
+    rt_register_win32_gdi();
+    rt_register_win32_audio();
 }

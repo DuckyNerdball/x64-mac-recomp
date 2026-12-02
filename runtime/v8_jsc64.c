@@ -25,8 +25,8 @@
 #ifdef __APPLE__
 
 /* ---- Pointer-compressed V8 heap cage ---- */
-#define V8_CAGE_SIZE     (16u * 1024u * 1024u)
-#define V8_MAX_OBJS      200000u
+#define V8_CAGE_SIZE     (32u * 1024u * 1024u)
+#define V8_MAX_OBJS      400000u
 #define V8_MAX_HANDLES   262144u
 #define V8_MAX_GLOBALS   65536u
 #define V8_MAX_FIELDS    16
@@ -55,7 +55,9 @@ typedef struct V8Obj {
     uint32_t   flags;           /* +0x1C */
     double     num_val;         /* +0x20 */
     uint64_t   aux2;            /* +0x28 */
-    uint64_t   pad[2];          /* +0x30..0x3F (64 bytes) */
+    uint32_t   pin_count;       /* +0x30: >0 while referenced by a Global/Persistent handle */
+    uint32_t   pad0_u32;        /* +0x34 */
+    uint64_t   pad1;            /* +0x38..0x3F (64 bytes) */
 } V8Obj;
 
 typedef struct V8Isolate V8Isolate;
@@ -218,13 +220,23 @@ static uint64_t v8_alloc_handle(V8Isolate *iso, uint64_t addr) {
 
 static V8Obj *v8_alloc_obj(V8FakeMap *map, uint32_t kind) {
     pthread_mutex_lock(&g_v8_mu);
-    uint32_t idx = g_obj_next++;
-    if (g_obj_next >= V8_MAX_OBJS) g_obj_next = 8; /* shortcut: wraps after 200k objects, upgrade to mark-sweep if long sessions exceed pool */
-    pthread_mutex_unlock(&g_v8_mu);
+    uint32_t idx = 8;
+    for (uint32_t tries = 0; tries < V8_MAX_OBJS - 8; tries++) {
+        uint32_t cand = g_obj_next++;
+        if (g_obj_next >= V8_MAX_OBJS) g_obj_next = 8;
+        V8Obj *co = &g_objs[cand];
+        if (co->pin_count == 0 &&
+            co->kind != V8K_CTX && co->kind != V8K_FTMPL &&
+            co->kind != V8K_OTMPL && co->kind != V8K_SIG) {
+            idx = cand;
+            break;
+        }
+    }
     V8Obj *o = &g_objs[idx];
     memset(o, 0, sizeof(*o));
     o->map_comp = v8_comp(map);
     o->kind = kind;
+    pthread_mutex_unlock(&g_v8_mu);
     return o;
 }
 
@@ -888,6 +900,12 @@ static void v8_GlobalizeReference(CPU64 *c, void *ud) {
         if (!iso->global_used[idx]) {
             iso->global_used[idx] = 1;
             iso->globals[idx] = val;
+            V8Obj *po = v8_untag(val);
+            if (po) {
+                pthread_mutex_lock(&g_v8_mu);
+                po->pin_count++;
+                pthread_mutex_unlock(&g_v8_mu);
+            }
             iso->global_hint = (idx + 1) % V8_MAX_GLOBALS;
             c->rax = (uint64_t)(uintptr_t)&iso->globals[idx];
             return;
@@ -903,6 +921,12 @@ static void v8_DisposeGlobal(CPU64 *c, void *ud) {
     uintptr_t base = (uintptr_t)iso->globals;
     if (gptr >= base && gptr < base + V8_MAX_GLOBALS * sizeof(uint64_t)) {
         uint32_t idx = (uint32_t)((gptr - base) / sizeof(uint64_t));
+        V8Obj *po = v8_untag(iso->globals[idx]);
+        if (po) {
+            pthread_mutex_lock(&g_v8_mu);
+            if (po->pin_count > 0) po->pin_count--;
+            pthread_mutex_unlock(&g_v8_mu);
+        }
         iso->global_used[idx] = 0;
         iso->globals[idx] = 0;
     }

@@ -120,7 +120,8 @@ def build_elf64(
         os.path.join(RUNTIME_DIR, name)
         for name in (
             "runtime64.c", "libc64.c", "sdl2_64.c", "vulkan64.c",
-            "win32_64.c", "win32_crt_extra.c", "cairo_pango64.c", "v8_jsc64.c",
+            "win32_64.c", "win32_crt_extra.c", "win32_steam.c", "win32_net.c",
+            "win32_gdi.c", "win32_audio.c", "cairo_pango64.c", "v8_jsc64.c",
             "dxbc_msl.c", "d3d11_metal.m", "main64.c",
         )
     ]

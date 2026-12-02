@@ -359,6 +359,64 @@ int main(void) {
     assert(strstr(tr.msl_source, "as_type<float4>(in.v1)") != NULL);
     free(tr.msl_source);
 
-    printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc=ok)\n");
+    /* 11. Dynamic x86_64 thunk fallback, VEH + RtlCaptureContext, POSIX DNS, thread cleanup, CRC32C */
+    uint8_t thunk1[32] = {
+        0x48, 0x83, 0xE9, 0x10, /* sub rcx, 0x10 */
+        0x89, 0xC8,             /* mov eax, ecx  */
+        0x01, 0xD0,             /* add eax, edx  */
+        0xC3                    /* ret           */
+    };
+    uint64_t t1_res = rt_invoke_win64(&g_cpu, (uint64_t)(uintptr_t)thunk1, 50, 8, 0, 0, 0, 0);
+    assert(t1_res == 42);
+
+    /* Dynamic thunk jumping directly into a registered shim (mov rax, imm64; jmp rax) */
+    uint64_t rdt_shim = rt_alloc_dynamic_thunk("test_thunk_target", rt_find_shim("RtlDllShutdownInProgress", &d3d_ud), NULL);
+    uint8_t thunk2[32] = { 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0 };
+    memcpy(thunk2 + 2, &rdt_shim, 8);
+    assert(rt_invoke_win64(&g_cpu, (uint64_t)(uintptr_t)thunk2, 0, 0, 0, 0, 0, 0) == 0);
+
+    /* VEH handler thunk: records exception code from [rcx]->ExceptionRecord->ExceptionCode and returns -1 */
+    uint32_t veh_seen_code = 0;
+    uint8_t veh_thunk[32] = {
+        0x48, 0x8B, 0x01,                   /* mov rax, [rcx] (ExceptionRecord) */
+        0x8B, 0x00,                         /* mov eax, [rax] (ExceptionCode)   */
+        0x48, 0xBA, 0,0,0,0,0,0,0,0,        /* mov rdx, &veh_seen_code          */
+        0x89, 0x02,                         /* mov [rdx], eax                   */
+        0xB8, 0xFF, 0xFF, 0xFF, 0xFF,       /* mov eax, -1 (CONTINUE_EXECUTION) */
+        0xC3                                /* ret                              */
+    };
+    uint64_t seen_va = (uint64_t)(uintptr_t)&veh_seen_code;
+    memcpy(veh_thunk + 7, &seen_va, 8);
+    call_shim("AddVectoredExceptionHandler", 1, (uint64_t)(uintptr_t)veh_thunk, 0, 0, 0);
+    uint64_t veh_h = g_cpu.rax;
+    assert(veh_h != 0);
+    call_shim("RaiseException", 0xE06D7363U, 0, 0, 0, 0);
+    assert(veh_seen_code == 0xE06D7363U);
+    call_shim("RemoveVectoredExceptionHandler", veh_h, 0, 0, 0, 0);
+    assert(g_cpu.rax == 1);
+
+    uint8_t ctx_buf[1232] = {0};
+    call_shim("RtlCaptureContext", (uint64_t)(uintptr_t)ctx_buf, 0, 0, 0, 0);
+    assert(R32((uint64_t)(uintptr_t)ctx_buf + 0x30) == 0x0010001FU);
+
+    /* Real POSIX DNS (getaddrinfo + freeaddrinfo + gethostbyname) */
+    uint64_t ai_res = 0;
+    call_shim("getaddrinfo", (uint64_t)(uintptr_t)"127.0.0.1", (uint64_t)(uintptr_t)"80", 0, (uint64_t)(uintptr_t)&ai_res, 0);
+    assert(g_cpu.rax == 0 && ai_res != 0 && R32(ai_res + 4) == 2 /* AF_INET */);
+    call_shim("freeaddrinfo", ai_res, 0, 0, 0, 0);
+    call_shim("gethostbyname", (uint64_t)(uintptr_t)"localhost", 0, 0, 0, 0);
+    assert(g_cpu.rax != 0 && R16(g_cpu.rax + 16) == 2 /* AF_INET */);
+
+    /* Thread CPU init + destroy lifecycle & CRC32C check */
+    CPU64 tmp_cpu;
+    rt_init_thread_cpu(&tmp_cpu, 65536);
+    assert(tmp_cpu.rsp != 0 && tmp_cpu.rt_thread_allocs != NULL);
+    rt_destroy_thread_cpu(&tmp_cpu);
+    assert(tmp_cpu.rt_thread_allocs == NULL);
+    uint32_t crc = rt_crc32c(0xFFFFFFFFU, 0x3837363534333231ULL, 8);
+    crc = rt_crc32c(crc, (uint64_t)'9', 1) ^ 0xFFFFFFFFU;
+    assert(crc == 0xE3069283U); /* RFC 3720 CRC32C("123456789") */
+
+    printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+thunk+seh+dns=ok)\n");
     return 0;
 }

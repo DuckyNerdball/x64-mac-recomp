@@ -40,4 +40,13 @@ uint64_t win32_set_wndproc(uint64_t hwnd, uint64_t fn);
 int      win32_vk_is_down(int vk);
 void     win32_get_mouse_xy(int *x, int *y);
 
+size_t   win32_w16_to_u8(const uint16_t *src, char *dst, size_t cap);
+size_t   win32_u8_to_w16(const char *src, uint16_t *dst, size_t cap);
+void     win32_path_to_posix(const char *in, char *out, size_t cap);
+
+void     rt_register_win32_steam(void);
+void     rt_register_win32_net(void);
+void     rt_register_win32_gdi(void);
+void     rt_register_win32_audio(void);
+
 #endif /* ELF64_RECOMP_WIN64_ABI_H */

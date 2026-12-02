@@ -21,7 +21,8 @@ test-v8:
 	mkdir -p build
 	clang -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable $(CFLAGS) -Iruntime -I/opt/homebrew/include -I/opt/homebrew/include/SDL2 \
 		tests/test_v8_jsc.c runtime/runtime64.c runtime/libc64.c runtime/sdl2_64.c runtime/vulkan64.c \
-		runtime/win32_64.c runtime/win32_crt_extra.c runtime/cairo_pango64.c runtime/v8_jsc64.c \
+		runtime/win32_64.c runtime/win32_crt_extra.c runtime/win32_steam.c runtime/win32_net.c \
+		runtime/win32_gdi.c runtime/win32_audio.c runtime/cairo_pango64.c runtime/v8_jsc64.c \
 		runtime/dxbc_msl.c runtime/d3d11_metal.m \
 		-L/opt/homebrew/lib -lSDL2 -Wl,-framework,Cocoa -framework Metal -framework QuartzCore \
 		-framework Foundation -framework CoreGraphics -framework CoreText -framework JavaScriptCore -lm -lpthread -ldl $(LDFLAGS) -o build/test_v8_jsc

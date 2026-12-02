@@ -263,8 +263,6 @@ def package_app(
             apfs_clone_file(os.path.join(prep_dir, fn), os.path.join(img_dir, fn))
             n_img += 1
 
-    n_game = clone_tree_deref(game_root, game_dir, {os.path.normpath(p) for p in skip_rel})
-
     bin_name = os.path.basename(binary)
     bin_dst = os.path.join(macos, bin_name)
     shutil.copy2(binary, bin_dst)
@@ -331,7 +329,10 @@ def package_app(
             subprocess.check_call(["codesign", "--force", "--sign", "-", fp], stderr=subprocess.DEVNULL)
     subprocess.check_call(["codesign", "--force", "--sign", "-", bin_dst], stderr=subprocess.DEVNULL)
     subprocess.check_call(["codesign", "--force", "--sign", "-", launcher_bin], stderr=subprocess.DEVNULL)
+    # Sign bundle metadata before cloning multi-GB game assets so ad-hoc signing completes in <1s.
     subprocess.check_call(["codesign", "--force", "--sign", "-", app_path], stderr=subprocess.DEVNULL)
+
+    n_game = clone_tree_deref(game_root, game_dir, {os.path.normpath(p) for p in skip_rel})
 
     print(f"package_macos_app: built {app_path} ({n_img} .img, {n_game} game files, {n_libs} dylibs)")
     return app_path

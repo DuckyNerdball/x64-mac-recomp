@@ -28,6 +28,7 @@ typedef struct CPU64 {
     uint64_t fs_base;
     uint64_t gs_base;
     Xmm128   xmm[16];
+    Xmm128   ymm_hi[16];
     double   fpu[8];
     int      fpu_top;
     uint16_t fpu_sw;
@@ -36,6 +37,7 @@ typedef struct CPU64 {
     uint8_t  cf, zf, sf, of, pf, af, df;
     int      halted;
     int      exit_code;
+    void    *rt_thread_allocs;
 } CPU64;
 
 /* x87 FPU stack and 80-bit extended precision helpers */
@@ -92,6 +94,15 @@ static inline void fpu_fxam(CPU64 *c, double v) {
     else if (isinf(v))   c->fpu_sw |= 0x0500U;
     else if (v == 0.0)   c->fpu_sw |= 0x4000U;
     else                 c->fpu_sw |= 0x0400U;
+}
+
+static inline uint32_t rt_crc32c(uint32_t crc, uint64_t val, int nbytes) {
+    for (int i = 0; i < nbytes; i++) {
+        crc ^= (uint32_t)((val >> (i * 8)) & 0xFFU);
+        for (int b = 0; b < 8; b++)
+            crc = (crc >> 1) ^ (0x82F63B78U & (uint32_t)(-(int32_t)(crc & 1U)));
+    }
+    return crc;
 }
 
 /* Unified 64-bit direct memory access (unaligned-safe; compiles to single LDR/STR). */
