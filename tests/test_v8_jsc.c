@@ -459,6 +459,80 @@ int main(void) {
     call_shim("oleaut32.dll!#8", (uint64_t)(uintptr_t)var24, 0, 0, 0, 0);
     assert(R16((uint64_t)(uintptr_t)var24) == 0); /* VariantInit sets VT_EMPTY */
 
-    printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+thunk+seh+dns+compat=ok)\n");
+    /* SM6 DXIL LLVM 3.7 bitcode parser + translator test (dx.op.loadInput + fadd 0.5 + dx.op.storeOutput) */
+    {
+        uint8_t bc[512]; memset(bc, 0, sizeof(bc));
+        size_t bpos = 0;
+        #define PB(val, nb) do { uint64_t _v=(val); for (unsigned _i=0; _i<(nb); _i++) { if ((_v>>_i)&1U) bc[bpos>>3] |= (uint8_t)(1U<<(bpos&7)); bpos++; } } while(0)
+        #define PVBR(val, w) do { uint64_t _v=(val), _m=(1ULL<<((w)-1))-1ULL; do { uint64_t _c=_v&_m; _v>>=((w)-1); if (_v) _c|=(1ULL<<((w)-1)); PB(_c, w); } while(_v); } while(0)
+        #define PALIGN32() do { while (bpos & 31) bpos++; } while(0)
+        /* LLVM BC magic */
+        bc[0]='B'; bc[1]='C'; bc[2]=0xC0; bc[3]=0xDE; bpos = 32;
+        /* ENTER_SUBBLOCK MODULE_BLOCK (id=8, abbrev_len=2) */
+        PB(1, 2); PVBR(8, 8); PVBR(2, 4); PALIGN32();
+        size_t mod_len_pos = bpos; PB(0, 32);
+        /* TYPE_BLOCK (17): type0=int(7), type1=float(3) */
+        PB(1, 2); PVBR(17, 8); PVBR(2, 4); PALIGN32();
+        size_t tb_len = bpos; PB(0, 32);
+        PB(3, 2); PVBR(7, 6); PVBR(1, 6); PVBR(32, 6); /* INTEGER 32 */
+        PB(3, 2); PVBR(3, 6); PVBR(0, 6);              /* FLOAT */
+        PB(0, 2); PALIGN32();
+        W32((uint64_t)(uintptr_t)(bc + tb_len/8), (uint32_t)((bpos - tb_len - 32)/32));
+        /* MODULE_CODE_FUNCTION (8) x2: vid 0 = loadInput, vid 1 = storeOutput */
+        PB(3, 2); PVBR(8, 6); PVBR(0, 6);
+        PB(3, 2); PVBR(8, 6); PVBR(0, 6);
+        /* CONSTANTS_BLOCK (11): vid2=i32(4), vid3=i32(1), vid4=i32(0), vid5=i32(5), vid6=f32(0.5) */
+        PB(1, 2); PVBR(11, 8); PVBR(2, 4); PALIGN32();
+        size_t cb_len = bpos; PB(0, 32);
+        PB(3, 2); PVBR(1, 6); PVBR(1, 6); PVBR(0, 6);  /* SETTYPE 0 (int) */
+        PB(3, 2); PVBR(4, 6); PVBR(1, 6); PVBR(8, 6);  /* i32 4 (zigzag 8) */
+        PB(3, 2); PVBR(4, 6); PVBR(1, 6); PVBR(2, 6);  /* i32 1 (zigzag 2) */
+        PB(3, 2); PVBR(4, 6); PVBR(1, 6); PVBR(0, 6);  /* i32 0 (zigzag 0) */
+        PB(3, 2); PVBR(4, 6); PVBR(1, 6); PVBR(10, 6); /* i32 5 (zigzag 10) */
+        PB(3, 2); PVBR(1, 6); PVBR(1, 6); PVBR(1, 6);  /* SETTYPE 1 (float) */
+        PB(3, 2); PVBR(6, 6); PVBR(1, 6); PVBR(0x3F000000U, 6); /* f32 0.5 */
+        PB(0, 2); PALIGN32();
+        W32((uint64_t)(uintptr_t)(bc + cb_len/8), (uint32_t)((bpos - cb_len - 32)/32));
+        /* FUNCTION_BLOCK (12): cur vid=7 -> loadInput(4, row=1, idx=0, col=0) => vid7; fadd(vid7, 0.5[vid6]) => vid8; storeOutput(5, row=0, idx=0, col=0, vid8) */
+        PB(1, 2); PVBR(12, 8); PVBR(2, 4); PALIGN32();
+        size_t fb_len = bpos; PB(0, 32);
+        /* CALL loadInput: [0, 0, rel(fn0=7), rel(op4=5), rel(row1=4), rel(0=3), rel(col0=3)] */
+        PB(3, 2); PVBR(34, 6); PVBR(7, 6); PVBR(0, 6); PVBR(0, 6); PVBR(7, 6); PVBR(5, 6); PVBR(4, 6); PVBR(3, 6); PVBR(3, 6);
+        /* BINOP fadd (cur=8): [rel(vid7=1), rel(vid6=2), op=0(add)] => vid8 */
+        PB(3, 2); PVBR(2, 6); PVBR(3, 6); PVBR(1, 6); PVBR(2, 6); PVBR(0, 6);
+        /* CALL storeOutput (cur=9): [0, 0, rel(fn1=8), rel(op5=4), rel(row0=5), rel(0=5), rel(col0=5), rel(vid8=1)] */
+        PB(3, 2); PVBR(34, 6); PVBR(8, 6); PVBR(0, 6); PVBR(0, 6); PVBR(8, 6); PVBR(4, 6); PVBR(5, 6); PVBR(5, 6); PVBR(5, 6); PVBR(1, 6);
+        PB(0, 2); PALIGN32();
+        W32((uint64_t)(uintptr_t)(bc + fb_len/8), (uint32_t)((bpos - fb_len - 32)/32));
+        /* END MODULE_BLOCK */
+        PB(0, 2); PALIGN32();
+        W32((uint64_t)(uintptr_t)(bc + mod_len_pos/8), (uint32_t)((bpos - mod_len_pos - 32)/32));
+        #undef PB
+        #undef PVBR
+        #undef PALIGN32
+
+        size_t bc_bytes = bpos / 8;
+        uint8_t dxil_chunk[600]; memset(dxil_chunk, 0, sizeof(dxil_chunk));
+        W32((uint64_t)(uintptr_t)(dxil_chunk + 0), 0x00000060U); /* ps_6_0 */
+        W32((uint64_t)(uintptr_t)(dxil_chunk + 8), 0x4C495844U); /* 'DXIL' */
+        W32((uint64_t)(uintptr_t)(dxil_chunk + 16), 16U);        /* BitcodeOffset */
+        W32((uint64_t)(uintptr_t)(dxil_chunk + 20), (uint32_t)bc_bytes);
+        memcpy(dxil_chunk + 24, bc, bc_bytes);
+
+        DxbcTranslated dt; memset(&dt, 0, sizeof(dt));
+        dt.num_inputs = 2;
+        strcpy(dt.inputs[0].semantic, "SV_POSITION"); dt.inputs[0].sys_val = 1; dt.inputs[0].reg = 0;
+        strcpy(dt.inputs[1].semantic, "COLOR"); dt.inputs[1].reg = 1;
+        dt.num_outputs = 1;
+        strcpy(dt.outputs[0].semantic, "SV_TARGET"); dt.outputs[0].reg = 0;
+        assert(dxil_to_msl(dxil_chunk, 24 + bc_bytes, &dt) == 0 && dt.msl_source != NULL);
+        assert(dt.is_pixel == 1);
+        assert(strstr(dt.msl_source, "in.v1.x") != NULL);
+        assert(strstr(dt.msl_source, "0x3F000000u") != NULL);
+        assert(strstr(dt.msl_source, "o0.x = t_8") != NULL);
+        free(dt.msl_source);
+    }
+
+    printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");
     return 0;
 }

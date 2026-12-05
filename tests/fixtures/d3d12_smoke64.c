@@ -142,6 +142,73 @@ static void build_dxbc_shader(DxbcBlob *out, int is_pixel) {
     out->len = total;
 }
 
+/* Build genuine cs_5_0 DXBC Compute Shader:
+ *   dcl_thread_group 4, 1, 1
+ *   dcl_uav_raw u0
+ *   dcl_temps 2
+ *   ishl r0.x, vThreadID.x, l(2)
+ *   ld_raw r1.x, r0.x, u0
+ *   imad r1.x, r1.x, l(3), l(7)
+ *   store_raw u0.x, r0.x, r1.x
+ *   ret
+ */
+static void build_dxbc_compute(DxbcBlob *out) {
+    memset(out, 0, sizeof(*out));
+    uint8_t *b = out->buf;
+    uint32_t c0_off = 32 + 4;
+    uint32_t toks[48], nt = 0;
+    toks[nt++] = 0x00050050u; /* cs_5_0 */
+    uint32_t len_idx = nt++;
+    /* dcl_thread_group 4, 1, 1 (opc 155, len 4) */
+    toks[nt++] = (4u << 24) | 155u; toks[nt++] = 4; toks[nt++] = 1; toks[nt++] = 1;
+    /* dcl_uav_raw u0 (opc 157, len 3): op u0 = reg_type 30, 1D idx 0 -> 0x0011E000 */
+    toks[nt++] = (3u << 24) | 157u; toks[nt++] = 0x0011E000u; toks[nt++] = 0;
+    /* dcl_temps 2 (opc 104, len 2) */
+    toks[nt++] = (2u << 24) | 104u; toks[nt++] = 2;
+    /* ishl r0.x, vThreadID.x, l(2) (opc 41, len 7)
+     * dst r0.x: 4-comp(2) | mask(0<<2) | x(1<<4) | TEMP(0<<12) | 1D(1<<20) = 0x00100012
+     * src vThreadID.x: 4-comp(2) | sel1(2<<2) | x(0<<4) | RT32(32<<12) | 0D(0<<20) = 0x0002000A
+     * src l(2): 1-comp(1) | IMM32(4<<12) = 0x00004001, 2 */
+    toks[nt++] = (7u << 24) | 41u;
+    toks[nt++] = 0x00100012u; toks[nt++] = 0;
+    toks[nt++] = 0x0002000Au;
+    toks[nt++] = 0x00004001u; toks[nt++] = 2;
+    /* fix len = 6 */
+    toks[nt - 6] = (6u << 24) | 41u;
+    /* ld_raw r1.x, r0.x, u0 (opc 165, len 7):
+     * dst r1.x: 0x00100012, 1
+     * src r0.x: 4-comp(2) | sel1(2<<2) | x(0<<4) | TEMP(0<<12) | 1D(1<<20) = 0x0010000A, 0
+     * res u0:   0x0011E000, 0 */
+    toks[nt++] = (7u << 24) | 165u;
+    toks[nt++] = 0x00100012u; toks[nt++] = 1;
+    toks[nt++] = 0x0010000Au; toks[nt++] = 0;
+    toks[nt++] = 0x0011E000u; toks[nt++] = 0;
+    /* imad r1.x, r1.x, l(3), l(7) (opc 35, len 9) */
+    toks[nt++] = (9u << 24) | 35u;
+    toks[nt++] = 0x00100012u; toks[nt++] = 1;
+    toks[nt++] = 0x0010000Au; toks[nt++] = 1;
+    toks[nt++] = 0x00004001u; toks[nt++] = 3;
+    toks[nt++] = 0x00004001u; toks[nt++] = 7;
+    /* store_raw u0.x, r0.x, r1.x (opc 166, len 7):
+     * dst u0.x: 4-comp(2) | mask(0<<2) | x(1<<4) | RT30(30<<12) | 1D(1<<20) = 0x0011E012, 0 */
+    toks[nt++] = (7u << 24) | 166u;
+    toks[nt++] = 0x0011E012u; toks[nt++] = 0;
+    toks[nt++] = 0x0010000Au; toks[nt++] = 0;
+    toks[nt++] = 0x0010000Au; toks[nt++] = 1;
+    /* ret (opc 62, len 1) */
+    toks[nt++] = (1u << 24) | 62u;
+    toks[len_idx] = nt;
+
+    b[c0_off + 0] = 'S'; b[c0_off + 1] = 'H'; b[c0_off + 2] = 'E'; b[c0_off + 3] = 'X';
+    w32(b + c0_off + 4, nt * 4u);
+    for (uint32_t i = 0; i < nt; i++) w32(b + c0_off + 8 + i * 4u, toks[i]);
+    uint32_t total = c0_off + 8u + nt * 4u;
+    b[0] = 'D'; b[1] = 'X'; b[2] = 'B'; b[3] = 'C';
+    w32(b + 20, 1); w32(b + 24, total); w32(b + 28, 1);
+    w32(b + 32, c0_off);
+    out->len = total;
+}
+
 typedef struct { float x, y, z, w; float r, g, b, a; } Vertex;
 
 int main(void) {
@@ -343,10 +410,56 @@ int main(void) {
     const uint8_t *t_px = px + 32 * fp.RowPitch + 32 * 4;
     int clear_ok = (c_px[0] >= 20 && c_px[0] <= 32 && c_px[1] >= 45 && c_px[1] <= 58 && c_px[2] >= 195 && c_px[2] <= 212);
     int tri_ok   = (t_px[0] >= 220 && t_px[0] <= 238 && t_px[1] >= 195 && t_px[1] <= 212 && t_px[2] >= 20 && t_px[2] <= 32);
-    printf("D3D12_SMOKE64 %s gpu='%s' uma=%u sm=0x%x sc=%u->%u clear=(%u,%u,%u) tri=(%u,%u,%u)\n",
-           (clear_ok && tri_ok) ? "PASS" : "FAIL", gpu, arch[2], sm, bb0, bb1,
-           c_px[0], c_px[1], c_px[2], t_px[0], t_px[1], t_px[2]);
     ((FnUnmap)rb_res->vtbl[9])(rb_res, 0, NULL);
-    ExitProcess((clear_ok && tri_ok) ? 0 : 23);
+
+    /* D3D12 Compute Shader (cs_5_0) GPU test: out[i] = in[i] * 3 + 7 for i = 0..15 */
+    DxbcBlob cs_bc;
+    build_dxbc_compute(&cs_bc);
+    uint8_t cs_rp[32]; memset(cs_rp, 0, sizeof(cs_rp));
+    w32(cs_rp + 0, 4); /* D3D12_ROOT_PARAMETER_TYPE_UAV */
+    uint8_t cs_rs_desc[32]; memset(cs_rs_desc, 0, sizeof(cs_rs_desc));
+    w32(cs_rs_desc + 0, 1);
+    w64(cs_rs_desc + 8, (uint64_t)(size_t)cs_rp);
+    ComObj *cs_blob = NULL, *cs_rs = NULL, *cs_pso = NULL, *uav_res = NULL;
+    if (D3D12SerializeRootSignature(cs_rs_desc, 1, (void **)&cs_blob, NULL) != 0 || !cs_blob) ExitProcess(24);
+    if (((FnCreateRS)dev->vtbl[16])(dev, 0, ((FnBlobPtr)cs_blob->vtbl[3])(cs_blob),
+                                    ((FnBlobSz)cs_blob->vtbl[4])(cs_blob), &iid, (void **)&cs_rs) != 0 || !cs_rs)
+        ExitProcess(25);
+    uint8_t cpso_desc[32]; memset(cpso_desc, 0, sizeof(cpso_desc));
+    w64(cpso_desc + 0x00, (uint64_t)(size_t)cs_rs);
+    w64(cpso_desc + 0x08, (uint64_t)(size_t)cs_bc.buf);
+    w64(cpso_desc + 0x10, cs_bc.len);
+    typedef HRESULT (*FnCreateCPSO)(void *, const void *, const GUID *, void **);
+    if (((FnCreateCPSO)dev->vtbl[11])(dev, cpso_desc, &iid, (void **)&cs_pso) != 0 || !cs_pso) ExitProcess(26);
+
+    D3D12_RESOURCE_DESC uav_desc; memset(&uav_desc, 0, sizeof(uav_desc));
+    uav_desc.Dimension = 1; uav_desc.Width = 64; uav_desc.Height = 1;
+    uav_desc.DepthOrArraySize = 1; uav_desc.MipLevels = 1; uav_desc.SampleCount = 1; uav_desc.Layout = 1; uav_desc.Flags = 4;
+    if (((FnCreateRes)dev->vtbl[27])(dev, &hp_def, 0, &uav_desc, 0, NULL, &iid, (void **)&uav_res) != 0 || !uav_res) ExitProcess(27);
+    uint32_t *uav_ptr = NULL;
+    if (((FnMap)uav_res->vtbl[8])(uav_res, 0, NULL, (void **)&uav_ptr) != 0 || !uav_ptr) ExitProcess(28);
+    for (uint32_t i = 0; i < 16; i++) uav_ptr[i] = i;
+
+    typedef HRESULT (*FnResetCL)(void *, void *, void *);
+    typedef void (*FnSetCSRS)(void *, void *);
+    typedef void (*FnSetCSUAV)(void *, uint32_t, uint64_t);
+    typedef void (*FnDispatch)(void *, uint32_t, uint32_t, uint32_t);
+    ((FnResetCL)cl->vtbl[10])(cl, alloc, cs_pso);
+    ((FnSetCSRS)cl->vtbl[29])(cl, cs_rs);
+    ((FnSetCSUAV)cl->vtbl[41])(cl, 0, ((FnGetVA)uav_res->vtbl[11])(uav_res));
+    ((FnDispatch)cl->vtbl[14])(cl, 4, 1, 1); /* 4 groups * 4 threads = 16 */
+    ((FnClose)cl->vtbl[9])(cl);
+    ((FnExec)queue->vtbl[10])(queue, 1, lists);
+    ((FnSignal)queue->vtbl[14])(queue, fence, 2);
+
+    int cs_ok = 1;
+    for (uint32_t i = 0; i < 16; i++) {
+        if (uav_ptr[i] != i * 3u + 7u) cs_ok = 0;
+    }
+
+    printf("D3D12_SMOKE64 %s gpu='%s' uma=%u sm=0x%x sc=%u->%u clear=(%u,%u,%u) tri=(%u,%u,%u) cs=(%u,%u,%u)\n",
+           (clear_ok && tri_ok && cs_ok) ? "PASS" : "FAIL", gpu, arch[2], sm, bb0, bb1,
+           c_px[0], c_px[1], c_px[2], t_px[0], t_px[1], t_px[2], uav_ptr[0], uav_ptr[5], uav_ptr[15]);
+    ExitProcess((clear_ok && tri_ok && cs_ok) ? 0 : 23);
     return 0;
 }

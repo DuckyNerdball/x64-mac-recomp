@@ -115,17 +115,19 @@ typedef struct {
 } D12RootSigObj;
 
 typedef struct {
-    D12ComBase                 base;
-    D12DeviceObj              *dev;
-    D12RootSigObj             *root_sig;
-    id<MTLRenderPipelineState> mtl_pso;
-    id<MTLDepthStencilState>   mtl_dss;
-    uint32_t                   cull_mode;
-    int                        front_ccw;
-    MTLPixelFormat             rtv_fmt[8];
-    uint32_t                   num_rts;
-    MTLPixelFormat             dsv_fmt;
-    uint32_t                   vb_stride[8];
+    D12ComBase                  base;
+    D12DeviceObj               *dev;
+    D12RootSigObj              *root_sig;
+    id<MTLRenderPipelineState>  mtl_pso;
+    id<MTLComputePipelineState> mtl_cpso;
+    uint32_t                    cs_threads[3];
+    id<MTLDepthStencilState>    mtl_dss;
+    uint32_t                    cull_mode;
+    int                         front_ccw;
+    MTLPixelFormat              rtv_fmt[8];
+    uint32_t                    num_rts;
+    MTLPixelFormat              dsv_fmt;
+    uint32_t                    vb_stride[8];
 } D12PsoObj;
 
 typedef struct {
@@ -178,6 +180,13 @@ typedef enum {
     CMD_SET_ROOT_TABLE,
     CMD_DRAW,
     CMD_DRAW_INDEXED,
+    CMD_DISPATCH,
+    CMD_SET_CS_ROOTSIG,
+    CMD_SET_CS_ROOT_CBV,
+    CMD_SET_CS_ROOT_SRV,
+    CMD_SET_CS_ROOT_UAV,
+    CMD_SET_CS_ROOT_CONST,
+    CMD_SET_CS_ROOT_TABLE,
     CMD_COPY_BUFFER,
     CMD_COPY_TEXTURE,
     CMD_COPY_RESOURCE,
@@ -201,6 +210,7 @@ typedef struct {
         struct { uint32_t param_idx; uint64_t gpu_handle; } root_table;
         struct { uint32_t vtx_cnt, inst_cnt, start_vtx, start_inst; } draw;
         struct { uint32_t idx_cnt, inst_cnt, start_idx; int32_t base_vtx; uint32_t start_inst; } draw_idx;
+        struct { uint32_t gx, gy, gz; } dispatch;
         struct { D12ResourceObj *dst, *src; uint64_t dst_off, src_off, num_bytes; } copy_buf;
         struct {
             D12ResourceObj *dst, *src;
@@ -557,6 +567,86 @@ static void cl_DrawIndexedInstanced(CPU64 *c, void *ud) {
     cmd.u.draw_idx.start_inst = (uint32_t)win64_arg_i(c, 5);
     d12_cmd_push(cl, &cmd);
 }
+static void cl_Dispatch(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_DISPATCH;
+    cmd.u.dispatch.gx = (uint32_t)c->rdx;
+    cmd.u.dispatch.gy = (uint32_t)c->r8;
+    cmd.u.dispatch.gz = (uint32_t)c->r9;
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_SetComputeRootSignature(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_CS_ROOTSIG; cmd.u.set_rs.rs = (D12RootSigObj *)(uintptr_t)c->rdx;
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_SetComputeRootDescriptorTable(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_CS_ROOT_TABLE;
+    cmd.u.root_table.param_idx = (uint32_t)c->rdx;
+    cmd.u.root_table.gpu_handle = c->r8;
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_SetComputeRoot32BitConstant(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_CS_ROOT_CONST;
+    cmd.u.root_const.param_idx = (uint32_t)c->rdx;
+    cmd.u.root_const.vals[0] = (uint32_t)c->r8;
+    cmd.u.root_const.offset32 = (uint32_t)c->r9;
+    cmd.u.root_const.count32 = 1;
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_SetComputeRoot32BitConstants(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    uint32_t cnt = (uint32_t)c->r8;
+    uint64_t src = c->r9;
+    if (!cl || !src || cnt == 0) return;
+    if (cnt > 16) cnt = 16;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_CS_ROOT_CONST;
+    cmd.u.root_const.param_idx = (uint32_t)c->rdx;
+    cmd.u.root_const.count32 = cnt;
+    cmd.u.root_const.offset32 = (uint32_t)win64_arg_i(c, 4);
+    memcpy(cmd.u.root_const.vals, (const void *)(uintptr_t)src, cnt * 4);
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_SetComputeRootCBV(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_CS_ROOT_CBV; cmd.u.root_cbv.param_idx = (uint32_t)c->rdx; cmd.u.root_cbv.va = c->r8;
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_SetComputeRootSRV(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_CS_ROOT_SRV; cmd.u.root_cbv.param_idx = (uint32_t)c->rdx; cmd.u.root_cbv.va = c->r8;
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_SetComputeRootUAV(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_CS_ROOT_UAV; cmd.u.root_cbv.param_idx = (uint32_t)c->rdx; cmd.u.root_cbv.va = c->r8;
+    d12_cmd_push(cl, &cmd);
+}
 static void cl_CopyBufferRegion(CPU64 *c, void *ud) {
     (void)ud;
     D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
@@ -800,6 +890,13 @@ typedef struct {
     uint32_t       root_const_len[14];
     D12ResourceObj *srvs[16];
     id<MTLSamplerState> samplers[16];
+    /* Compute binding state */
+    D12RootSigObj *cs_rs;
+    uint64_t       cs_uav_va[8];
+    uint64_t       cs_srv_va[8];
+    uint64_t       cs_cb_va[14];
+    uint32_t       cs_consts[14][16];
+    uint32_t       cs_const_len[14];
 } D12ExecState;
 
 static void d12_bind_draw_state(D12DeviceObj *dev, D12ExecState *st, id<MTLRenderCommandEncoder> enc) {
@@ -1009,6 +1106,83 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
                 }
                 break;
             }
+            case CMD_SET_CS_ROOTSIG: st.cs_rs = c->u.set_rs.rs; break;
+            case CMD_SET_CS_ROOT_CBV: {
+                uint32_t reg = c->u.root_cbv.param_idx;
+                if (st.cs_rs && reg < st.cs_rs->num_params) reg = st.cs_rs->params[reg].shader_reg;
+                if (reg < 14) st.cs_cb_va[reg] = c->u.root_cbv.va;
+                break;
+            }
+            case CMD_SET_CS_ROOT_SRV: {
+                uint32_t reg = c->u.root_cbv.param_idx;
+                if (st.cs_rs && reg < st.cs_rs->num_params) reg = st.cs_rs->params[reg].shader_reg;
+                if (reg < 8) st.cs_srv_va[reg] = c->u.root_cbv.va;
+                break;
+            }
+            case CMD_SET_CS_ROOT_UAV: {
+                uint32_t reg = c->u.root_cbv.param_idx;
+                if (st.cs_rs && reg < st.cs_rs->num_params) reg = st.cs_rs->params[reg].shader_reg;
+                if (reg < 8) st.cs_uav_va[reg] = c->u.root_cbv.va;
+                break;
+            }
+            case CMD_SET_CS_ROOT_CONST: {
+                uint32_t reg = c->u.root_const.param_idx;
+                if (st.cs_rs && reg < st.cs_rs->num_params) reg = st.cs_rs->params[reg].shader_reg;
+                if (reg < 14) {
+                    for (uint32_t k = 0; k < c->u.root_const.count32 && c->u.root_const.offset32 + k < 16; k++) {
+                        st.cs_consts[reg][c->u.root_const.offset32 + k] = c->u.root_const.vals[k];
+                        if (c->u.root_const.offset32 + k + 1 > st.cs_const_len[reg])
+                            st.cs_const_len[reg] = c->u.root_const.offset32 + k + 1;
+                    }
+                    st.cs_cb_va[reg] = 0;
+                }
+                break;
+            }
+            case CMD_SET_CS_ROOT_TABLE: {
+                D12DescSlot *slot = (D12DescSlot *)(uintptr_t)c->u.root_table.gpu_handle;
+                uint32_t reg = c->u.root_table.param_idx;
+                if (st.cs_rs && reg < st.cs_rs->num_params) reg = st.cs_rs->params[reg].shader_reg;
+                if (slot) {
+                    if (slot->type == 5 && reg < 8) st.cs_uav_va[reg] = slot->res ? slot->res->gpu_va : slot->gpu_va;
+                    else if (slot->type == 4 && reg < 8) st.cs_srv_va[reg] = slot->res ? slot->res->gpu_va : slot->gpu_va;
+                    else if (slot->type == 3 && reg < 14) st.cs_cb_va[reg] = slot->gpu_va;
+                }
+                break;
+            }
+            case CMD_DISPATCH: {
+                if (st.pso && st.pso->mtl_cpso && c->u.dispatch.gx && c->u.dispatch.gy && c->u.dispatch.gz) {
+                    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                    [ce setComputePipelineState:st.pso->mtl_cpso];
+                    for (int k = 0; k < 8; k++) {
+                        if (st.cs_uav_va[k]) {
+                            NSUInteger off = 0;
+                            id<MTLBuffer> mb = d12_lookup_buf(dev, st.cs_uav_va[k], &off);
+                            if (mb) [ce setBuffer:mb offset:off atIndex:(NSUInteger)k];
+                        }
+                        if (st.cs_srv_va[k]) {
+                            NSUInteger off = 0;
+                            id<MTLBuffer> mb = d12_lookup_buf(dev, st.cs_srv_va[k], &off);
+                            if (mb) [ce setBuffer:mb offset:off atIndex:(NSUInteger)(8 + k)];
+                        }
+                    }
+                    for (int k = 0; k < 14; k++) {
+                        if (st.cs_cb_va[k]) {
+                            NSUInteger off = 0;
+                            id<MTLBuffer> mb = d12_lookup_buf(dev, st.cs_cb_va[k], &off);
+                            if (mb) [ce setBuffer:mb offset:off atIndex:(NSUInteger)(16 + k)];
+                        } else if (st.cs_const_len[k] > 0) {
+                            [ce setBytes:st.cs_consts[k] length:(NSUInteger)(st.cs_const_len[k] * 4) atIndex:(NSUInteger)(16 + k)];
+                        }
+                    }
+                    uint32_t tx = st.pso->cs_threads[0] ? st.pso->cs_threads[0] : 1;
+                    uint32_t ty = st.pso->cs_threads[1] ? st.pso->cs_threads[1] : 1;
+                    uint32_t tz = st.pso->cs_threads[2] ? st.pso->cs_threads[2] : 1;
+                    [ce dispatchThreadgroups:MTLSizeMake(c->u.dispatch.gx, c->u.dispatch.gy, c->u.dispatch.gz)
+                       threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+                    [ce endEncoding];
+                }
+                break;
+            }
             case CMD_COPY_BUFFER: {
                 D12ResourceObj *dst = c->u.copy_buf.dst, *src = c->u.copy_buf.src;
                 if (dst && src && dst->mtl_buf && src->mtl_buf && c->u.copy_buf.num_bytes) {
@@ -1165,25 +1339,115 @@ static void dev12_CreateCommandAllocator(CPU64 *c, void *ud) {
     c->rax = D12_S_OK;
 }
 
-static id<MTLFunction> d12_compile_shader(id<MTLDevice> mdev, const void *bc, size_t len, int expect_pixel, DxbcTranslated *out_info) {
+/* Optional Apple Metal Shader Converter (libmetalirconverter.dylib) dynamic bridge for SM6 DXIL */
+typedef void *(*FnIRCompilerCreate)(void);
+typedef void  (*FnIRCompilerDestroy)(void *);
+typedef void *(*FnIRObjectCreateFromDXIL)(const uint8_t *, size_t, int);
+typedef void  (*FnIRObjectDestroy)(void *);
+typedef void *(*FnIRCompilerAllocCompileAndLink)(void *, const char *, void *, void **);
+typedef void *(*FnIRMetalLibBinaryCreate)(void);
+typedef void  (*FnIRMetalLibBinaryDestroy)(void *);
+typedef int   (*FnIRObjectGetMetalLibBinary)(void *, int, void *);
+typedef size_t (*FnIRMetalLibGetBytecodeSize)(void *);
+typedef size_t (*FnIRMetalLibGetBytecode)(void *, uint8_t *);
+
+static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void *bc, size_t len, int stage) {
+    static int probed = 0;
+    static void *libh = NULL;
+    static FnIRCompilerCreate f_cc = NULL;
+    static FnIRCompilerDestroy f_cd = NULL;
+    static FnIRObjectCreateFromDXIL f_oc = NULL;
+    static FnIRObjectDestroy f_od = NULL;
+    static FnIRCompilerAllocCompileAndLink f_cl = NULL;
+    static FnIRMetalLibBinaryCreate f_mc = NULL;
+    static FnIRMetalLibBinaryDestroy f_md = NULL;
+    static FnIRObjectGetMetalLibBinary f_gm = NULL;
+    static FnIRMetalLibGetBytecodeSize f_gs = NULL;
+    static FnIRMetalLibGetBytecode f_gb = NULL;
+    if (!probed) {
+        probed = 1;
+        const char *paths[] = {
+            getenv("ELF64_METAL_IR_CONVERTER"),
+            "/usr/local/lib/libmetalirconverter.dylib",
+            "/opt/homebrew/lib/libmetalirconverter.dylib",
+            "libmetalirconverter.dylib",
+        };
+        for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]) && !libh; i++) {
+            if (paths[i] && paths[i][0]) libh = dlopen(paths[i], RTLD_LAZY);
+        }
+        if (libh) {
+            f_cc = (FnIRCompilerCreate)dlsym(libh, "IRCompilerCreate");
+            f_cd = (FnIRCompilerDestroy)dlsym(libh, "IRCompilerDestroy");
+            f_oc = (FnIRObjectCreateFromDXIL)dlsym(libh, "IRObjectCreateFromDXIL");
+            f_od = (FnIRObjectDestroy)dlsym(libh, "IRObjectDestroy");
+            f_cl = (FnIRCompilerAllocCompileAndLink)dlsym(libh, "IRCompilerAllocCompileAndLink");
+            f_mc = (FnIRMetalLibBinaryCreate)dlsym(libh, "IRMetalLibBinaryCreate");
+            f_md = (FnIRMetalLibBinaryDestroy)dlsym(libh, "IRMetalLibBinaryDestroy");
+            f_gm = (FnIRObjectGetMetalLibBinary)dlsym(libh, "IRObjectGetMetalLibBinary");
+            f_gs = (FnIRMetalLibGetBytecodeSize)dlsym(libh, "IRMetalLibGetBytecodeSize");
+            f_gb = (FnIRMetalLibGetBytecode)dlsym(libh, "IRMetalLibGetBytecode");
+        }
+    }
+    if (!f_cc || !f_oc || !f_cl || !f_mc || !f_gm || !f_gs || !f_gb) return nil;
+    /* IRShaderStage: 1=Vertex, 2=Fragment, 5=Compute */
+    int ir_stage = (stage == 2) ? 5 : (stage == 1 ? 2 : 1);
+    void *comp = f_cc();
+    void *dxobj = f_oc((const uint8_t *)bc, len, 0);
+    if (!comp || !dxobj) { if (dxobj) f_od(dxobj); if (comp) f_cd(comp); return nil; }
+    void *err = NULL;
+    void *out_obj = f_cl(comp, NULL, dxobj, &err);
+    id<MTLFunction> fn = nil;
+    if (out_obj) {
+        void *mlb = f_mc();
+        if (mlb && f_gm(out_obj, ir_stage, mlb)) {
+            size_t sz = f_gs(mlb);
+            if (sz > 0) {
+                uint8_t *buf = (uint8_t *)malloc(sz);
+                if (buf && f_gb(mlb, buf) == sz) {
+                    dispatch_data_t dd = dispatch_data_create(buf, sz, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+                    NSError *merr = nil;
+                    id<MTLLibrary> lib = [mdev newLibraryWithData:dd error:&merr];
+                    if (lib && [[lib functionNames] count] > 0) {
+                        fn = [lib newFunctionWithName:[[lib functionNames] objectAtIndex:0]];
+                    }
+                } else {
+                    free(buf);
+                }
+            }
+        }
+        if (mlb) f_md(mlb);
+        f_od(out_obj);
+    }
+    f_od(dxobj);
+    f_cd(comp);
+    return fn;
+}
+
+/* stage: 0=vertex, 1=pixel, 2=compute */
+static id<MTLFunction> d12_compile_shader(id<MTLDevice> mdev, const void *bc, size_t len, int stage, DxbcTranslated *out_info) {
     if (!bc || len < 32) return nil;
     int rc = dxbc_to_msl(bc, len, out_info);
+    if (out_info->is_dxil) {
+        id<MTLFunction> ir_fn = d12_try_metal_ir_converter(mdev, bc, len, stage);
+        if (ir_fn) return ir_fn;
+    }
     if (rc != 0 || !out_info->msl_source) {
-        if (getenv("ELF64_D3D12_TRACE")) fprintf(stderr, "[d3d12] dxbc_to_msl failed rc=%d pixel=%d\n", rc, expect_pixel);
+        if (getenv("ELF64_D3D12_TRACE")) fprintf(stderr, "[d3d12] dxbc_to_msl failed rc=%d stage=%d\n", rc, stage);
         return nil;
     }
-    if (getenv("ELF64_D3D12_TRACE")) fprintf(stderr, "[d3d12] MSL (pixel=%d):\n%s\n", expect_pixel, out_info->msl_source);
+    if (getenv("ELF64_D3D12_TRACE")) fprintf(stderr, "[d3d12] MSL (stage=%d):\n%s\n", stage, out_info->msl_source);
     @autoreleasepool {
         NSString *src = [NSString stringWithUTF8String:out_info->msl_source];
         NSError *err = nil;
         id<MTLLibrary> lib = [mdev newLibraryWithSource:src options:nil error:&err];
         if (!lib) {
             if (getenv("ELF64_D3D12_TRACE")) {
-                fprintf(stderr, "[d3d12] MSL compile error (pixel=%d): %s\n", expect_pixel, [[err localizedDescription] UTF8String]);
+                fprintf(stderr, "[d3d12] MSL compile error (stage=%d): %s\n", stage, [[err localizedDescription] UTF8String]);
             }
             return nil;
         }
-        return [lib newFunctionWithName:(expect_pixel ? @"fs_main" : @"vs_main")];
+        NSString *fn_name = (stage == 2) ? @"cs_main" : (stage == 1 ? @"fs_main" : @"vs_main");
+        return [lib newFunctionWithName:fn_name];
     }
 }
 
@@ -1319,11 +1583,31 @@ static void dev12_CreateGraphicsPipelineState(CPU64 *c, void *ud) {
 static void dev12_CreateComputePipelineState(CPU64 *c, void *ud) {
     (void)ud;
     D12DeviceObj *dev = (D12DeviceObj *)(uintptr_t)c->rcx;
-    uint64_t pp_pso = c->r9;
+    uint64_t d = c->rdx, pp_pso = c->r9;
     if (!dev || !pp_pso) { c->rax = D12_E_INVALIDARG; return; }
     D12PsoObj *pso = (D12PsoObj *)calloc(1, sizeof(D12PsoObj));
     pso->base.lpVtbl = g_vt_d12_pso; pso->base.kind = D12_COM_PSO; pso->base.refcount = 1;
     pso->dev = dev;
+    pso->cs_threads[0] = 1; pso->cs_threads[1] = 1; pso->cs_threads[2] = 1;
+    if (d) {
+        pso->root_sig = (D12RootSigObj *)(uintptr_t)R64(d + 0x00);
+        const void *cs_bc = (const void *)(uintptr_t)R64(d + 0x08);
+        size_t      cs_sz = (size_t)R64(d + 0x10);
+        DxbcTranslated cs_info;
+        memset(&cs_info, 0, sizeof(cs_info));
+        id<MTLFunction> cs_fn = d12_compile_shader(dev->mtl_dev, cs_bc, cs_sz, 2, &cs_info);
+        if (cs_info.cs_threads[0]) pso->cs_threads[0] = cs_info.cs_threads[0];
+        if (cs_info.cs_threads[1]) pso->cs_threads[1] = cs_info.cs_threads[1];
+        if (cs_info.cs_threads[2]) pso->cs_threads[2] = cs_info.cs_threads[2];
+        if (cs_fn) {
+            NSError *err = nil;
+            pso->mtl_cpso = [dev->mtl_dev newComputePipelineStateWithFunction:cs_fn error:&err];
+            if (!pso->mtl_cpso && getenv("ELF64_D3D12_TRACE")) {
+                fprintf(stderr, "[d3d12] Compute PSO error: %s\n", [[err localizedDescription] UTF8String]);
+            }
+        }
+        free(cs_info.msl_source);
+    }
     W64(pp_pso, (uint64_t)(uintptr_t)pso);
     c->rax = D12_S_OK;
 }
@@ -1734,6 +2018,7 @@ static void init_d3d12_vtables(void) {
     g_vt_d12_cmdlist[10] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::Reset", cl_Reset, NULL);
     g_vt_d12_cmdlist[12] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::DrawInstanced", cl_DrawInstanced, NULL);
     g_vt_d12_cmdlist[13] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::DrawIndexedInstanced", cl_DrawIndexedInstanced, NULL);
+    g_vt_d12_cmdlist[14] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::Dispatch", cl_Dispatch, NULL);
     g_vt_d12_cmdlist[15] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::CopyBufferRegion", cl_CopyBufferRegion, NULL);
     g_vt_d12_cmdlist[16] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::CopyTextureRegion", cl_CopyTextureRegion, NULL);
     g_vt_d12_cmdlist[17] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::CopyResource", cl_CopyResource, NULL);
@@ -1741,11 +2026,18 @@ static void init_d3d12_vtables(void) {
     g_vt_d12_cmdlist[21] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::RSSetViewports", cl_RSSetViewports, NULL);
     g_vt_d12_cmdlist[22] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::RSSetScissorRects", cl_RSSetScissorRects, NULL);
     g_vt_d12_cmdlist[25] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetPipelineState", cl_SetPipelineState, NULL);
+    g_vt_d12_cmdlist[29] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRootSignature", cl_SetComputeRootSignature, NULL);
     g_vt_d12_cmdlist[30] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetGraphicsRootSignature", cl_SetGraphicsRootSignature, NULL);
+    g_vt_d12_cmdlist[31] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRootDescriptorTable", cl_SetComputeRootDescriptorTable, NULL);
     g_vt_d12_cmdlist[32] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetGraphicsRootDescriptorTable", cl_SetGraphicsRootDescriptorTable, NULL);
+    g_vt_d12_cmdlist[33] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRoot32BitConstant", cl_SetComputeRoot32BitConstant, NULL);
     g_vt_d12_cmdlist[34] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstant", cl_SetGraphicsRoot32BitConstant, NULL);
+    g_vt_d12_cmdlist[35] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRoot32BitConstants", cl_SetComputeRoot32BitConstants, NULL);
     g_vt_d12_cmdlist[36] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetGraphicsRoot32BitConstants", cl_SetGraphicsRoot32BitConstants, NULL);
+    g_vt_d12_cmdlist[37] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRootConstantBufferView", cl_SetComputeRootCBV, NULL);
     g_vt_d12_cmdlist[38] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView", cl_SetGraphicsRootConstantBufferView, NULL);
+    g_vt_d12_cmdlist[39] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRootShaderResourceView", cl_SetComputeRootSRV, NULL);
+    g_vt_d12_cmdlist[41] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView", cl_SetComputeRootUAV, NULL);
     g_vt_d12_cmdlist[43] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::IASetIndexBuffer", cl_IASetIndexBuffer, NULL);
     g_vt_d12_cmdlist[44] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::IASetVertexBuffers", cl_IASetVertexBuffers, NULL);
     g_vt_d12_cmdlist[46] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::OMSetRenderTargets", cl_OMSetRenderTargets, NULL);

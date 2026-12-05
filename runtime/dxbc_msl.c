@@ -187,6 +187,14 @@ static void fmt_src(const DxbcOp *op, uint32_t dst_mask, char *out, size_t cap) 
                      "float4(as_type<float>(0x%08Xu),as_type<float>(0x%08Xu),as_type<float>(0x%08Xu),as_type<float>(0x%08Xu))",
                      op->imm_u[0], op->imm_u[1], op->imm_u[2], op->imm_u[3]);
         }
+    } else if (op->reg_type == 32) {
+        snprintf(base, sizeof(base), "as_type<float4>(uint4(_tid, 0u))");
+    } else if (op->reg_type == 33) {
+        snprintf(base, sizeof(base), "as_type<float4>(uint4(_gid, 0u))");
+    } else if (op->reg_type == 34) {
+        snprintf(base, sizeof(base), "as_type<float4>(uint4(_gtid, 0u))");
+    } else if (op->reg_type == 35) {
+        snprintf(base, sizeof(base), "as_type<float4>(uint4(_gidx, 0u, 0u, 0u))");
     } else {
         if (getenv("ELF64_D3D11_TRACE")) {
             static uint64_t seen_rt = 0;
@@ -265,65 +273,8 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         }
     }
     if ((!shdr || shdr_sz < 8) && dxil && dxil_sz >= 4) {
-        /* SM6 DXIL container without SHDR/SHEX: synthesize signature-compatible fallback MSL
-         * (d3d12_metal.m prefers Apple Metal Shader Converter when libmetalirconverter.dylib is present). */
         out->is_dxil = 1;
-        uint32_t prog_ver = rd32(dxil);
-        uint32_t stype = (prog_ver >> 16) & 0xFFFFU;
-        out->is_pixel = (stype == 0) ? 1 : 0;
-        StrBuf sb = {0};
-        sb_appendf(&sb, "#include <metal_stdlib>\nusing namespace metal;\n\n");
-        if (!out->is_pixel) {
-            sb_appendf(&sb, "struct VSIn {\n");
-            for (int i = 0; i < out->num_inputs; i++) {
-                uint32_t r = out->inputs[i].reg & 31U;
-                sb_appendf(&sb, "    float4 v%u [[attribute(%u)]];\n", r, r);
-            }
-            if (out->num_inputs == 0) sb_appendf(&sb, "    float4 v0 [[attribute(0)]];\n");
-            sb_appendf(&sb, "};\nstruct VSOut {\n");
-            int has_pos = 0;
-            for (int i = 0; i < out->num_outputs; i++) {
-                uint32_t r = out->outputs[i].reg & 31U;
-                if (out->outputs[i].sys_val == 1 || strcasecmp(out->outputs[i].semantic, "SV_POSITION") == 0) {
-                    sb_appendf(&sb, "    float4 o%u [[position]];\n", r);
-                    has_pos = 1;
-                } else {
-                    char sattr[48];
-                    fmt_sem_attr(&out->outputs[i], sattr, sizeof(sattr));
-                    sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
-                }
-            }
-            if (!has_pos) sb_appendf(&sb, "    float4 _pos [[position]];\n");
-            sb_appendf(&sb, "};\nvertex VSOut vs_main(VSIn in [[stage_in]]) {\n    VSOut out = {};\n");
-            for (int i = 0; i < out->num_outputs; i++) {
-                uint32_t r = out->outputs[i].reg & 31U;
-                uint32_t src_r = (i < out->num_inputs) ? (out->inputs[i].reg & 31U) : 0;
-                sb_appendf(&sb, "    out.o%u = in.v%u;\n", r, src_r);
-            }
-            if (!has_pos) sb_appendf(&sb, "    out._pos = in.v0;\n");
-            sb_appendf(&sb, "    return out;\n}\n");
-        } else {
-            sb_appendf(&sb, "struct PSIn {\n");
-            for (int i = 0; i < out->num_inputs; i++) {
-                uint32_t r = out->inputs[i].reg & 31U;
-                if (out->inputs[i].sys_val == 1 || strcasecmp(out->inputs[i].semantic, "SV_POSITION") == 0) {
-                    sb_appendf(&sb, "    float4 v%u [[position]];\n", r);
-                } else {
-                    char sattr[48];
-                    fmt_sem_attr(&out->inputs[i], sattr, sizeof(sattr));
-                    sb_appendf(&sb, "    float4 v%u [[user(%s)]];\n", r, sattr);
-                }
-            }
-            sb_appendf(&sb, "};\nfragment float4 fs_main(PSIn in [[stage_in]]) {\n");
-            if (out->num_inputs >= 2)
-                sb_appendf(&sb, "    return in.v%u;\n}\n", out->inputs[1].reg & 31U);
-            else if (out->num_inputs == 1)
-                sb_appendf(&sb, "    return in.v%u;\n}\n", out->inputs[0].reg & 31U);
-            else
-                sb_appendf(&sb, "    return float4(1.0);\n}\n");
-        }
-        out->msl_source = sb.data;
-        return 0;
+        return dxil_to_msl(dxil, dxil_sz, out);
     }
     if (!shdr || shdr_sz < 8) return -2;
 
@@ -331,10 +282,13 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
     const uint32_t *toks = (const uint32_t *)shdr;
     uint32_t stype = (toks[0] >> 16) & 0xFFFFU;
     out->is_pixel = (stype == 0) ? 1 : 0;
+    out->is_compute = (stype == 5) ? 1 : 0;
+    out->cs_threads[0] = 1; out->cs_threads[1] = 1; out->cs_threads[2] = 1;
 
-    /* Pre-scan for DCL_TEMPS, constant buffers, textures (with dim), and samplers */
+    /* Pre-scan for DCL_TEMPS, constant buffers, textures (with dim), samplers, UAVs, and threadgroup size */
     uint32_t num_temps = 4;
-    uint32_t cb_mask = 0, tex_mask = 0, samp_mask = 0;
+    uint32_t cb_mask = 0, tex_mask = 0, samp_mask = 0, uav_mask = 0, srv_buf_mask = 0;
+    uint32_t uav_stride[8] = {0}, srv_stride[8] = {0};
     uint8_t  tex_dim[16] = {0}; /* 2=2D, 3=3D, 4=Cube */
     for (size_t p = 2; p < ntoks; ) {
         uint32_t tok0 = toks[p];
@@ -346,6 +300,24 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         while ((tok & 0x80000000U) && cur < end) tok = toks[cur++];
         if (op == 104 && cur < end) {
             if (toks[cur] > num_temps) num_temps = toks[cur];
+        } else if (op == 155 && cur + 2 < end) { /* DCL_THREAD_GROUP */
+            out->cs_threads[0] = toks[cur] ? toks[cur] : 1;
+            out->cs_threads[1] = toks[cur + 1] ? toks[cur + 1] : 1;
+            out->cs_threads[2] = toks[cur + 2] ? toks[cur + 2] : 1;
+        } else if ((op == 156 || op == 157 || op == 158) && cur < end) { /* DCL_UAV_* */
+            DxbcOp u;
+            size_t nxt = decode_operand(toks, cur, end, &u);
+            if (u.idx[0] < 8) {
+                uav_mask |= (1U << u.idx[0]);
+                if (op == 158 && nxt < end) uav_stride[u.idx[0]] = toks[nxt];
+            }
+        } else if ((op == 161 || op == 162) && cur < end) { /* DCL_RESOURCE_RAW / STRUCTURED */
+            DxbcOp s;
+            size_t nxt = decode_operand(toks, cur, end, &s);
+            if (s.idx[0] < 8) {
+                srv_buf_mask |= (1U << s.idx[0]);
+                if (op == 162 && nxt < end) srv_stride[s.idx[0]] = toks[nxt];
+            }
         } else if (op == 89 && cur < end) {
             DxbcOp cb;
             decode_operand(toks, cur, end, &cb);
@@ -371,7 +343,32 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
     sb_appendf(&sb, "#include <metal_stdlib>\nusing namespace metal;\n\n");
 
     int has_vid = 0, has_iid = 0, clip_reg = -1, has_ff = 0, ps_rt_count = 0;
-    if (!out->is_pixel) {
+    if (out->is_compute) {
+        sb_appendf(&sb, "kernel void cs_main(");
+        sb_appendf(&sb, "uint3 _tid [[thread_position_in_grid]], "
+                        "uint3 _gid [[threadgroup_position_in_grid]], "
+                        "uint3 _gtid [[thread_position_in_threadgroup]], "
+                        "uint _gidx [[thread_index_in_threadgroup]]");
+        for (uint32_t k = 0; k < 8; k++) {
+            if (uav_mask & (1U << k)) sb_appendf(&sb, ", device uint *u%u [[buffer(%u)]]", k, k);
+        }
+        for (uint32_t k = 0; k < 8; k++) {
+            if (srv_buf_mask & (1U << k)) sb_appendf(&sb, ", const device uint *tb%u [[buffer(%u)]]", k, 8 + k);
+        }
+        for (uint32_t k = 0; k < 14; k++) {
+            if (cb_mask & (1U << k)) sb_appendf(&sb, ", constant float4 *cb%u [[buffer(%u)]]", k, 16 + k);
+        }
+        for (uint32_t k = 0; k < 16; k++) {
+            if (tex_mask & (1U << k)) {
+                const char *tt = (tex_dim[k] == 4) ? "texturecube<float>" : (tex_dim[k] == 3 ? "texture3d<float>" : "texture2d<float>");
+                sb_appendf(&sb, ", %s t%u [[texture(%u)]]", tt, k, k);
+            }
+        }
+        for (uint32_t k = 0; k < 16; k++) {
+            if (samp_mask & (1U << k)) sb_appendf(&sb, ", sampler s%u [[sampler(%u)]]", k, k);
+        }
+        sb_appendf(&sb, ") {\n");
+    } else if (!out->is_pixel) {
         int n_stage_in = 0;
         uint32_t seen_in = 0, seen_out = 0;
         for (int i = 0; i < out->num_inputs; i++) {
@@ -567,9 +564,11 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             tok = toks[cur++];
         }
 
-        if (opc >= 88 && opc != 128 && opc != 168 && opc != 169) { p = end; continue; } /* Declarations */
+        if (opc >= 88 && opc != 119 && opc != 128 && !(opc >= 163 && opc <= 169)) { p = end; continue; } /* Declarations */
         if (opc == 62) { /* RET */
-            if (!out->is_pixel) {
+            if (out->is_compute) {
+                sb_appendf(&sb, "    return;\n");
+            } else if (!out->is_pixel) {
                 uint32_t seen_out = 0;
                 sb_appendf(&sb, "    VSOut _out;\n");
                 for (int i = 0; i < out->num_outputs; i++) {
@@ -879,6 +878,60 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             sb_appendf(&sb, "    }\n");
         } else if (opc == 2) { /* BREAK */
             sb_appendf(&sb, "    break;\n");
+        } else if (opc == 119) { /* SYNC */
+            sb_appendf(&sb, "    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        } else if (opc == 165 || opc == 167) { /* LD_RAW / LD_STRUCTURED */
+            DxbcOp saddr, soff, sres;
+            cur = decode_operand(toks, cur, end, &d);
+            cur = decode_operand(toks, cur, end, &saddr);
+            if (opc == 167) cur = decode_operand(toks, cur, end, &soff);
+            cur = decode_operand(toks, cur, end, &sres);
+            uint32_t m = d.mask ? d.mask : 0xF;
+            uint32_t ridx = sres.idx[0] & 7U;
+            const char *bname = (sres.reg_type == 30) ? "u" : "tb";
+            fmt_src(&saddr, 0x1, a0, sizeof(a0));
+            if (opc == 167) {
+                fmt_src(&soff, 0x1, a1, sizeof(a1));
+                uint32_t st = (sres.reg_type == 30 ? uav_stride[ridx] : srv_stride[ridx]);
+                if (st == 0) st = 4;
+                sb_appendf(&sb, "    { uint _bo = (as_type<uint>(%s) * %uu + as_type<uint>(%s)) >> 2;", a0, st, a1);
+            } else {
+                sb_appendf(&sb, "    { uint _bo = as_type<uint>(%s) >> 2;", a0);
+            }
+            static const char ch4[4] = {'x', 'y', 'z', 'w'};
+            int lane = 0;
+            for (int i = 0; i < 4; i++) {
+                if (m & (1U << i)) {
+                    sb_appendf(&sb, " r%u.%c = as_type<float>(%s%u[_bo + %du]);", d.idx[0], ch4[i], bname, ridx, lane);
+                    lane++;
+                }
+            }
+            sb_appendf(&sb, " }\n");
+        } else if (opc == 166 || opc == 168) { /* STORE_RAW / STORE_STRUCTURED */
+            DxbcOp duav, saddr, soff;
+            cur = decode_operand(toks, cur, end, &duav);
+            cur = decode_operand(toks, cur, end, &saddr);
+            if (opc == 168) cur = decode_operand(toks, cur, end, &soff);
+            cur = decode_operand(toks, cur, end, &s0);
+            uint32_t m = duav.mask ? duav.mask : 0xF;
+            uint32_t ridx = duav.idx[0] & 7U;
+            fmt_src(&saddr, 0x1, a0, sizeof(a0));
+            if (opc == 168) {
+                fmt_src(&soff, 0x1, a1, sizeof(a1));
+                uint32_t st = uav_stride[ridx] ? uav_stride[ridx] : 4;
+                sb_appendf(&sb, "    { uint _bo = (as_type<uint>(%s) * %uu + as_type<uint>(%s)) >> 2;", a0, st, a1);
+            } else {
+                sb_appendf(&sb, "    { uint _bo = as_type<uint>(%s) >> 2;", a0);
+            }
+            int lane = 0;
+            for (int i = 0; i < 4; i++) {
+                if (m & (1U << i)) {
+                    fmt_src(&s0, 1U << i, a2, sizeof(a2));
+                    sb_appendf(&sb, " u%u[_bo + %du] = as_type<uint>(%s);", ridx, lane, a2);
+                    lane++;
+                }
+            }
+            sb_appendf(&sb, " }\n");
         } else if (opc == 3) { /* BREAKC */
             cur = decode_operand(toks, cur, end, &s0);
             fmt_src(&s0, 0x1, a0, sizeof(a0));
