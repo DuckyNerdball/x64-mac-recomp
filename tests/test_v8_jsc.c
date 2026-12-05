@@ -417,6 +417,48 @@ int main(void) {
     crc = rt_crc32c(crc, (uint64_t)'9', 1) ^ 0xFFFFFFFFU;
     assert(crc == 0xE3069283U); /* RFC 3720 CRC32C("123456789") */
 
-    printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+thunk+seh+dns=ok)\n");
+    /* Win32 compat shims (LocalAlloc, lstrcmpiW, Rect, Path*W, GUID/CLSID, DWM, timeGetTime, inet_ntop, GetAddrInfoW, oleaut32#8) */
+    call_shim("LocalAlloc", 0x40, 32, 0, 0, 0);
+    assert(g_cpu.rax != 0);
+    call_shim("LocalFree", g_cpu.rax, 0, 0, 0, 0);
+    uint16_t wa[] = { 'H','e','l','l','o',0 }, wb[] = { 'h','E','L','L','O',0 };
+    call_shim("lstrcmpiW", (uint64_t)(uintptr_t)wa, (uint64_t)(uintptr_t)wb, 0, 0, 0);
+    assert(g_cpu.rax == 0);
+    int32_t rc1[4] = { 10, 20, 50, 60 }, rc2[4] = { 30, 40, 80, 90 }, rco[4] = {0};
+    call_shim("InflateRect", (uint64_t)(uintptr_t)rc1, 5, 5, 0, 0);
+    assert(rc1[0] == 5 && rc1[1] == 15 && rc1[2] == 55 && rc1[3] == 65);
+    call_shim("IntersectRect", (uint64_t)(uintptr_t)rco, (uint64_t)(uintptr_t)rc1, (uint64_t)(uintptr_t)rc2, 0, 0);
+    assert(g_cpu.rax == 1 && rco[0] == 30 && rco[1] == 40 && rco[2] == 55 && rco[3] == 65);
+    uint16_t wp[] = { 'C',':','\\','a','\\','f','o','o','.','t','x','t',0 };
+    uint16_t wpat[] = { '*','.','T','X','T',0 };
+    call_shim("PathFindFileNameW", (uint64_t)(uintptr_t)wp, 0, 0, 0, 0);
+    assert((uint16_t *)(uintptr_t)g_cpu.rax == wp + 5);
+    call_shim("PathFindExtensionW", (uint64_t)(uintptr_t)wp, 0, 0, 0, 0);
+    assert((uint16_t *)(uintptr_t)g_cpu.rax == wp + 8);
+    call_shim("PathMatchSpecW", (uint64_t)(uintptr_t)wp, (uint64_t)(uintptr_t)wpat, 0, 0, 0);
+    assert(g_cpu.rax == 1);
+    uint8_t guid[16] = {0};
+    call_shim("CoCreateGuid", (uint64_t)(uintptr_t)guid, 0, 0, 0, 0);
+    assert(g_cpu.rax == 0 && (guid[7] & 0xF0) == 0x40 && (guid[8] & 0xC0) == 0x80);
+    uint16_t wclsid[] = { '{','1','2','3','4','5','6','7','8','-','9','a','b','c','-','d','e','f','0','-','1','1','2','2','-','3','3','4','4','5','5','6','6','7','7','8','8','}',0 };
+    uint8_t clsid[16] = {0};
+    call_shim("CLSIDFromString", (uint64_t)(uintptr_t)wclsid, (uint64_t)(uintptr_t)clsid, 0, 0, 0);
+    assert(g_cpu.rax == 0 && R32((uint64_t)(uintptr_t)clsid) == 0x12345678U && clsid[15] == 0x88);
+    uint32_t dwm_on = 0;
+    call_shim("DwmIsCompositionEnabled", (uint64_t)(uintptr_t)&dwm_on, 0, 0, 0, 0);
+    assert(g_cpu.rax == 0 && dwm_on == 1);
+    uint8_t ip4[4] = { 127, 0, 0, 1 }; char ipbuf[32] = {0};
+    call_shim("inet_ntop", 2, (uint64_t)(uintptr_t)ip4, (uint64_t)(uintptr_t)ipbuf, sizeof(ipbuf), 0);
+    assert(g_cpu.rax != 0 && strcmp(ipbuf, "127.0.0.1") == 0);
+    uint16_t wloc[] = { '1','2','7','.','0','.','0','.','1',0 };
+    uint64_t aiw = 0;
+    call_shim("GetAddrInfoW", (uint64_t)(uintptr_t)wloc, 0, 0, (uint64_t)(uintptr_t)&aiw, 0);
+    assert(g_cpu.rax == 0 && aiw != 0 && R32(aiw + 4) == 2);
+    call_shim("FreeAddrInfoW", aiw, 0, 0, 0, 0);
+    uint8_t var24[24]; memset(var24, 0xAA, sizeof(var24));
+    call_shim("oleaut32.dll!#8", (uint64_t)(uintptr_t)var24, 0, 0, 0, 0);
+    assert(R16((uint64_t)(uintptr_t)var24) == 0); /* VariantInit sets VT_EMPTY */
+
+    printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+thunk+seh+dns+compat=ok)\n");
     return 0;
 }

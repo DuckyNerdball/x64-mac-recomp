@@ -1,0 +1,1261 @@
+#include "runtime64.h"
+#include "win64_abi.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <pwd.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+#include <wctype.h>
+
+static void w_c_ret0(CPU64 *c, void *ud)       { (void)ud; c->rax = 0; }
+static void w_c_ret1(CPU64 *c, void *ud)       { (void)ud; c->rax = 1; }
+static void w_c_ret_inv(CPU64 *c, void *ud)    { (void)ud; c->rax = ~0ULL; }
+static void w_c_ret_err2(CPU64 *c, void *ud)   { (void)ud; c->rax = 2; }
+static void w_c_ret_err5(CPU64 *c, void *ud)   { (void)ud; c->rax = 5; }
+static void w_c_ret_efail(CPU64 *c, void *ud)  { (void)ud; c->rax = 0x80004005ULL; /* E_FAIL */ }
+static void w_c_ret_enoif(CPU64 *c, void *ud)  { (void)ud; c->rax = 0x80004002ULL; /* E_NOINTERFACE */ }
+static void w_c_ret_enotimpl(CPU64 *c, void *ud) { (void)ud; c->rax = 0x80004001ULL; /* E_NOTIMPL */ }
+
+/* ---- Kernel32: memory, strings, environment, process/system info, threadpool, SList ---- */
+
+static void w_LocalAlloc(CPU64 *c, void *ud) {
+    (void)ud;
+    size_t sz = (size_t)c->rdx;
+    if (sz == 0) sz = 1;
+    void *p = calloc(1, sz);
+    c->rax = (uint64_t)(uintptr_t)p;
+}
+static void w_LocalReAlloc(CPU64 *c, void *ud) {
+    (void)ud;
+    void *p = (void *)(uintptr_t)c->rcx;
+    size_t sz = (size_t)c->rdx;
+    c->rax = (uint64_t)(uintptr_t)realloc(p, sz ? sz : 1);
+}
+static void w_lstrcmpiA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *a = (const char *)(uintptr_t)c->rcx;
+    const char *b = (const char *)(uintptr_t)c->rdx;
+    if (!a) a = "";
+    if (!b) b = "";
+    c->rax = (uint64_t)(int64_t)strcasecmp(a, b);
+}
+static void w_lstrcmpiW(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *a = (const uint16_t *)(uintptr_t)c->rcx;
+    const uint16_t *b = (const uint16_t *)(uintptr_t)c->rdx;
+    if (!a && !b) { c->rax = 0; return; }
+    if (!a) { c->rax = (uint64_t)-1LL; return; }
+    if (!b) { c->rax = 1; return; }
+    while (*a && *b) {
+        wint_t ca = towlower((wint_t)*a), cb = towlower((wint_t)*b);
+        if (ca != cb) { c->rax = (uint64_t)(int64_t)((int)ca - (int)cb); return; }
+        a++; b++;
+    }
+    c->rax = (uint64_t)(int64_t)((int)*a - (int)*b);
+}
+static void w_lstrcmpW(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *a = (const uint16_t *)(uintptr_t)c->rcx;
+    const uint16_t *b = (const uint16_t *)(uintptr_t)c->rdx;
+    if (!a && !b) { c->rax = 0; return; }
+    if (!a) { c->rax = (uint64_t)-1LL; return; }
+    if (!b) { c->rax = 1; return; }
+    while (*a && *b && *a == *b) { a++; b++; }
+    c->rax = (uint64_t)(int64_t)((int)*a - (int)*b);
+}
+
+static size_t expand_env_u8(const char *src, char *out, size_t cap) {
+    size_t oi = 0;
+    if (!src) src = "";
+    for (size_t i = 0; src[i]; ) {
+        if (src[i] == '%') {
+            const char *end = strchr(src + i + 1, '%');
+            if (end && end > src + i + 1 && (size_t)(end - (src + i + 1)) < 128) {
+                char var[128];
+                size_t vl = (size_t)(end - (src + i + 1));
+                memcpy(var, src + i + 1, vl);
+                var[vl] = 0;
+                const char *val = getenv(var);
+                if (!val && (strcasecmp(var, "USERPROFILE") == 0 || strcasecmp(var, "HOME") == 0))
+                    val = getenv("HOME");
+                if (!val && (strcasecmp(var, "TEMP") == 0 || strcasecmp(var, "TMP") == 0))
+                    val = "/tmp";
+                if (!val && (strcasecmp(var, "APPDATA") == 0 || strcasecmp(var, "LOCALAPPDATA") == 0))
+                    val = getenv("HOME");
+                if (!val && (strcasecmp(var, "SystemRoot") == 0 || strcasecmp(var, "WINDIR") == 0))
+                    val = "C:\\Windows";
+                if (val) {
+                    size_t l = strlen(val);
+                    if (out && oi + 1 < cap) {
+                        size_t cp = (oi + l < cap) ? l : (cap - 1 - oi);
+                        memcpy(out + oi, val, cp);
+                    }
+                    oi += l;
+                    i = (size_t)(end - src) + 1;
+                    continue;
+                }
+            }
+        }
+        if (out && oi + 1 < cap) out[oi] = src[i];
+        oi++;
+        i++;
+    }
+    if (out && cap > 0) out[(oi < cap) ? oi : (cap - 1)] = 0;
+    return oi + 1;
+}
+static void w_ExpandEnvironmentStringsA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *src = (const char *)(uintptr_t)c->rcx;
+    char *dst = (char *)(uintptr_t)c->rdx;
+    size_t cap = (size_t)(uint32_t)c->r8;
+    c->rax = (uint64_t)expand_env_u8(src, dst, cap);
+}
+static void w_ExpandEnvironmentStringsW(CPU64 *c, void *ud) {
+    (void)ud;
+    char src_u8[2048], exp_u8[4096];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, src_u8, sizeof(src_u8));
+    expand_env_u8(src_u8, exp_u8, sizeof(exp_u8));
+    size_t need = strlen(exp_u8) + 1;
+    uint16_t *dst = (uint16_t *)(uintptr_t)c->rdx;
+    size_t cap = (size_t)(uint32_t)c->r8;
+    if (dst && cap > 0) win32_u8_to_w16(exp_u8, dst, cap);
+    c->rax = (uint64_t)need;
+}
+
+static void w_GetVersionExW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t p = c->rcx;
+    if (!p) { c->rax = 0; return; }
+    uint32_t sz = R32(p);
+    if (sz < 276) { c->rax = 0; return; }
+    W32(p + 4, 10);    /* dwMajorVersion */
+    W32(p + 8, 0);     /* dwMinorVersion */
+    W32(p + 12, 19045);/* dwBuildNumber */
+    W32(p + 16, 2);    /* VER_PLATFORM_WIN32_NT */
+    W16(p + 20, 0);    /* szCSDVersion[0] */
+    if (sz >= 284) {
+        W16(p + 276, 0); W16(p + 278, 0); /* ServicePackMajor/Minor */
+        W16(p + 280, 0x100); /* SuiteMask */
+        W8(p + 282, 1);      /* VER_NT_WORKSTATION */
+    }
+    c->rax = 1;
+}
+static void w_GetProductInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t out = win64_arg_i(c, 4);
+    if (out) W32(out, 48); /* PRODUCT_PROFESSIONAL */
+    c->rax = 1;
+}
+static void w_GetProcessId(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = (uint64_t)(uint32_t)getpid();
+}
+static void w_ProcessIdToSessionId(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) W32(c->rdx, 1);
+    c->rax = 1;
+}
+static void w_IsWow64Process(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) W32(c->rdx, 0); /* native 64-bit, not WOW64 */
+    c->rax = 1;
+}
+static void w_CheckRemoteDebuggerPresent(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) W32(c->rdx, 0);
+    c->rax = 1;
+}
+static void w_GetSystemDirectoryA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *s = "C:\\Windows\\System32";
+    size_t len = strlen(s);
+    if (c->rcx && c->rdx > len) memcpy((void *)(uintptr_t)c->rcx, s, len + 1);
+    c->rax = (uint64_t)len;
+}
+static void w_GetSystemDirectoryW(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *s = "C:\\Windows\\System32";
+    size_t len = strlen(s);
+    if (c->rcx && c->rdx > len) win32_u8_to_w16(s, (uint16_t *)(uintptr_t)c->rcx, (size_t)c->rdx);
+    c->rax = (uint64_t)len;
+}
+static void w_GetWindowsDirectoryW(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *s = "C:\\Windows";
+    size_t len = strlen(s);
+    if (c->rcx && c->rdx > len) win32_u8_to_w16(s, (uint16_t *)(uintptr_t)c->rcx, (size_t)c->rdx);
+    c->rax = (uint64_t)len;
+}
+static void w_GetDiskFreeSpaceW(CPU64 *c, void *ud) {
+    (void)ud;
+    char path_u8[1024] = "/", posix_p[1024] = "/";
+    if (c->rcx) {
+        win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, path_u8, sizeof(path_u8));
+        win32_path_to_posix(path_u8, posix_p, sizeof(posix_p));
+    }
+    struct statvfs st;
+    if (statvfs(posix_p, &st) != 0 && statvfs("/", &st) != 0) { c->rax = 0; return; }
+    uint32_t bps = 4096;
+    uint32_t spc = (st.f_frsize >= bps) ? (uint32_t)(st.f_frsize / bps) : 1;
+    if (c->rdx) W32(c->rdx, spc);
+    if (c->r8)  W32(c->r8, bps);
+    if (c->r9)  W32(c->r9, (uint32_t)(st.f_bavail > 0xFFFFFFFFULL ? 0xFFFFFFFFU : st.f_bavail));
+    uint64_t tot_va = win64_arg_i(c, 4);
+    if (tot_va) W32(tot_va, (uint32_t)(st.f_blocks > 0xFFFFFFFFULL ? 0xFFFFFFFFU : st.f_blocks));
+    c->rax = 1;
+}
+static void w_GetVolumePathNameW(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *root = "C:\\";
+    if (c->rdx && c->r8 >= 4) {
+        win32_u8_to_w16(root, (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
+        c->rax = 1;
+    } else c->rax = 0;
+}
+static void w_GetSystemPowerStatus(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0; return; }
+    /* SYSTEM_POWER_STATUS (12B): ACLineStatus=1, BatteryFlag=1, BatteryLifePercent=100, SystemStatusFlag=0, BatteryLifeTime=-1, BatteryFullLifeTime=-1 */
+    W8(c->rcx + 0, 1);
+    W8(c->rcx + 1, 1);
+    W8(c->rcx + 2, 100);
+    W8(c->rcx + 3, 0);
+    W32(c->rcx + 4, 0xFFFFFFFFU);
+    W32(c->rcx + 8, 0xFFFFFFFFU);
+    c->rax = 1;
+}
+static void w_QueryUnbiasedInterruptTime(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0; return; }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t ticks = (uint64_t)ts.tv_sec * 10000000ULL + (uint64_t)ts.tv_nsec / 100ULL;
+    W64(c->rcx, ticks);
+    c->rax = 1;
+}
+static void w_QueryThreadCycleTime(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        W64(c->rdx, (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec);
+    }
+    c->rax = 1;
+}
+static void w_CreateHardLinkW(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx) { c->rax = 0; return; }
+    char dst_u8[1024], src_u8[1024], dst_p[1024], src_p[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, dst_u8, sizeof(dst_u8));
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, src_u8, sizeof(src_u8));
+    win32_path_to_posix(dst_u8, dst_p, sizeof(dst_p));
+    win32_path_to_posix(src_u8, src_p, sizeof(src_p));
+    c->rax = (link(src_p, dst_p) == 0) ? 1 : 0;
+}
+static void w_CreateMutexW(CPU64 *c, void *ud) {
+    (void)ud;
+    static uint64_t next_mtx = 0x31000ULL;
+    c->rax = __atomic_fetch_add(&next_mtx, 1, __ATOMIC_RELAXED);
+}
+static void w_CreateJobObjectW(CPU64 *c, void *ud) {
+    (void)ud;
+    static uint64_t next_job = 0x32000ULL;
+    c->rax = __atomic_fetch_add(&next_job, 1, __ATOMIC_RELAXED);
+}
+static void w_IsProcessInJob(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->r8) W32(c->r8, 0);
+    c->rax = 1;
+}
+static void w_GetPriorityClass(CPU64 *c, void *ud) { (void)ud; c->rax = 0x20; /* NORMAL_PRIORITY_CLASS */ }
+static void w_GetProcessHandleCount(CPU64 *c, void *ud) { (void)ud; if (c->rdx) W32(c->rdx, 32); c->rax = 1; }
+static void w_GetProcessHeaps(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t n = (uint32_t)c->rcx;
+    if (n >= 1 && c->rdx) W64(c->rdx, 0x10001ULL);
+    c->rax = 1;
+}
+static void w_GetProcessIoCounters(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) memset((void *)(uintptr_t)c->rdx, 0, 48);
+    c->rax = 1;
+}
+static void w_GetThreadPriorityBoost(CPU64 *c, void *ud) { (void)ud; if (c->rdx) W32(c->rdx, 0); c->rax = 1; }
+static void w_GetUserDefaultLangID(CPU64 *c, void *ud) { (void)ud; c->rax = 0x0409; /* en-US */ }
+static void w_GetSystemDefaultLCID(CPU64 *c, void *ud) { (void)ud; c->rax = 0x0409; }
+static void w_GetUserDefaultLocaleName(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *loc = "en-US";
+    if (c->rcx && c->rdx >= 6) win32_u8_to_w16(loc, (uint16_t *)(uintptr_t)c->rcx, (size_t)c->rdx);
+    c->rax = 6;
+}
+static void w_ResolveLocaleName(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *loc = "en-US";
+    if (c->rdx && c->r8 >= 6) win32_u8_to_w16(loc, (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
+    c->rax = 6;
+}
+static void w_GetThreadPreferredUILanguages(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) W32(c->rdx, 1);
+    if (c->r9) {
+        uint32_t cap = R32(c->r9);
+        if (c->r8 && cap >= 7) {
+            win32_u8_to_w16("en-US", (uint16_t *)(uintptr_t)c->r8, 6);
+            W16(c->r8 + 12, 0); /* double-NUL */
+        }
+        W32(c->r9, 7);
+    }
+    c->rax = 1;
+}
+static void w_TzSpecificLocalTimeToSystemTime(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rdx || !c->r8) { c->rax = 0; return; }
+    /* Pass through SYSTEMTIME (16B) adjusted by local gmtoff */
+    uint16_t st[8];
+    memcpy(st, (const void *)(uintptr_t)c->rdx, 16);
+    struct tm t;
+    memset(&t, 0, sizeof(t));
+    t.tm_year = (int)st[0] - 1900;
+    t.tm_mon  = (int)st[1] - 1;
+    t.tm_mday = (int)st[3];
+    t.tm_hour = (int)st[4];
+    t.tm_min  = (int)st[5];
+    t.tm_sec  = (int)st[6];
+    t.tm_isdst = -1;
+    time_t epoch = mktime(&t);
+    struct tm utc;
+    if (epoch != (time_t)-1 && gmtime_r(&epoch, &utc)) {
+        st[0] = (uint16_t)(utc.tm_year + 1900);
+        st[1] = (uint16_t)(utc.tm_mon + 1);
+        st[2] = (uint16_t)utc.tm_wday;
+        st[3] = (uint16_t)utc.tm_mday;
+        st[4] = (uint16_t)utc.tm_hour;
+        st[5] = (uint16_t)utc.tm_min;
+        st[6] = (uint16_t)utc.tm_sec;
+    }
+    memcpy((void *)(uintptr_t)c->r8, st, 16);
+    c->rax = 1;
+}
+
+/* Win32 Virtual*Ex / ReadProcessMemory / WriteProcessMemory (current process) */
+static void w_VirtualAllocEx(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t addr = c->rdx;
+    size_t sz = (size_t)c->r8;
+    if (sz == 0) sz = 4096;
+    sz = (sz + 16383ULL) & ~16383ULL;
+    void *p = mmap((void *)(uintptr_t)addr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    c->rax = (p == MAP_FAILED) ? 0 : (uint64_t)(uintptr_t)p;
+}
+static void w_VirtualFreeEx(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t addr = c->rdx;
+    size_t sz = (size_t)c->r8;
+    uint32_t ftype = (uint32_t)c->r9;
+    if ((ftype & 0x8000U /* MEM_RELEASE */) && addr && sz) munmap((void *)(uintptr_t)addr, sz);
+    c->rax = 1;
+}
+static void w_VirtualProtectEx(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t oldp = win64_arg_i(c, 4);
+    if (oldp) W32(oldp, 0x04 /* PAGE_READWRITE */);
+    c->rax = 1;
+}
+static void w_VirtualQueryEx(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t addr = c->rdx, mbi = c->r8;
+    size_t len = (size_t)c->r9;
+    if (!mbi || len < 48) { c->rax = 0; return; }
+    memset((void *)(uintptr_t)mbi, 0, 48);
+    uint64_t base = addr & ~4095ULL;
+    W64(mbi + 0, base);
+    W64(mbi + 8, base);
+    W32(mbi + 16, 0x04);
+    W64(mbi + 24, 65536);
+    W32(mbi + 32, 0x1000); /* MEM_COMMIT */
+    W32(mbi + 36, 0x04);   /* PAGE_READWRITE */
+    W32(mbi + 40, 0x20000);/* MEM_PRIVATE */
+    c->rax = 48;
+}
+static void w_ReadProcessMemory(CPU64 *c, void *ud) {
+    (void)ud;
+    const void *src = (const void *)(uintptr_t)c->rdx;
+    void *dst = (void *)(uintptr_t)c->r8;
+    size_t sz = (size_t)c->r9;
+    uint64_t nread = win64_arg_i(c, 4);
+    if (!src || !dst) { c->rax = 0; return; }
+    memcpy(dst, src, sz);
+    if (nread) W64(nread, (uint64_t)sz);
+    c->rax = 1;
+}
+static void w_WriteProcessMemory(CPU64 *c, void *ud) {
+    (void)ud;
+    void *dst = (void *)(uintptr_t)c->rdx;
+    const void *src = (const void *)(uintptr_t)c->r8;
+    size_t sz = (size_t)c->r9;
+    uint64_t nwr = win64_arg_i(c, 4);
+    if (!src || !dst) { c->rax = 0; return; }
+    memcpy(dst, src, sz);
+    if (nwr) W64(nwr, (uint64_t)sz);
+    c->rax = 1;
+}
+
+/* Win32 SList (InterlockedPopEntrySList) */
+static pthread_mutex_t g_slist_mu = PTHREAD_MUTEX_INITIALIZER;
+static void w_InterlockedPopEntrySList(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t head_va = c->rcx;
+    if (!head_va) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_slist_mu);
+    uint64_t region = R64(head_va + 8);
+    uint64_t first = region & ~0xFULL;
+    if (first) {
+        uint64_t next = R64(first);
+        W64(head_va + 8, next);
+        uint16_t depth = R16(head_va);
+        if (depth > 0) W16(head_va, depth - 1);
+    }
+    pthread_mutex_unlock(&g_slist_mu);
+    c->rax = first;
+}
+
+/* Win32 Threadpool (CreateThreadpoolWork / SubmitThreadpoolWork / WaitForThreadpoolWorkCallbacks / QueueUserWorkItem) */
+typedef struct {
+    uint64_t fn_va;
+    uint64_t ctx_va;
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+    int pending;
+} WinTpWork;
+
+typedef struct {
+    WinTpWork *work;
+    uint64_t fn_va;
+    uint64_t ctx_va;
+    int is_tp;
+} WinTpTaskArg;
+
+static void *tp_worker_main(void *arg) {
+    WinTpTaskArg *ta = (WinTpTaskArg *)arg;
+    CPU64 sub;
+    memset(&sub, 0, sizeof(sub));
+    uint8_t *stk = (uint8_t *)calloc(1, 512 * 1024);
+    if (stk) {
+        sub.rsp = ((uint64_t)(uintptr_t)(stk + 512 * 1024 - 64)) & ~15ULL;
+        if (ta->is_tp) {
+            /* PTP_WORK_CALLBACK(Instance, Context, Work) */
+            rt_invoke_win64(&sub, ta->fn_va, 0, ta->ctx_va, (uint64_t)(uintptr_t)ta->work, 0, 0, 0);
+        } else {
+            /* LPTHREAD_START_ROUTINE(Context) */
+            rt_invoke_win64(&sub, ta->fn_va, ta->ctx_va, 0, 0, 0, 0, 0);
+        }
+        free(stk);
+    }
+    if (ta->work) {
+        pthread_mutex_lock(&ta->work->mu);
+        ta->work->pending--;
+        if (ta->work->pending <= 0) pthread_cond_broadcast(&ta->work->cv);
+        pthread_mutex_unlock(&ta->work->mu);
+    }
+    free(ta);
+    return NULL;
+}
+static void w_CreateThreadpoolWork(CPU64 *c, void *ud) {
+    (void)ud;
+    WinTpWork *w = (WinTpWork *)calloc(1, sizeof(WinTpWork));
+    if (!w) { c->rax = 0; return; }
+    w->fn_va = c->rcx;
+    w->ctx_va = c->rdx;
+    pthread_mutex_init(&w->mu, NULL);
+    pthread_cond_init(&w->cv, NULL);
+    c->rax = (uint64_t)(uintptr_t)w;
+}
+static void w_SubmitThreadpoolWork(CPU64 *c, void *ud) {
+    (void)ud;
+    WinTpWork *w = (WinTpWork *)(uintptr_t)c->rcx;
+    if (!w || !w->fn_va) return;
+    WinTpTaskArg *ta = (WinTpTaskArg *)calloc(1, sizeof(WinTpTaskArg));
+    if (!ta) return;
+    ta->work = w; ta->fn_va = w->fn_va; ta->ctx_va = w->ctx_va; ta->is_tp = 1;
+    pthread_mutex_lock(&w->mu);
+    w->pending++;
+    pthread_mutex_unlock(&w->mu);
+    pthread_t th;
+    if (pthread_create(&th, NULL, tp_worker_main, ta) == 0) {
+        pthread_detach(th);
+    } else {
+        pthread_mutex_lock(&w->mu);
+        w->pending--;
+        pthread_mutex_unlock(&w->mu);
+        free(ta);
+    }
+}
+static void w_WaitForThreadpoolWorkCallbacks(CPU64 *c, void *ud) {
+    (void)ud;
+    WinTpWork *w = (WinTpWork *)(uintptr_t)c->rcx;
+    if (!w) return;
+    pthread_mutex_lock(&w->mu);
+    while (w->pending > 0) pthread_cond_wait(&w->cv, &w->mu);
+    pthread_mutex_unlock(&w->mu);
+}
+static void w_CloseThreadpoolWork(CPU64 *c, void *ud) {
+    (void)ud;
+    WinTpWork *w = (WinTpWork *)(uintptr_t)c->rcx;
+    if (!w) return;
+    pthread_mutex_destroy(&w->mu);
+    pthread_cond_destroy(&w->cv);
+    free(w);
+}
+static void w_QueueUserWorkItem(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0; return; }
+    WinTpTaskArg *ta = (WinTpTaskArg *)calloc(1, sizeof(WinTpTaskArg));
+    if (!ta) { c->rax = 0; return; }
+    ta->fn_va = c->rcx; ta->ctx_va = c->rdx; ta->is_tp = 0;
+    pthread_t th;
+    if (pthread_create(&th, NULL, tp_worker_main, ta) == 0) {
+        pthread_detach(th);
+        c->rax = 1;
+    } else {
+        free(ta);
+        c->rax = 0;
+    }
+}
+
+/* ---- User32: rects, chars, window helpers, system metrics ---- */
+
+static void w_CharNextW(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *p = (const uint16_t *)(uintptr_t)c->rcx;
+    c->rax = (p && *p) ? (uint64_t)(uintptr_t)(p + 1) : c->rcx;
+}
+static void w_CharUpperW(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx < 0x10000ULL) {
+        c->rax = (uint64_t)(uint16_t)towupper((wint_t)(uint16_t)c->rcx);
+        return;
+    }
+    uint16_t *p = (uint16_t *)(uintptr_t)c->rcx;
+    for (size_t i = 0; p[i]; i++) p[i] = (uint16_t)towupper((wint_t)p[i]);
+    c->rax = c->rcx;
+}
+static void w_InflateRect(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0; return; }
+    int32_t dx = (int32_t)c->rdx, dy = (int32_t)c->r8;
+    W32(c->rcx + 0, (uint32_t)((int32_t)R32(c->rcx + 0) - dx));
+    W32(c->rcx + 4, (uint32_t)((int32_t)R32(c->rcx + 4) - dy));
+    W32(c->rcx + 8, (uint32_t)((int32_t)R32(c->rcx + 8) + dx));
+    W32(c->rcx + 12, (uint32_t)((int32_t)R32(c->rcx + 12) + dy));
+    c->rax = 1;
+}
+static void w_IntersectRect(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx || !c->r8) { c->rax = 0; return; }
+    int32_t l1 = (int32_t)R32(c->rdx + 0), t1 = (int32_t)R32(c->rdx + 4);
+    int32_t r1 = (int32_t)R32(c->rdx + 8), b1 = (int32_t)R32(c->rdx + 12);
+    int32_t l2 = (int32_t)R32(c->r8  + 0), t2 = (int32_t)R32(c->r8  + 4);
+    int32_t r2 = (int32_t)R32(c->r8  + 8), b2 = (int32_t)R32(c->r8  + 12);
+    int32_t l = (l1 > l2) ? l1 : l2, t = (t1 > t2) ? t1 : t2;
+    int32_t r = (r1 < r2) ? r1 : r2, b = (b1 < b2) ? b1 : b2;
+    if (l >= r || t >= b) {
+        memset((void *)(uintptr_t)c->rcx, 0, 16);
+        c->rax = 0;
+    } else {
+        W32(c->rcx + 0, (uint32_t)l); W32(c->rcx + 4, (uint32_t)t);
+        W32(c->rcx + 8, (uint32_t)r); W32(c->rcx + 12, (uint32_t)b);
+        c->rax = 1;
+    }
+}
+static void w_IsRectEmpty(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 1; return; }
+    int32_t l = (int32_t)R32(c->rcx + 0), t = (int32_t)R32(c->rcx + 4);
+    int32_t r = (int32_t)R32(c->rcx + 8), b = (int32_t)R32(c->rcx + 12);
+    c->rax = (l >= r || t >= b) ? 1 : 0;
+}
+static void w_SetRectEmpty(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0; return; }
+    memset((void *)(uintptr_t)c->rcx, 0, 16);
+    c->rax = 1;
+}
+static void w_GetSysColor(CPU64 *c, void *ud) {
+    (void)ud;
+    int idx = (int)c->rcx;
+    switch (idx) {
+        case 5: /* COLOR_WINDOW */     c->rax = 0x00FFFFFFULL; break;
+        case 8: /* COLOR_WINDOWTEXT */ c->rax = 0x00000000ULL; break;
+        case 15: /* COLOR_3DFACE */    c->rax = 0x00F0F0F0ULL; break;
+        default:                       c->rax = 0x00808080ULL; break;
+    }
+}
+static void w_GetSysColorBrush(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = 0x71000ULL + ((uint64_t)(uint32_t)c->rcx & 0xFFULL);
+}
+static void w_GetCaretBlinkTime(CPU64 *c, void *ud) { (void)ud; c->rax = 530; }
+static void w_GetLastInputInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0; return; }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint32_t ms = (uint32_t)((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL);
+    W32(c->rcx + 4, ms);
+    c->rax = 1;
+}
+static void w_GetMessagePos(CPU64 *c, void *ud) {
+    (void)ud;
+    int x = 0, y = 0;
+    win32_get_mouse_xy(&x, &y);
+    c->rax = ((uint64_t)(uint16_t)y << 16) | (uint16_t)x;
+}
+static void w_GetCursorInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || R32(c->rcx) < 24) { c->rax = 0; return; }
+    int x = 0, y = 0;
+    win32_get_mouse_xy(&x, &y);
+    W32(c->rcx + 4, 1); /* CURSOR_SHOWING */
+    W64(c->rcx + 8, 1); /* hCursor */
+    W32(c->rcx + 16, (uint32_t)x);
+    W32(c->rcx + 20, (uint32_t)y);
+    c->rax = 1;
+}
+static void w_GetKeyboardLayoutNameW(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) win32_u8_to_w16("00000409", (uint16_t *)(uintptr_t)c->rcx, 9);
+    c->rax = 1;
+}
+static void w_RegisterWindowMessageW(CPU64 *c, void *ud) {
+    (void)ud;
+    static uint32_t next_msg = 0xC010U;
+    c->rax = __atomic_fetch_add(&next_msg, 1, __ATOMIC_RELAXED);
+}
+static void w_GetAncestor(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx; }
+static void w_MonitorFromRect(CPU64 *c, void *ud) { (void)ud; c->rax = 0x50001ULL; }
+static void w_BeginDeferWindowPos(CPU64 *c, void *ud) { (void)ud; c->rax = 0x51001ULL; }
+static void w_DeferWindowPos(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx; }
+static void w_GetClassNameW(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *cn = "Win32Window";
+    size_t len = strlen(cn);
+    if (c->rdx && c->r8 > len) win32_u8_to_w16(cn, (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
+    c->rax = (uint64_t)len;
+}
+static void w_MsgWaitForMultipleObjectsEx(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t timeout = (uint32_t)c->r8;
+    if (timeout > 0 && timeout != 0xFFFFFFFFU) {
+        struct timespec ts = { timeout / 1000, (long)(timeout % 1000) * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    c->rax = 258; /* WAIT_TIMEOUT */
+}
+
+/* ---- WinMM ---- */
+static void w_timeGetTime(CPU64 *c, void *ud) {
+    (void)ud;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    c->rax = (uint64_t)(uint32_t)((uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL);
+}
+
+/* ---- GDI32 extras ---- */
+static void w_CreateFontHandle(CPU64 *c, void *ud) {
+    (void)ud;
+    static uint64_t next_font = 0x72000ULL;
+    c->rax = __atomic_fetch_add(&next_font, 1, __ATOMIC_RELAXED);
+}
+static void w_GetTextMetricsW(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rdx) { c->rax = 0; return; }
+    memset((void *)(uintptr_t)c->rdx, 0, 60);
+    W32(c->rdx + 0, 16); /* tmHeight */
+    W32(c->rdx + 4, 13); /* tmAscent */
+    W32(c->rdx + 8, 3);  /* tmDescent */
+    W32(c->rdx + 20, 8); /* tmAveCharWidth */
+    W32(c->rdx + 24, 16);/* tmMaxCharWidth */
+    W32(c->rdx + 28, 400);/* tmWeight */
+    c->rax = 1;
+}
+static void w_GetTextFaceA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *f = "Segoe UI";
+    size_t n = strlen(f) + 1;
+    if (c->r8 && c->rdx >= n) memcpy((void *)(uintptr_t)c->r8, f, n);
+    c->rax = (uint64_t)n;
+}
+static void w_GetTextFaceW(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *f = "Segoe UI";
+    size_t n = strlen(f) + 1;
+    if (c->r8 && c->rdx >= n) win32_u8_to_w16(f, (uint16_t *)(uintptr_t)c->r8, (size_t)c->rdx);
+    c->rax = (uint64_t)n;
+}
+static void w_GetWorldTransform(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rdx) { c->rax = 0; return; }
+    float xf[6] = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+    memcpy((void *)(uintptr_t)c->rdx, xf, sizeof(xf));
+    c->rax = 1;
+}
+static void w_GetClipBox(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) {
+        int w = 1280, h = 720;
+        win32_desktop_size(&w, &h);
+        W32(c->rdx + 0, 0); W32(c->rdx + 4, 0);
+        W32(c->rdx + 8, (uint32_t)w); W32(c->rdx + 12, (uint32_t)h);
+    }
+    c->rax = 2; /* SIMPLEREGION */
+}
+
+/* ---- Shlwapi: Path*W ---- */
+static void w_PathFindFileNameW(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *p = (const uint16_t *)(uintptr_t)c->rcx;
+    if (!p) { c->rax = 0; return; }
+    const uint16_t *last = p;
+    for (const uint16_t *q = p; *q; q++) {
+        if ((*q == '\\' || *q == '/') && q[1]) last = q + 1;
+    }
+    c->rax = (uint64_t)(uintptr_t)last;
+}
+static void w_PathFindExtensionW(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *p = (const uint16_t *)(uintptr_t)c->rcx;
+    if (!p) { c->rax = 0; return; }
+    const uint16_t *dot = NULL, *q = p;
+    for (; *q; q++) {
+        if (*q == '.') dot = q;
+        else if (*q == '\\' || *q == '/' || *q == ' ') dot = NULL;
+    }
+    c->rax = (uint64_t)(uintptr_t)(dot ? dot : q);
+}
+static void w_PathRemoveExtensionW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint16_t *p = (uint16_t *)(uintptr_t)c->rcx;
+    if (!p) return;
+    uint16_t *dot = NULL;
+    for (uint16_t *q = p; *q; q++) {
+        if (*q == '.') dot = q;
+        else if (*q == '\\' || *q == '/') dot = NULL;
+    }
+    if (dot) *dot = 0;
+}
+static int match_spec_w(const uint16_t *s, const uint16_t *pat) {
+    while (*pat) {
+        if (*pat == '*') {
+            while (*pat == '*') pat++;
+            if (!*pat) return 1;
+            for (; *s; s++) if (match_spec_w(s, pat)) return 1;
+            return 0;
+        }
+        if (!*s) return 0;
+        if (*pat != '?' && towlower((wint_t)*pat) != towlower((wint_t)*s)) return 0;
+        pat++; s++;
+    }
+    return *s == 0;
+}
+static void w_PathMatchSpecW(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *s = (const uint16_t *)(uintptr_t)c->rcx;
+    const uint16_t *pat = (const uint16_t *)(uintptr_t)c->rdx;
+    if (!s || !pat) { c->rax = 0; return; }
+    /* Specs can be ';' separated */
+    const uint16_t *cur = pat;
+    while (*cur) {
+        uint16_t tok[256];
+        size_t n = 0;
+        while (*cur && *cur != ';' && n + 1 < 256) tok[n++] = *cur++;
+        tok[n] = 0;
+        if (*cur == ';') cur++;
+        if (match_spec_w(s, tok)) { c->rax = 1; return; }
+    }
+    c->rax = 0;
+}
+
+/* ---- Shell32 / Userenv / Advapi32 ---- */
+static void w_SHGetSpecialFolderPathW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint16_t *dst = (uint16_t *)(uintptr_t)c->rdx;
+    if (!dst) { c->rax = 0; return; }
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    win32_u8_to_w16(home, dst, 260);
+    c->rax = 1;
+}
+static void w_GetUserProfileDirectoryW(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    size_t need = strlen(home) + 1;
+    uint32_t cap = c->r8 ? R32(c->r8) : 0;
+    if (c->rdx && cap >= need) {
+        win32_u8_to_w16(home, (uint16_t *)(uintptr_t)c->rdx, cap);
+        if (c->r8) W32(c->r8, (uint32_t)need);
+        c->rax = 1;
+    } else {
+        if (c->r8) W32(c->r8, (uint32_t)need);
+        c->rax = 0;
+    }
+}
+static void w_GetUserNameW(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *u = getenv("USER");
+    if (!u) u = "user";
+    size_t need = strlen(u) + 1;
+    uint32_t cap = c->rdx ? R32(c->rdx) : 0;
+    if (c->rcx && cap >= need) {
+        win32_u8_to_w16(u, (uint16_t *)(uintptr_t)c->rcx, cap);
+        if (c->rdx) W32(c->rdx, (uint32_t)need);
+        c->rax = 1;
+    } else {
+        if (c->rdx) W32(c->rdx, (uint32_t)need);
+        c->rax = 0;
+    }
+}
+static void w_InitializeSecurityDescriptor(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) memset((void *)(uintptr_t)c->rcx, 0, 40);
+    c->rax = 1;
+}
+static void w_InitializeAcl(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx && c->rdx >= 8) {
+        memset((void *)(uintptr_t)c->rcx, 0, (size_t)c->rdx);
+        W8(c->rcx + 0, (uint8_t)c->r8);
+        W16(c->rcx + 2, (uint16_t)c->rdx);
+    }
+    c->rax = 1;
+}
+static void w_AllocateAndInitializeSid(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t out_va = win64_arg_i(c, 10);
+    uint8_t *sid = (uint8_t *)calloc(1, 68);
+    if (!sid) { c->rax = 0; return; }
+    sid[0] = 1; /* Revision */
+    sid[1] = (uint8_t)c->rdx;
+    if (out_va) W64(out_va, (uint64_t)(uintptr_t)sid);
+    c->rax = 1;
+}
+static void w_CreateWellKnownSid(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t out = c->r8, cb_va = c->r9;
+    uint32_t need = 16;
+    if (out && cb_va && R32(cb_va) >= need) {
+        memset((void *)(uintptr_t)out, 0, need);
+        W8(out + 0, 1); W8(out + 1, 1);
+        W32(cb_va, need);
+        c->rax = 1;
+    } else {
+        if (cb_va) W32(cb_va, need);
+        c->rax = 0;
+    }
+}
+static void w_FreeSid(CPU64 *c, void *ud) { (void)ud; free((void *)(uintptr_t)c->rcx); c->rax = 0; }
+static void w_GetLengthSid(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0; return; }
+    uint8_t cnt = R8(c->rcx + 1);
+    c->rax = 8ULL + (uint64_t)cnt * 4ULL;
+}
+static void w_CopySid(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t cap = (uint32_t)c->rcx;
+    if (!c->rdx || !c->r8) { c->rax = 0; return; }
+    uint32_t len = 8U + (uint32_t)R8(c->r8 + 1) * 4U;
+    if (cap < len) { c->rax = 0; return; }
+    memcpy((void *)(uintptr_t)c->rdx, (const void *)(uintptr_t)c->r8, len);
+    c->rax = 1;
+}
+static void w_EqualSid(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx) { c->rax = 0; return; }
+    uint32_t l1 = 8U + (uint32_t)R8(c->rcx + 1) * 4U;
+    uint32_t l2 = 8U + (uint32_t)R8(c->rdx + 1) * 4U;
+    c->rax = (l1 == l2 && memcmp((const void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, l1) == 0) ? 1 : 0;
+}
+
+/* ---- OLE32: CoCreateGuid, CLSIDFromString ---- */
+static void w_CoCreateGuid(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0x80070057ULL; return; }
+    uint8_t g[16];
+    arc4random_buf(g, sizeof(g));
+    g[7] = (uint8_t)((g[7] & 0x0F) | 0x40); /* UUID v4 */
+    g[8] = (uint8_t)((g[8] & 0x3F) | 0x80); /* RFC 4122 */
+    memcpy((void *)(uintptr_t)c->rcx, g, 16);
+    c->rax = 0; /* S_OK */
+}
+static void w_CLSIDFromString(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx) { c->rax = 0x800401F3ULL; return; }
+    char s[64];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, s, sizeof(s));
+    unsigned int d1, d2, d3, b[8];
+    const char *p = (s[0] == '{') ? s + 1 : s;
+    if (sscanf(p, "%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x",
+               &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]) == 11) {
+        W32(c->rdx + 0, d1);
+        W16(c->rdx + 4, (uint16_t)d2);
+        W16(c->rdx + 6, (uint16_t)d3);
+        for (int i = 0; i < 8; i++) W8(c->rdx + 8 + i, (uint8_t)b[i]);
+        c->rax = 0;
+        return;
+    }
+    c->rax = 0x800401F3ULL; /* CO_E_CLASSSTRING */
+}
+
+/* ---- DWM / DbgHelp / WinRT ---- */
+static void w_DwmIsCompositionEnabled(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) W32(c->rcx, 1);
+    c->rax = 0; /* S_OK */
+}
+static void w_DwmGetColorizationColor(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) W32(c->rcx, 0xFF0078D7U);
+    if (c->rdx) W32(c->rdx, 0);
+    c->rax = 0;
+}
+static void w_DwmGetCompositionTimingInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rdx) { c->rax = 0x80070057ULL; return; }
+    uint32_t sz = R32(c->rdx);
+    if (sz >= 8) memset((uint8_t *)(uintptr_t)c->rdx + 4, 0, sz - 4);
+    if (sz >= 20) { W32(c->rdx + 4, 60); W32(c->rdx + 8, 1); } /* 60Hz */
+    c->rax = 0;
+}
+static void w_UnDecorateSymbolName(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *src = (const char *)(uintptr_t)c->rcx;
+    char *dst = (char *)(uintptr_t)c->rdx;
+    uint32_t cap = (uint32_t)c->r8;
+    if (!src || !dst || cap == 0) { c->rax = 0; return; }
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+    c->rax = (uint64_t)n;
+}
+static void w_WindowsCreateString(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *src = (const uint16_t *)(uintptr_t)c->rcx;
+    uint32_t len = (uint32_t)c->rdx;
+    uint64_t out_va = c->r8;
+    if (!out_va) { c->rax = 0x80070057ULL; return; }
+    uint16_t *buf = (uint16_t *)calloc((size_t)len + 2, sizeof(uint16_t));
+    if (buf && src && len) memcpy(buf, src, (size_t)len * sizeof(uint16_t));
+    W64(out_va, (uint64_t)(uintptr_t)buf);
+    c->rax = 0;
+}
+static void w_WindowsDeleteString(CPU64 *c, void *ud) {
+    (void)ud;
+    free((void *)(uintptr_t)c->rcx);
+    c->rax = 0;
+}
+static void w_PowerDeterminePlatformRoleEx(CPU64 *c, void *ud) { (void)ud; c->rax = 2; /* PlatformRoleMobile */ }
+
+void rt_register_win32_compat(void) {
+    #define REG(name, fn) rt_register_shim(name, fn, NULL)
+
+    /* Kernel32 */
+    REG("LocalAlloc", w_LocalAlloc); REG("LocalReAlloc", w_LocalReAlloc);
+    REG("lstrcmpiA", w_lstrcmpiA); REG("lstrcmpiW", w_lstrcmpiW); REG("lstrcmpW", w_lstrcmpW);
+    REG("ExpandEnvironmentStringsA", w_ExpandEnvironmentStringsA);
+    REG("ExpandEnvironmentStringsW", w_ExpandEnvironmentStringsW);
+    REG("GetVersionExW", w_GetVersionExW); REG("GetProductInfo", w_GetProductInfo);
+    REG("GetProcessId", w_GetProcessId); REG("ProcessIdToSessionId", w_ProcessIdToSessionId);
+    REG("IsWow64Process", w_IsWow64Process); REG("CheckRemoteDebuggerPresent", w_CheckRemoteDebuggerPresent);
+    REG("GetSystemDirectoryA", w_GetSystemDirectoryA); REG("GetSystemDirectoryW", w_GetSystemDirectoryW);
+    REG("GetWindowsDirectoryW", w_GetWindowsDirectoryW);
+    REG("GetDiskFreeSpaceW", w_GetDiskFreeSpaceW); REG("GetVolumePathNameW", w_GetVolumePathNameW);
+    REG("GetSystemPowerStatus", w_GetSystemPowerStatus);
+    REG("QueryUnbiasedInterruptTime", w_QueryUnbiasedInterruptTime);
+    REG("QueryThreadCycleTime", w_QueryThreadCycleTime);
+    REG("CreateHardLinkW", w_CreateHardLinkW); REG("CreateMutexW", w_CreateMutexW);
+    REG("CreateJobObjectW", w_CreateJobObjectW); REG("AssignProcessToJobObject", w_c_ret1);
+    REG("IsProcessInJob", w_IsProcessInJob); REG("QueryInformationJobObject", w_c_ret0);
+    REG("SetInformationJobObject", w_c_ret1); REG("TerminateJobObject", w_c_ret1);
+    REG("GetPriorityClass", w_GetPriorityClass); REG("GetProcessHandleCount", w_GetProcessHandleCount);
+    REG("GetProcessHeaps", w_GetProcessHeaps); REG("GetProcessIoCounters", w_GetProcessIoCounters);
+    REG("GetThreadPriorityBoost", w_GetThreadPriorityBoost);
+    REG("GetUserDefaultLangID", w_GetUserDefaultLangID); REG("GetSystemDefaultLCID", w_GetSystemDefaultLCID);
+    REG("GetThreadLocale", w_GetSystemDefaultLCID); REG("GetUserDefaultLocaleName", w_GetUserDefaultLocaleName);
+    REG("ResolveLocaleName", w_ResolveLocaleName); REG("GetThreadPreferredUILanguages", w_GetThreadPreferredUILanguages);
+    REG("TzSpecificLocalTimeToSystemTime", w_TzSpecificLocalTimeToSystemTime);
+    REG("VirtualAllocEx", w_VirtualAllocEx); REG("VirtualFreeEx", w_VirtualFreeEx);
+    REG("VirtualProtectEx", w_VirtualProtectEx); REG("VirtualQueryEx", w_VirtualQueryEx);
+    REG("ReadProcessMemory", w_ReadProcessMemory); REG("WriteProcessMemory", w_WriteProcessMemory);
+    REG("FlushInstructionCache", w_c_ret1); REG("FlushViewOfFile", w_c_ret1);
+    REG("InterlockedPopEntrySList", w_InterlockedPopEntrySList);
+    REG("CreateThreadpool", w_c_ret1); REG("CloseThreadpool", w_c_ret0);
+    REG("SetThreadpoolThreadMaximum", w_c_ret0); REG("SetThreadpoolThreadMinimum", w_c_ret1);
+    REG("CreateThreadpoolWork", w_CreateThreadpoolWork); REG("SubmitThreadpoolWork", w_SubmitThreadpoolWork);
+    REG("WaitForThreadpoolWorkCallbacks", w_WaitForThreadpoolWorkCallbacks);
+    REG("CloseThreadpoolWork", w_CloseThreadpoolWork); REG("QueueUserWorkItem", w_QueueUserWorkItem);
+    REG("CallbackMayRunLong", w_c_ret1);
+    REG("CreateFileMappingW", w_c_ret0); REG("CreateMemoryResourceNotification", w_c_ret0);
+    REG("CreateRemoteThread", w_c_ret0); REG("DebugBreak", w_c_ret0);
+    REG("RaiseFailFastException", w_c_ret0); REG("GetErrorMode", w_c_ret0);
+    REG("HeapCompact", w_c_ret0); REG("HeapLock", w_c_ret1); REG("HeapUnlock", w_c_ret1);
+    REG("HeapSetInformation", w_c_ret1);
+    REG("CancelIoEx", w_c_ret1); REG("CancelSynchronousIo", w_c_ret0);
+    REG("LockFile", w_c_ret1); REG("UnlockFile", w_c_ret1); REG("SetFileTime", w_c_ret1);
+    REG("SetFileInformationByHandle", w_c_ret1); REG("SetFileCompletionNotificationModes", w_c_ret1);
+    REG("ReOpenFile", w_c_ret_inv); REG("SearchPathW", w_c_ret0);
+    REG("FindResourceW", w_c_ret0); REG("LoadResource", w_c_ret0);
+    REG("LockResource", w_c_ret0); REG("SizeofResource", w_c_ret0);
+    REG("FindFirstChangeNotificationW", w_c_ret_inv); REG("FindCloseChangeNotification", w_c_ret1);
+    REG("EnumSystemLocalesEx", w_c_ret1); REG("GetCurrencyFormatEx", w_c_ret0);
+    REG("GetDateFormatEx", w_c_ret0); REG("GetTimeFormatEx", w_c_ret0); REG("GetNumberFormatEx", w_c_ret0);
+    REG("GetPrivateProfileStringW", w_c_ret0); REG("GetNamedPipeHandleStateW", w_c_ret0);
+    REG("QueryDosDeviceW", w_c_ret0); REG("Process32FirstW", w_c_ret0); REG("Process32NextW", w_c_ret0);
+    REG("K32GetModuleFileNameExW", w_c_ret0); REG("K32GetModuleInformation", w_c_ret0);
+    REG("K32QueryWorkingSetEx", w_c_ret0); REG("Wow64GetThreadContext", w_c_ret0);
+    REG("RtlAddFunctionTable", w_c_ret1); REG("RtlDeleteFunctionTable", w_c_ret1);
+    REG("RegisterWaitForSingleObject", w_c_ret0); REG("UnregisterWait", w_c_ret1); REG("UnregisterWaitEx", w_c_ret1);
+    REG("SignalObjectAndWait", w_c_ret0); REG("SetProcessShutdownParameters", w_c_ret1);
+    /* Console & Serial */
+    REG("FillConsoleOutputAttribute", w_c_ret1); REG("FillConsoleOutputCharacterW", w_c_ret1);
+    REG("GetConsoleCursorInfo", w_c_ret0); REG("SetConsoleCursorInfo", w_c_ret1);
+    REG("SetConsoleCursorPosition", w_c_ret1); REG("GetConsoleTitleW", w_c_ret0);
+    REG("SetConsoleTitleW", w_c_ret1); REG("WriteConsoleInputW", w_c_ret1);
+    REG("ClearCommError", w_c_ret0); REG("EscapeCommFunction", w_c_ret0);
+    REG("GetCommModemStatus", w_c_ret0); REG("GetCommState", w_c_ret0);
+    REG("SetCommState", w_c_ret0); REG("SetCommTimeouts", w_c_ret0); REG("PurgeComm", w_c_ret0);
+
+    /* User32 */
+    REG("CharNextW", w_CharNextW); REG("CharUpperW", w_CharUpperW);
+    REG("InflateRect", w_InflateRect); REG("IntersectRect", w_IntersectRect);
+    REG("IsRectEmpty", w_IsRectEmpty); REG("SetRectEmpty", w_SetRectEmpty);
+    REG("GetSysColor", w_GetSysColor); REG("GetSysColorBrush", w_GetSysColorBrush);
+    REG("GetCaretBlinkTime", w_GetCaretBlinkTime); REG("GetLastInputInfo", w_GetLastInputInfo);
+    REG("GetMessagePos", w_GetMessagePos); REG("GetCursorInfo", w_GetCursorInfo);
+    REG("GetKeyboardLayoutNameW", w_GetKeyboardLayoutNameW);
+    REG("RegisterWindowMessageW", w_RegisterWindowMessageW);
+    REG("GetAncestor", w_GetAncestor); REG("MonitorFromRect", w_MonitorFromRect);
+    REG("BeginDeferWindowPos", w_BeginDeferWindowPos); REG("DeferWindowPos", w_DeferWindowPos);
+    REG("EndDeferWindowPos", w_c_ret1); REG("GetClassNameW", w_GetClassNameW);
+    REG("MsgWaitForMultipleObjectsEx", w_MsgWaitForMultipleObjectsEx);
+    REG("ChangeWindowMessageFilterEx", w_c_ret1); REG("DefRawInputProc", w_c_ret0);
+    REG("GetRawInputDeviceInfoW", w_c_ret0); REG("MapWindowPoints", w_c_ret0);
+    REG("SendMessageTimeoutW", w_c_ret0); REG("SetClassLongPtrW", w_c_ret0);
+    REG("GetClassInfoExW", w_c_ret0); REG("SetKeyboardState", w_c_ret1);
+    REG("GetQueueStatus", w_c_ret0); REG("GetCapture", w_c_ret0);
+    REG("GetWindow", w_c_ret0); REG("GetWindowDC", w_c_ret1); REG("GetWindowRgn", w_c_ret0);
+    REG("IsChild", w_c_ret0); REG("EnableWindow", w_c_ret1); REG("SetParent", w_c_ret0);
+    REG("FindWindowW", w_c_ret0); REG("FindWindowExW", w_c_ret0); REG("EnumThreadWindows", w_c_ret1);
+    REG("CountClipboardFormats", w_c_ret0); REG("EnumClipboardFormats", w_c_ret0);
+    REG("GetClipboardFormatNameW", w_c_ret0); REG("GetClipboardSequenceNumber", w_c_ret1);
+    REG("GetLayeredWindowAttributes", w_c_ret0); REG("UpdateLayeredWindow", w_c_ret1);
+    REG("UpdateLayeredWindowIndirect", w_c_ret1); REG("GetGuiResources", w_c_ret0);
+    REG("GetSystemMenu", w_c_ret0); REG("EnableMenuItem", w_c_ret0);
+    REG("SetMenuDefaultItem", w_c_ret1); REG("TrackPopupMenu", w_c_ret0);
+    REG("DrawEdge", w_c_ret1); REG("DrawFocusRect", w_c_ret1); REG("DrawFrameControl", w_c_ret1);
+    REG("FrameRect", w_c_ret1); REG("InvertRect", w_c_ret1); REG("PrintWindow", w_c_ret0);
+    REG("PrivateExtractIconsW", w_c_ret0);
+    REG("CreateDesktopW", w_c_ret0); REG("CloseDesktop", w_c_ret1); REG("OpenInputDesktop", w_c_ret0);
+    REG("GetThreadDesktop", w_c_ret1); REG("SetThreadDesktop", w_c_ret1);
+    REG("CreateWindowStationW", w_c_ret0); REG("CloseWindowStation", w_c_ret1);
+    REG("SetProcessWindowStation", w_c_ret1);
+    REG("RegisterHotKey", w_c_ret1); REG("UnregisterHotKey", w_c_ret1);
+    REG("RegisterPowerSettingNotification", w_c_ret1); REG("UnregisterPowerSettingNotification", w_c_ret1);
+    REG("SetWindowsHookExW", w_c_ret0); REG("SetWinEventHook", w_c_ret0);
+    REG("UnhookWinEvent", w_c_ret1); REG("NotifyWinEvent", w_c_ret0);
+
+    /* GDI32 + MSImg32 */
+    REG("CreateFontW", w_CreateFontHandle); REG("CreateFontIndirectA", w_CreateFontHandle);
+    REG("CreateFontIndirectW", w_CreateFontHandle); REG("GetTextMetricsW", w_GetTextMetricsW);
+    REG("GetTextFaceA", w_GetTextFaceA); REG("GetTextFaceW", w_GetTextFaceW);
+    REG("GetWorldTransform", w_GetWorldTransform); REG("SetWorldTransform", w_c_ret1);
+    REG("ModifyWorldTransform", w_c_ret1); REG("GetClipBox", w_GetClipBox);
+    REG("GetClipRgn", w_c_ret0); REG("SelectClipRgn", w_c_ret1); REG("IntersectClipRect", w_c_ret1);
+    REG("SelectClipPath", w_c_ret1); REG("CreateRectRgnIndirect", w_c_ret1);
+    REG("EqualRgn", w_c_ret0); REG("GetRgnBox", w_c_ret0); REG("GetRegionData", w_c_ret0);
+    REG("PtInRegion", w_c_ret0); REG("GetObjectW", w_c_ret0); REG("GetObjectType", w_c_ret0);
+    REG("GetCurrentObject", w_c_ret1); REG("SaveDC", w_c_ret1); REG("RestoreDC", w_c_ret1);
+    REG("CancelDC", w_c_ret1); REG("GdiFlush", w_c_ret1); REG("GdiComment", w_c_ret1);
+    REG("GdiAlphaBlend", w_c_ret1); REG("AlphaBlend", w_c_ret1);
+    REG("BeginPath", w_c_ret1); REG("EndPath", w_c_ret1); REG("CloseFigure", w_c_ret1);
+    REG("FillPath", w_c_ret1); REG("StrokePath", w_c_ret1); REG("StrokeAndFillPath", w_c_ret1);
+    REG("WidenPath", w_c_ret1); REG("LineTo", w_c_ret1); REG("PolyBezierTo", w_c_ret1);
+    REG("ExtCreatePen", w_c_ret1); REG("CreateDIBitmap", w_c_ret1);
+    REG("SetDIBits", w_c_ret0); REG("StretchDIBits", w_c_ret0);
+    REG("SetStretchBltMode", w_c_ret1); REG("SetROP2", w_c_ret1); REG("SetPolyFillMode", w_c_ret1);
+    REG("SetGraphicsMode", w_c_ret1); REG("SetArcDirection", w_c_ret1); REG("SetMiterLimit", w_c_ret1);
+    REG("SetBrushOrgEx", w_c_ret1); REG("SetDCBrushColor", w_c_ret0); REG("SetDCPenColor", w_c_ret0);
+    REG("GetCharWidthW", w_c_ret0); REG("GetFontData", w_c_ret_inv);
+    REG("GetFontUnicodeRanges", w_c_ret0); REG("GetGlyphIndicesW", w_c_ret_inv);
+    REG("GetOutlineTextMetricsW", w_c_ret0); REG("GetTextExtentPointI", w_c_ret0);
+    REG("EnumFontFamiliesExW", w_c_ret0); REG("GetICMProfileW", w_c_ret0); REG("ExtEscape", w_c_ret0);
+    REG("CreateEnhMetaFileW", w_c_ret0); REG("CloseEnhMetaFile", w_c_ret0); REG("DeleteEnhMetaFile", w_c_ret1);
+    REG("EnumEnhMetaFile", w_c_ret0); REG("GetEnhMetaFileBits", w_c_ret0); REG("GetEnhMetaFileHeader", w_c_ret0);
+    REG("PlayEnhMetaFile", w_c_ret0); REG("PlayEnhMetaFileRecord", w_c_ret0); REG("SetEnhMetaFileBits", w_c_ret0);
+    REG("StartDocW", w_c_ret_inv); REG("EndDoc", w_c_ret0); REG("StartPage", w_c_ret0);
+    REG("EndPage", w_c_ret0); REG("SetAbortProc", w_c_ret0);
+
+    /* Advapi32 */
+    REG("GetUserNameW", w_GetUserNameW);
+    REG("InitializeSecurityDescriptor", w_InitializeSecurityDescriptor);
+    REG("SetSecurityDescriptorDacl", w_c_ret1); REG("GetSecurityDescriptorDacl", w_c_ret0);
+    REG("GetSecurityDescriptorSacl", w_c_ret0); REG("InitializeAcl", w_InitializeAcl);
+    REG("GetAce", w_c_ret0); REG("SetEntriesInAclW", w_c_ret_err5);
+    REG("InitializeSid", w_c_ret1); REG("AllocateAndInitializeSid", w_AllocateAndInitializeSid);
+    REG("CreateWellKnownSid", w_CreateWellKnownSid); REG("FreeSid", w_FreeSid);
+    REG("GetLengthSid", w_GetLengthSid); REG("CopySid", w_CopySid); REG("EqualSid", w_EqualSid);
+    REG("IsValidSid", w_c_ret1); REG("ConvertSidToStringSidW", w_c_ret0); REG("ConvertStringSidToSidW", w_c_ret0);
+    REG("AccessCheck", w_c_ret0); REG("MapGenericMask", w_c_ret0);
+    REG("GetKernelObjectSecurity", w_c_ret0); REG("SetKernelObjectSecurity", w_c_ret0);
+    REG("GetSecurityInfo", w_c_ret_err5); REG("SetSecurityInfo", w_c_ret_err5);
+    REG("GetNamedSecurityInfoW", w_c_ret_err5);
+    REG("DuplicateToken", w_c_ret0); REG("DuplicateTokenEx", w_c_ret0); REG("CreateRestrictedToken", w_c_ret0);
+    REG("SetThreadToken", w_c_ret1); REG("SetTokenInformation", w_c_ret1);
+    REG("ImpersonateAnonymousToken", w_c_ret1); REG("ImpersonateLoggedOnUser", w_c_ret1);
+    REG("ImpersonateNamedPipeClient", w_c_ret1); REG("RevertToSelf", w_c_ret1);
+    REG("CreateProcessAsUserW", w_c_ret0); REG("CryptGetHashParam", w_c_ret0);
+    REG("RegCreateKeyExW", w_c_ret_err5); REG("RegDeleteKeyW", w_c_ret_err2);
+    REG("RegDeleteKeyExW", w_c_ret_err2); REG("RegDeleteValueW", w_c_ret_err2);
+    REG("RegDisablePredefinedCache", w_c_ret0);
+    REG("EventWrite", w_c_ret0); REG("RegisterEventSourceA", w_c_ret0); REG("ReportEventA", w_c_ret1);
+
+    /* Shlwapi / Shell32 / Userenv */
+    REG("PathFindFileNameW", w_PathFindFileNameW); REG("PathFindExtensionW", w_PathFindExtensionW);
+    REG("PathRemoveExtensionW", w_PathRemoveExtensionW); REG("PathMatchSpecW", w_PathMatchSpecW);
+    REG("AssocQueryStringW", w_c_ret_efail); REG("shlwapi.dll!#12", w_c_ret0);
+    REG("SHGetSpecialFolderPathW", w_SHGetSpecialFolderPathW);
+    REG("GetCurrentProcessExplicitAppUserModelID", w_c_ret_efail);
+    REG("SHAddToRecentDocs", w_c_ret0); REG("SHAppBarMessage", w_c_ret0);
+    REG("SHChangeNotify", w_c_ret0); REG("SHGetDesktopFolder", w_c_ret_efail);
+    REG("SHOpenFolderAndSelectItems", w_c_ret_efail); REG("ShellExecuteExW", w_c_ret0);
+    REG("GetUserProfileDirectoryW", w_GetUserProfileDirectoryW);
+    REG("CreateEnvironmentBlock", w_c_ret0); REG("DestroyEnvironmentBlock", w_c_ret1);
+
+    /* OLE32 / OLEAut32 / PropSys / UrlMon / OLEAcc */
+    REG("CoCreateGuid", w_CoCreateGuid); REG("CLSIDFromString", w_CLSIDFromString);
+    REG("CoRegisterInitializeSpy", w_c_ret0); REG("CoRevokeInitializeSpy", w_c_ret0);
+    REG("CreateStreamOnHGlobal", w_c_ret_enotimpl); REG("GetHGlobalFromStream", w_c_ret_efail);
+    REG("CreateILockBytesOnHGlobal", w_c_ret_enotimpl); REG("GetHGlobalFromILockBytes", w_c_ret_efail);
+    REG("StgCreateDocfileOnILockBytes", w_c_ret_enotimpl); REG("DoDragDrop", w_c_ret_efail);
+    REG("OleDuplicateData", w_c_ret0);
+    REG("InitPropVariantFromCLSID", w_c_ret_efail); REG("VariantCompare", w_c_ret0);
+    REG("CoInternetCreateSecurityManager", w_c_ret_enoif);
+    REG("AccessibleChildren", w_c_ret_efail); REG("AccessibleObjectFromWindow", w_c_ret_efail);
+    REG("CreateStdAccessibleObject", w_c_ret_efail); REG("LresultFromObject", w_c_ret0);
+    REG("WindowFromAccessibleObject", w_c_ret_efail);
+    REG("UiaClientsAreListening", w_c_ret0); REG("UiaRaiseStructureChangedEvent", w_c_ret0);
+
+    /* DWM / UxTheme / ComCtl32 / ComDlg32 / IMM32 / USP10 */
+    REG("DwmIsCompositionEnabled", w_DwmIsCompositionEnabled);
+    REG("DwmGetColorizationColor", w_DwmGetColorizationColor);
+    REG("DwmGetCompositionTimingInfo", w_DwmGetCompositionTimingInfo);
+    REG("DwmExtendFrameIntoClientArea", w_c_ret0); REG("DwmDefWindowProc", w_c_ret0);
+    REG("IsAppThemed", w_c_ret0); REG("OpenThemeData", w_c_ret0); REG("CloseThemeData", w_c_ret0);
+    REG("DrawThemeBackground", w_c_ret_efail); REG("GetThemeBackgroundContentRect", w_c_ret_efail);
+    REG("GetThemePartSize", w_c_ret_efail); REG("uxtheme.dll!#47", w_c_ret0);
+    REG("InitCommonControlsEx", w_c_ret1);
+    REG("comctl32.dll!#345", w_c_ret0); REG("comctl32.dll!#410", w_c_ret0);
+    REG("comctl32.dll!#412", w_c_ret0); REG("comctl32.dll!#413", w_c_ret0);
+    REG("ChooseColorW", w_c_ret0); REG("PrintDlgExW", w_c_ret_efail);
+    REG("ImmGetIMEFileNameW", w_c_ret0);
+    REG("ScriptFreeCache", w_c_ret0); REG("ScriptItemize", w_c_ret_efail); REG("ScriptShape", w_c_ret_efail);
+
+    /* DbgHelp / PowrProf / WTS / WinRT */
+    REG("UnDecorateSymbolName", w_UnDecorateSymbolName); REG("SymCleanup", w_c_ret1);
+    REG("SymGetLineFromAddr64", w_c_ret0); REG("SymGetSearchPathW", w_c_ret0); REG("SymSetSearchPathW", w_c_ret1);
+    REG("CallNtPowerInformation", w_c_ret_err5); REG("PowerDeterminePlatformRoleEx", w_PowerDeterminePlatformRoleEx);
+    REG("WTSFreeMemory", w_c_ret0); REG("WTSQuerySessionInformationW", w_c_ret0);
+    REG("WTSRegisterSessionNotification", w_c_ret1); REG("WTSUnRegisterSessionNotification", w_c_ret1);
+    REG("RoInitialize", w_c_ret0);
+    REG("WindowsCreateString", w_WindowsCreateString); REG("WindowsDeleteString", w_WindowsDeleteString);
+
+    /* WinMM */
+    REG("timeGetTime", w_timeGetTime);
+    REG("waveInGetNumDevs", w_c_ret0); REG("waveOutGetNumDevs", w_c_ret0);
+    REG("waveOutPause", w_c_ret0); REG("waveOutRestart", w_c_ret0);
+    REG("midiInAddBuffer", w_c_ret_err2); REG("midiInGetDevCapsW", w_c_ret_err2);
+    REG("midiInPrepareHeader", w_c_ret0); REG("midiInReset", w_c_ret0); REG("midiInUnprepareHeader", w_c_ret0);
+    REG("midiOutGetNumDevs", w_c_ret0); REG("midiOutGetDevCapsW", w_c_ret_err2);
+    REG("midiOutOpen", w_c_ret_err2); REG("midiOutClose", w_c_ret0);
+    REG("midiOutPrepareHeader", w_c_ret0); REG("midiOutUnprepareHeader", w_c_ret0);
+    REG("midiOutShortMsg", w_c_ret0); REG("midiOutLongMsg", w_c_ret0); REG("midiOutReset", w_c_ret0);
+
+    /* Crypt32 / Secur32 / NCrypt */
+    REG("CertOpenSystemStoreW", w_c_ret0); REG("CertAddCertificateContextToStore", w_c_ret0);
+    REG("CertAddEncodedCertificateToStore", w_c_ret0); REG("CertCompareCertificateName", w_c_ret0);
+    REG("CertCreateCertificateChainEngine", w_c_ret0); REG("CertFreeCertificateChainEngine", w_c_ret0);
+    REG("CertFindChainInStore", w_c_ret0); REG("CertFindExtension", w_c_ret0);
+    REG("CertGetCertificateChain", w_c_ret0); REG("CertFreeCertificateChain", w_c_ret0);
+    REG("CertGetIssuerCertificateFromStore", w_c_ret0); REG("CertSetCertificateContextProperty", w_c_ret0);
+    REG("CertVerifyCertificateChainPolicy", w_c_ret0); REG("CertVerifyTimeValidity", w_c_ret0);
+    REG("CryptAcquireCertificatePrivateKey", w_c_ret0); REG("CryptDecodeObjectEx", w_c_ret0);
+    REG("CryptInstallOIDFunctionAddress", w_c_ret1); REG("CryptProtectData", w_c_ret0);
+    REG("CryptUnprotectData", w_c_ret0); REG("CryptVerifyCertificateSignatureEx", w_c_ret0);
+    REG("AcquireCredentialsHandleA", w_c_ret_efail); REG("AcquireCredentialsHandleW", w_c_ret_efail);
+    REG("FreeCredentialsHandle", w_c_ret0); REG("InitializeSecurityContextA", w_c_ret_efail);
+    REG("InitializeSecurityContextW", w_c_ret_efail); REG("DeleteSecurityContext", w_c_ret0);
+    REG("CompleteAuthToken", w_c_ret0); REG("FreeContextBuffer", w_c_ret0);
+    REG("QueryContextAttributesW", w_c_ret_efail); REG("QuerySecurityPackageInfoW", w_c_ret_efail);
+    REG("NCryptFreeObject", w_c_ret0); REG("NCryptGetProperty", w_c_ret_efail); REG("NCryptSignHash", w_c_ret_efail);
+
+    /* Hardware / Device / Print / Media / D3D9Ex stubs */
+    REG("SetupDiCreateDeviceInfoList", w_c_ret_inv); REG("SetupDiDeleteDeviceInfo", w_c_ret0);
+    REG("SetupDiDestroyDeviceInfoList", w_c_ret1); REG("SetupDiEnumDeviceInfo", w_c_ret0);
+    REG("SetupDiEnumDeviceInterfaces", w_c_ret0); REG("SetupDiGetClassDevsA", w_c_ret_inv);
+    REG("SetupDiGetClassDevsW", w_c_ret_inv); REG("SetupDiGetDeviceInstanceIdW", w_c_ret0);
+    REG("SetupDiGetDeviceInterfaceDetailA", w_c_ret0); REG("SetupDiGetDeviceInterfaceDetailW", w_c_ret0);
+    REG("SetupDiGetDevicePropertyW", w_c_ret0); REG("SetupDiGetDeviceRegistryPropertyA", w_c_ret0);
+    REG("SetupDiGetDeviceRegistryPropertyW", w_c_ret0); REG("SetupDiOpenDevRegKey", w_c_ret_inv);
+    REG("SetupDiOpenDeviceInfoW", w_c_ret0); REG("SetupDiOpenDeviceInterfaceRegKey", w_c_ret_inv);
+    REG("SetupDiOpenDeviceInterfaceW", w_c_ret0);
+    REG("CM_Get_DevNode_PropertyW", w_c_ret_err2); REG("CM_Get_Device_IDA", w_c_ret_err2);
+    REG("CM_Get_Device_IDW", w_c_ret_err2); REG("CM_Get_Parent", w_c_ret_err2); REG("CM_Locate_DevNodeW", w_c_ret_err2);
+    REG("HidD_GetAttributes", w_c_ret0); REG("HidD_GetSerialNumberString", w_c_ret0);
+    REG("HidP_GetButtonCaps", w_c_ret0); REG("HidP_GetValueCaps", w_c_ret0);
+    REG("WinUsb_Initialize", w_c_ret0); REG("WinUsb_Free", w_c_ret1); REG("WinUsb_AbortPipe", w_c_ret0);
+    REG("WinUsb_ControlTransfer", w_c_ret0); REG("WinUsb_FlushPipe", w_c_ret0);
+    REG("WinUsb_GetAssociatedInterface", w_c_ret0); REG("WinUsb_GetOverlappedResult", w_c_ret0);
+    REG("WinUsb_ReadPipe", w_c_ret0); REG("WinUsb_ResetPipe", w_c_ret0);
+    REG("WinUsb_SetCurrentAlternateSetting", w_c_ret0); REG("WinUsb_SetPipePolicy", w_c_ret0);
+    REG("WinUsb_WritePipe", w_c_ret0);
+    REG("BluetoothEnableDiscovery", w_c_ret0); REG("BluetoothEnableIncomingConnections", w_c_ret0);
+    REG("BluetoothFindFirstRadio", w_c_ret0); REG("BluetoothFindNextRadio", w_c_ret0);
+    REG("BluetoothFindRadioClose", w_c_ret1); REG("BluetoothGetRadioInfo", w_c_ret_err2);
+    REG("BluetoothFindFirstDevice", w_c_ret0); REG("BluetoothFindNextDevice", w_c_ret0);
+    REG("BluetoothFindDeviceClose", w_c_ret1); REG("BluetoothIsConnectable", w_c_ret0);
+    REG("BluetoothSdpGetAttributeValue", w_c_ret_err2); REG("BluetoothSdpGetContainerElementData", w_c_ret_err2);
+    REG("BluetoothGATTGetServices", w_c_ret_efail); REG("BluetoothGATTGetCharacteristics", w_c_ret_efail);
+    REG("BluetoothGATTGetDescriptors", w_c_ret_efail); REG("BluetoothGATTGetCharacteristicValue", w_c_ret_efail);
+    REG("BluetoothGATTSetCharacteristicValue", w_c_ret_efail); REG("BluetoothGATTSetDescriptorValue", w_c_ret_efail);
+    REG("BluetoothGATTRegisterEvent", w_c_ret_efail); REG("BluetoothGATTUnregisterEvent", w_c_ret_efail);
+    REG("OpenPrinterW", w_c_ret0); REG("ClosePrinter", w_c_ret1); REG("EnumPrintersW", w_c_ret0);
+    REG("GetPrinterW", w_c_ret0); REG("GetPrinterDriverW", w_c_ret0);
+    REG("DeviceCapabilitiesW", w_c_ret_inv); REG("DocumentPropertiesW", w_c_ret_inv);
+    REG("winspool.drv!#203", w_c_ret0);
+    REG("MFStartup", w_c_ret_enotimpl); REG("MFShutdown", w_c_ret0);
+    REG("MFCreateAlignedMemoryBuffer", w_c_ret_enotimpl); REG("MFCreateAttributes", w_c_ret_enotimpl);
+    REG("MFCreateDXGIDeviceManager", w_c_ret_enotimpl); REG("MFCreateMediaType", w_c_ret_enotimpl);
+    REG("MFCreateMemoryBuffer", w_c_ret_enotimpl); REG("MFCreateSample", w_c_ret_enotimpl);
+    REG("MFFrameRateToAverageTimePerFrame", w_c_ret_enotimpl); REG("MFTEnum", w_c_ret_enotimpl);
+    REG("MFTEnumEx", w_c_ret_enotimpl); REG("MFCreateDeviceSource", w_c_ret_enotimpl);
+    REG("MFEnumDeviceSources", w_c_ret_enotimpl); REG("MFGetService", w_c_ret_enotimpl);
+    REG("MFCreateSourceReaderFromMediaSource", w_c_ret_enotimpl);
+    REG("DXVA2CreateDirect3DDeviceManager9", w_c_ret_enotimpl); REG("DXVA2CreateVideoService", w_c_ret_enotimpl);
+    REG("Direct3DCreate9Ex", w_c_ret_enotimpl);
+
+    #undef REG
+}

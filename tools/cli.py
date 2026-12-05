@@ -166,10 +166,16 @@ def ensure_prereqs() -> List[Tuple[str, bool, str]]:
     checks: List[Tuple[str, bool, str]] = []
     vk_inc = os.path.join(RUNTIME_DIR, "vulkan64_gen.inc")
     if not os.path.isfile(vk_inc):
-        gen_vulkan64.generate(gen_vulkan64.DEFAULT_VK_XML, vk_inc)
+        try:
+            gen_vulkan64.generate(gen_vulkan64.DEFAULT_VK_XML, vk_inc)
+        except OSError:
+            pass
     gl_inc = os.path.join(RUNTIME_DIR, "opengl64_gen.inc")
     if not os.path.isfile(gl_inc):
-        gen_opengl64.generate(gl_inc)
+        try:
+            gen_opengl64.generate(gl_inc)
+        except OSError:
+            pass
 
     checks.append(("clang", bool(shutil.which("clang")), shutil.which("clang") or "install Xcode CLT"))
     sdl_ok = any(os.path.isfile(p) for p in (
@@ -196,14 +202,14 @@ def print_candidates(cands: List[ScanCandidate]) -> None:
     if not cands:
         print(fmt(C.YELLOW, "No compatible Windows x86_64 (.exe) executables found."))
         return
-    print(fmt(C.BOLD, f"  #  {'Name':28s} {'Engine':28s} {'Imports':14s} Path"))
-    print("  " + "-" * 96)
+    print(fmt(C.BOLD, f"  #  {'Name':28s} {'Engine':28s} {'Imports':16s} Path"))
+    print("  " + "-" * 98)
     for idx, c in enumerate(cands, 1):
         pct = f"{c.covered}/{c.total} ({c.score:.0f}%)"
         col = C.GREEN if c.score >= 95.0 else (C.YELLOW if c.score >= 75.0 else C.RED)
         home = os.path.expanduser("~")
-        disp_path = c.plan.exe_path.replace(home, "~", 1)
-        print(f"  {fmt(C.BOLD, str(idx).rjust(2))}  {c.plan.display_name[:28]:28s} {c.engine_label[:28]:28s} {fmt(col, f'{pct:14s}')} {fmt(C.DIM, disp_path)}")
+        disp_path = "~" + c.plan.exe_path[len(home):] if c.plan.exe_path.startswith(home + os.sep) else c.plan.exe_path
+        print(f"  {fmt(C.BOLD, str(idx).rjust(2))}  {c.plan.display_name[:28]:28s} {c.engine_label[:28]:28s} {fmt(col, f'{pct:16s}')} {fmt(C.DIM, disp_path)}")
     print()
 
 
@@ -241,9 +247,13 @@ def build_action_for(cand: ScanCandidate) -> None:
     if choice == "1":
         dmg = parse_user_path(ask("Output .dmg path", default_dmg))
         app = parse_user_path(ask("Output .app path", default_app))
+        if not dmg or not app:
+            return
         cmd += ["--app", app, "--dmg", dmg]
     elif choice == "2":
         dmg = parse_user_path(ask("Output .dmg path", default_dmg))
+        if not dmg:
+            return
         cmd += ["--dmg", dmg]
     elif choice == "3":
         cmd += ["--no-dmg", "--run"]

@@ -470,6 +470,143 @@ static void w_wsa_string_to_addr_common(CPU64 *c, const char *str) {
     g_wsa_err = 10047;
     c->rax = (uint64_t)-1LL;
 }
+static void w_wsa_inet_ntop(CPU64 *c, void *ud) {
+    (void)ud;
+    int af = ((int)c->rcx == 23) ? AF_INET6 : (int)c->rcx;
+    const void *src = (const void *)(uintptr_t)c->rdx;
+    char *dst = (char *)(uintptr_t)c->r8;
+    socklen_t sz = (socklen_t)c->r9;
+    if (!src || !dst || sz == 0) { g_wsa_err = 10022; c->rax = 0; return; }
+    const char *r = inet_ntop(af, src, dst, sz);
+    if (!r) { g_wsa_err = posix_to_wsa_err(errno); c->rax = 0; return; }
+    c->rax = (uint64_t)(uintptr_t)r;
+}
+static void w_wsa_getaddrinfo_w(CPU64 *c, void *ud) {
+    (void)ud;
+    char node_u8[512], svc_u8[128];
+    const char *node = NULL, *svc = NULL;
+    if (c->rcx) { win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, node_u8, sizeof(node_u8)); node = node_u8; }
+    if (c->rdx) { win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, svc_u8, sizeof(svc_u8)); svc = svc_u8; }
+    const WinAddrInfo64 *wh = (const WinAddrInfo64 *)(uintptr_t)c->r8;
+    uint64_t res_va = c->r9;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    if (wh) {
+        hints.ai_flags = wh->ai_flags;
+        hints.ai_family = (wh->ai_family == 23) ? AF_INET6 : wh->ai_family;
+        hints.ai_socktype = wh->ai_socktype;
+        hints.ai_protocol = wh->ai_protocol;
+    }
+    int rc = getaddrinfo(node, svc, wh ? &hints : NULL, &res);
+    if (rc != 0 || !res) { g_wsa_err = 11001; c->rax = 11001; return; }
+    WinAddrInfo64 *head = NULL, *tail = NULL;
+    for (struct addrinfo *it = res; it; it = it->ai_next) {
+        if (it->ai_family != AF_INET && it->ai_family != AF_INET6) continue;
+        WinAddrInfo64 *wn = (WinAddrInfo64 *)calloc(1, sizeof(WinAddrInfo64));
+        if (!wn) continue;
+        wn->ai_flags = it->ai_flags;
+        wn->ai_family = (it->ai_family == AF_INET6) ? 23 : AF_INET;
+        wn->ai_socktype = it->ai_socktype;
+        wn->ai_protocol = it->ai_protocol;
+        if (it->ai_family == AF_INET) {
+            uint8_t *sa = (uint8_t *)calloc(1, 16);
+            if (sa) {
+                const struct sockaddr_in *sin = (const struct sockaddr_in *)it->ai_addr;
+                uint16_t fam = 2;
+                memcpy(sa, &fam, 2); memcpy(sa + 2, &sin->sin_port, 2); memcpy(sa + 4, &sin->sin_addr, 4);
+                wn->ai_addr = (uint64_t)(uintptr_t)sa; wn->ai_addrlen = 16;
+            }
+        } else {
+            uint8_t *sa = (uint8_t *)calloc(1, 28);
+            if (sa) {
+                const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)it->ai_addr;
+                uint16_t fam = 23;
+                memcpy(sa, &fam, 2); memcpy(sa + 2, &sin6->sin6_port, 2);
+                memcpy(sa + 4, &sin6->sin6_flowinfo, 4); memcpy(sa + 8, &sin6->sin6_addr, 16);
+                memcpy(sa + 24, &sin6->sin6_scope_id, 4);
+                wn->ai_addr = (uint64_t)(uintptr_t)sa; wn->ai_addrlen = 28;
+            }
+        }
+        if (it->ai_canonname) {
+            size_t cap = strlen(it->ai_canonname) + 2;
+            uint16_t *wcanon = (uint16_t *)calloc(cap, sizeof(uint16_t));
+            if (wcanon) { win32_u8_to_w16(it->ai_canonname, wcanon, cap); wn->ai_canonname = (uint64_t)(uintptr_t)wcanon; }
+        }
+        if (!head) head = wn; else tail->ai_next = (uint64_t)(uintptr_t)wn;
+        tail = wn;
+    }
+    freeaddrinfo(res);
+    if (!head) { g_wsa_err = 11001; c->rax = 11001; return; }
+    if (res_va) W64(res_va, (uint64_t)(uintptr_t)head);
+    g_wsa_err = 0;
+    c->rax = 0;
+}
+static void w_wsa_getnameinfo_w(CPU64 *c, void *ud) {
+    (void)ud;
+    struct sockaddr_storage ss;
+    int sl = (int)c->rdx;
+    win_to_bsd_sa((const uint8_t *)(uintptr_t)c->rcx, sl, &ss);
+    uint64_t host_va = c->r8, host_cap = c->r9;
+    uint64_t serv_va = win64_arg_i(c, 4), serv_cap = win64_arg_i(c, 5);
+    int flags = (int)win64_arg_i(c, 6);
+    char host_u8[512], serv_u8[128];
+    int r = getnameinfo((struct sockaddr *)&ss, (socklen_t)sl,
+                        host_va ? host_u8 : NULL, host_va ? sizeof(host_u8) : 0,
+                        serv_va ? serv_u8 : NULL, serv_va ? sizeof(serv_u8) : 0, flags);
+    if (r != 0) { g_wsa_err = 11001; c->rax = 11001; return; }
+    if (host_va && host_cap) win32_u8_to_w16(host_u8, (uint16_t *)(uintptr_t)host_va, (size_t)host_cap);
+    if (serv_va && serv_cap) win32_u8_to_w16(serv_u8, (uint16_t *)(uintptr_t)serv_va, (size_t)serv_cap);
+    c->rax = 0;
+}
+static void w_wsa_sendto_ex(CPU64 *c, void *ud) {
+    (void)ud;
+    int fd = (int)c->rcx;
+    uint64_t bufs_va = c->rdx;
+    uint32_t cnt = (uint32_t)c->r8;
+    uint64_t sent_va = c->r9;
+    int flags = (int)win64_arg_i(c, 4);
+    uint64_t to_va = win64_arg_i(c, 5);
+    int to_len = (int)win64_arg_i(c, 6);
+    if (!bufs_va || cnt == 0) { c->rax = (uint64_t)-1LL; return; }
+    /* Win64 WSABUF (16B): ULONG len (4B), pad (4B), CHAR* buf (8B) */
+    uint32_t blen = R32(bufs_va);
+    const void *bptr = (const void *)(uintptr_t)R64(bufs_va + 8);
+    struct sockaddr_storage ss;
+    ssize_t n;
+    if (to_va && to_len > 0) {
+        win_to_bsd_sa((const uint8_t *)(uintptr_t)to_va, to_len, &ss);
+        n = sendto(fd, bptr, blen, flags, (struct sockaddr *)&ss, (socklen_t)to_len);
+    } else {
+        n = send(fd, bptr, blen, flags);
+    }
+    if (n < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
+    if (sent_va) W32(sent_va, (uint32_t)n);
+    c->rax = 0;
+}
+static void w_wsa_recvfrom_ex(CPU64 *c, void *ud) {
+    (void)ud;
+    int fd = (int)c->rcx;
+    uint64_t bufs_va = c->rdx;
+    uint32_t cnt = (uint32_t)c->r8;
+    uint64_t recvd_va = c->r9;
+    uint64_t flags_va = win64_arg_i(c, 4);
+    uint64_t from_va = win64_arg_i(c, 5);
+    uint64_t fromlen_va = win64_arg_i(c, 6);
+    if (!bufs_va || cnt == 0) { c->rax = (uint64_t)-1LL; return; }
+    uint32_t blen = R32(bufs_va);
+    void *bptr = (void *)(uintptr_t)R64(bufs_va + 8);
+    int flags = flags_va ? (int)R32(flags_va) : 0;
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    ssize_t n = recvfrom(fd, bptr, blen, flags,
+                         from_va ? (struct sockaddr *)&ss : NULL,
+                         from_va ? &sl : NULL);
+    if (n < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
+    if (recvd_va) W32(recvd_va, (uint32_t)n);
+    if (from_va) bsd_to_win_sa(&ss, sl, (uint8_t *)(uintptr_t)from_va);
+    if (fromlen_va) W32(fromlen_va, (uint32_t)sl);
+    c->rax = 0;
+}
 static void w_wsa_string_to_addr_a(CPU64 *c, void *ud) {
     (void)ud;
     w_wsa_string_to_addr_common(c, (const char *)(uintptr_t)c->rcx);
@@ -519,11 +656,18 @@ void rt_register_win32_net(void) {
     REG("WSAStringToAddressA", w_wsa_string_to_addr_a);
     REG("WSAStringToAddressW", w_wsa_string_to_addr_w);
     REG("WSACreateEvent", w_net_ret1); REG("WSACloseEvent", w_net_ret1); REG("WSASetEvent", w_net_ret1);
+    REG("WSAResetEvent", w_net_ret1); REG("WSAGetOverlappedResult", w_net_ret0);
+    REG("WSADuplicateSocketW", w_net_ret_inv);
+    REG("WSALookupServiceBeginW", w_net_ret_inv); REG("WSALookupServiceNextW", w_net_ret_inv);
+    REG("WSALookupServiceEnd", w_net_ret0); REG("WSASetServiceW", w_net_ret_inv);
     REG("WSAEventSelect", w_net_ret0); REG("WSAEnumNetworkEvents", w_net_ret0); REG("WSAWaitForMultipleEvents", w_net_ret0);
     REG("WSASocketW", w_wsa_socket); REG("WSARecv", w_net_ret_inv); REG("WSASend", w_net_ret_inv);
+    REG("WSARecvFrom", w_wsa_recvfrom_ex); REG("WSASendTo", w_wsa_sendto_ex);
     REG("WSAAddressToStringW", w_net_ret_inv);
     REG("AcceptEx", w_net_ret0); REG("GetAcceptExSockaddrs", w_net_ret0);
     REG("getaddrinfo", w_wsa_getaddrinfo); REG("freeaddrinfo", w_wsa_freeaddrinfo); REG("inet_pton", w_wsa_inet_pton);
+    REG("GetAddrInfoW", w_wsa_getaddrinfo_w); REG("FreeAddrInfoW", w_wsa_freeaddrinfo);
+    REG("GetNameInfoW", w_wsa_getnameinfo_w); REG("inet_ntop", w_wsa_inet_ntop);
     /* Winsock1 (wsock32.dll) */
     REG("wsock32.dll!#1", w_wsa_accept); REG("wsock32.dll!#2", w_wsa_bind);
     REG("wsock32.dll!#3", w_wsa_closesocket); REG("wsock32.dll!#4", w_wsa_connect);
@@ -542,12 +686,20 @@ void rt_register_win32_net(void) {
     REG("getsockname", w_wsa_getsockname); REG("__WSAFDIsSet", w_wsa_fdisset);
     REG("htonl", w_wsa_htonl); REG("ntohl", w_wsa_ntohl);
     REG("ioctlsocket", w_wsa_ioctlsocket); REG("getnameinfo", w_wsa_getnameinfo);
-    /* IPHlpApi / WinHTTP / WinINet */
+    /* IPHlpApi / WinHTTP / WinINet / DHCP */
     REG("GetAdaptersInfo", w_net_ret_err2);
     REG("GetAdaptersAddresses", w_net_ret_err2); REG("GetBestInterfaceEx", w_net_ret_err2);
+    REG("GetInterfaceInfo", w_net_ret_err2); REG("CancelIPChangeNotify", w_net_ret0);
+    REG("NotifyAddrChange", w_net_ret_err2); REG("IpReleaseAddress", w_net_ret_err2);
+    REG("IpRenewAddress", w_net_ret_err2);
+    REG("ConvertInterfaceIndexToLuid", w_net_ret_err2); REG("ConvertInterfaceLuidToNameW", w_net_ret_err2);
+    REG("DhcpCApiInitialize", w_net_ret0); REG("DhcpRequestParams", w_net_ret_err2);
     REG("WinHttpOpen", w_net_ret0); REG("WinHttpConnect", w_net_ret0); REG("WinHttpOpenRequest", w_net_ret0);
     REG("WinHttpSendRequest", w_net_ret0); REG("WinHttpReceiveResponse", w_net_ret0);
     REG("WinHttpQueryHeaders", w_net_ret0); REG("WinHttpCrackUrl", w_net_ret0); REG("WinHttpCloseHandle", w_net_ret1);
+    REG("WinHttpAddRequestHeaders", w_net_ret0); REG("WinHttpReadData", w_net_ret0);
+    REG("WinHttpWriteData", w_net_ret0); REG("WinHttpSetTimeouts", w_net_ret1);
+    REG("WinHttpGetIEProxyConfigForCurrentUser", w_net_ret0); REG("WinHttpGetProxyForUrl", w_net_ret0);
     REG("InternetOpenA", w_net_ret0); REG("InternetOpenUrlA", w_net_ret0); REG("InternetReadFile", w_net_ret0);
     REG("InternetCloseHandle", w_net_ret1); REG("InternetCrackUrlA", w_net_ret0);
     REG("HttpQueryInfoA", w_net_ret0); REG("InternetSetStatusCallback", w_net_ret0);

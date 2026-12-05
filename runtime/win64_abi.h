@@ -53,6 +53,7 @@ void     rt_register_win32_gdi(void);
 void     rt_register_win32_audio(void);
 void     rt_register_win32_godot(void);
 void     rt_register_win32_ucrt(void);
+void     rt_register_win32_compat(void);
 void     rt_register_hostfxr_dotnet(void);
 void     rt_register_opengl(void);
 FILE    *win32_file_ptr(uint64_t va);

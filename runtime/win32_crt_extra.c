@@ -1352,6 +1352,7 @@ static void w_ret_0(CPU64 *c, void *ud)  { (void)ud; c->rax = 0; }
 static void w_ret_1(CPU64 *c, void *ud)  { (void)ud; c->rax = 1; }
 static void w_ret_err2(CPU64 *c, void *ud){ (void)ud; c->rax = 2; /* ERROR_FILE_NOT_FOUND */ }
 static void w_ret_inv(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)-1LL; }
+static void w_ret_efail(CPU64 *c, void *ud) { (void)ud; c->rax = 0x80004005ULL; /* E_FAIL */ }
 
 /* ---- Engine Kernel32 / Filesystem / Memory / Process extras ---- */
 static void w_GetLongShortPathA(CPU64 *c, void *ud) {
@@ -3100,7 +3101,20 @@ void rt_register_win32_extra(void) {
     REG("SysStringByteLen", w_SysStringByteLen); REG("SysStringLen", w_SysStringLen);
     REG("RegisterDragDrop", w_ret_0);
     REG("RevokeDragDrop", w_ret_0); REG("ReleaseStgMedium", w_ret_0);
-    REG("oleaut32.dll!#9", w_ret_0);
+    REG("oleaut32.dll!#2", w_SysAllocString);
+    REG("oleaut32.dll!#4", w_SysAllocStringLen);
+    REG("oleaut32.dll!#6", w_SysFreeString);
+    REG("oleaut32.dll!#7", w_SysStringLen);
+    REG("oleaut32.dll!#8", w_VariantInit);
+    REG("oleaut32.dll!#9", w_VariantClear);
+    REG("oleaut32.dll!#10", w_VariantCopy);
+    REG("oleaut32.dll!#16", w_ret_0); REG("oleaut32.dll!#17", w_ret_0);
+    REG("oleaut32.dll!#19", w_ret_efail); REG("oleaut32.dll!#20", w_ret_efail);
+    REG("oleaut32.dll!#23", w_ret_efail); REG("oleaut32.dll!#24", w_ret_0);
+    REG("oleaut32.dll!#26", w_ret_efail); REG("oleaut32.dll!#77", w_ret_efail);
+    REG("oleaut32.dll!#161", w_ret_efail); REG("oleaut32.dll!#162", w_ret_efail);
+    REG("oleaut32.dll!#277", w_ret_efail); REG("oleaut32.dll!#314", w_ret_efail);
+    REG("oleaut32.dll!#411", w_ret_0);
     REG("DragQueryFileA", w_ret_0); REG("SHGetFileInfoA", w_ret_0);
     REG("SHGetSpecialFolderPathA", w_SHGetSpecialFolderPathA); REG("Shell_NotifyIconA", w_ret_1);
     /* Remaining 24-module game shims: wsock32 ordinals, IMM32, User32, Advapi32 W, Video64, SteamPipe, CompareStringEx */
@@ -3204,9 +3218,6 @@ void rt_register_win32_extra(void) {
     REG("OffsetRect", w_OffsetRect); REG("SetRect", w_SetRect);
     REG("PostMessageA", w_ret_1); REG("PostMessageW", w_ret_1);
     REG("SetProcessDPIAware", w_ret_1);
-    REG("oleaut32.dll!#2", w_SysAllocString);
-    REG("oleaut32.dll!#6", w_SysFreeString);
-    REG("oleaut32.dll!#8", w_SysStringLen);
     REG("AllocateLocallyUniqueId", w_AllocateLocallyUniqueId);
     REG("RegNotifyChangeKeyValue", w_ret_err2); REG("RegOpenKeyA", w_ret_err2);
     REG("CoSetProxyBlanket", w_ret_0);
@@ -3357,6 +3368,7 @@ void rt_register_win32_extra(void) {
     rt_register_win32_audio();
     rt_register_win32_godot();
     rt_register_win32_ucrt();
+    rt_register_win32_compat();
     rt_register_hostfxr_dotnet();
     rt_register_opengl();
 }
