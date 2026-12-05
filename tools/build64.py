@@ -27,6 +27,7 @@ TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
 
 sys.path.insert(0, TOOLS_DIR)
 import elfprep64  # noqa: E402
+import gen_opengl64  # noqa: E402
 import gen_vulkan64  # noqa: E402
 import lift64  # noqa: E402
 import peprep64  # noqa: E402
@@ -45,13 +46,25 @@ def pkg_config_flags(pkg: str, mode: str) -> List[str]:
         return []
 
 
-def compile_one(src: str, obj_dir: str, cflags: List[str]) -> str:
+def compile_one(
+    src: str,
+    obj_dir: str,
+    cflags: List[str],
+    extra_inc_dir: str | None = None,
+    is_runtime: bool = True,
+) -> str:
     h = hashlib.sha256()
     h.update(" ".join(cflags).encode())
     h.update(open(src, "rb").read())
-    # Hash runtime headers so header edits invalidate cached objects.
-    for hdr in ("cpu64.h", "runtime64.h", "win64_abi.h", "dxbc_msl.h", "vulkan64_gen.inc"):
-        hp = os.path.join(RUNTIME_DIR, hdr)
+    # Hash headers this TU actually depends on so runtime edits never invalidate 64 lifted shards.
+    hdrs = (
+        ("cpu64.h", "runtime64.h", "win64_abi.h", "dxbc_msl.h",
+         "vulkan64_gen.inc", "opengl64_gen.inc", "hostfxr_dotnet_gen.inc")
+        if is_runtime
+        else ("cpu64.h", "runtime64.h")
+    )
+    for hdr in hdrs:
+        hp = os.path.join(extra_inc_dir, hdr) if (extra_inc_dir and os.path.exists(os.path.join(extra_inc_dir, hdr))) else os.path.join(RUNTIME_DIR, hdr)
         if os.path.exists(hp):
             h.update(open(hp, "rb").read())
     digest = h.hexdigest()[:16]
@@ -74,6 +87,7 @@ def build_elf64(
     opt: str = "-O2",
     strict: bool = False,
     relink: bool = False,
+    extra_inc_dir: str | None = None,
 ) -> str:
     os.makedirs(work_dir, exist_ok=True)
     prep_dir = os.path.join(work_dir, "prep")
@@ -84,6 +98,9 @@ def build_elf64(
     vk_inc = os.path.join(RUNTIME_DIR, "vulkan64_gen.inc")
     if not os.path.exists(vk_inc):
         gen_vulkan64.generate(gen_vulkan64.DEFAULT_VK_XML, vk_inc)
+    gl_inc = os.path.join(RUNTIME_DIR, "opengl64_gen.inc")
+    if not os.path.exists(gl_inc):
+        gen_opengl64.generate(gl_inc)
 
     shards_meta = os.path.join(lift_dir, "shards.json")
     if relink and os.path.exists(shards_meta):
@@ -109,27 +126,38 @@ def build_elf64(
     extra_cflags = shlex.split(os.environ.get("CFLAGS", ""))
     extra_ldflags = shlex.split(os.environ.get("LDFLAGS", ""))
 
+    inc_flags = [
+        f"-I{RUNTIME_DIR}",
+        "-I/opt/homebrew/include",
+    ]
+    rt_inc_flags = ([f"-I{extra_inc_dir}"] if extra_inc_dir else []) + inc_flags
+
     cflags = [
         opt, "-std=gnu11", "-Wall", "-Wextra",
         "-Wno-unused-label", "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-parentheses-equality",
-        f"-I{RUNTIME_DIR}",
-        "-I/opt/homebrew/include",
-    ] + sdl_cflags + extra_cflags
+    ] + inc_flags + sdl_cflags + extra_cflags
+
+    rt_cflags = [
+        "-O2", "-std=gnu11", "-Wall", "-Wextra",
+        "-Wno-unused-label", "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-parentheses-equality",
+    ] + rt_inc_flags + sdl_cflags + extra_cflags
 
     rt_sources = [
         os.path.join(RUNTIME_DIR, name)
         for name in (
-            "runtime64.c", "libc64.c", "sdl2_64.c", "vulkan64.c",
+            "runtime64.c", "libc64.c", "sdl2_64.c", "vulkan64.c", "opengl64.c",
             "win32_64.c", "win32_crt_extra.c", "win32_steam.c", "win32_net.c",
-            "win32_gdi.c", "win32_audio.c", "cairo_pango64.c", "v8_jsc64.c",
+            "win32_gdi.c", "win32_audio.c", "win32_godot.c", "win32_ucrt.c", "hostfxr_dotnet64.c",
+            "cairo_pango64.c", "v8_jsc64.c",
             "dxbc_msl.c", "d3d11_metal.m", "main64.c",
         )
     ]
-    all_sources = rt_sources + [lifted["manifest"]] + lifted["shards"]
+    lifted_sources = [lifted["manifest"]] + lifted["shards"]
 
     workers = jobs or max(1, os.cpu_count() or 4)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futs = [pool.submit(compile_one, src, obj_dir, cflags) for src in all_sources]
+        futs = [pool.submit(compile_one, src, obj_dir, rt_cflags, extra_inc_dir, True) for src in rt_sources]
+        futs += [pool.submit(compile_one, src, obj_dir, cflags, extra_inc_dir, False) for src in lifted_sources]
         objs = [f.result() for f in futs]
 
     os.makedirs(os.path.dirname(os.path.abspath(out_bin)), exist_ok=True)

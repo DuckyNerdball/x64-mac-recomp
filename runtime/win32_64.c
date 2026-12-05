@@ -161,28 +161,65 @@ static WinHandleObj *wh_get(uint64_t h) {
     return g_wh_slots[h - 0x100];
 }
 
-/* ---- CRITICAL_SECTION side-table (Windows 40B vs macOS 64B pthread_mutex_t) ---- */
+/* ---- CRITICAL_SECTION lock-free open-addressing table (Windows 40B vs macOS 64B mutex) ---- */
+#define CS_HASH_SIZE 65536U
+#define CS_HASH_MASK (CS_HASH_SIZE - 1U)
 typedef struct {
     uint64_t         guest_addr;
     pthread_mutex_t *mu;
 } CsEntry;
 
 static pthread_mutex_t g_cs_map_mu = PTHREAD_MUTEX_INITIALIZER;
-static CsEntry        *g_cs_map = NULL;
-static size_t          g_cs_n = 0, g_cs_cap = 0;
+static CsEntry         g_cs_ht[CS_HASH_SIZE];
+static CsEntry        *g_cs_overflow = NULL;
+static size_t          g_cs_ov_n = 0, g_cs_ov_cap = 0;
+
+static inline uint32_t cs_hash(uint64_t a) {
+    a ^= a >> 33; a *= 0xff51afd7ed558ccdULL; a ^= a >> 33;
+    return (uint32_t)a & CS_HASH_MASK;
+}
 
 static pthread_mutex_t *lookup_cs(uint64_t addr) {
+    uint64_t key = addr ? addr : 1ULL;
+    uint32_t idx = cs_hash(key);
+    /* Lock-free fast path (release/acquire on mu pointer). */
+    for (uint32_t probe = 0; probe < 32; probe++) {
+        CsEntry *e = &g_cs_ht[(idx + probe) & CS_HASH_MASK];
+        pthread_mutex_t *m = __atomic_load_n(&e->mu, __ATOMIC_ACQUIRE);
+        if (!m) break;
+        if (e->guest_addr == key) return m;
+    }
     pthread_mutex_lock(&g_cs_map_mu);
-    for (size_t i = 0; i < g_cs_n; i++) {
-        if (g_cs_map[i].guest_addr == addr) {
-            pthread_mutex_t *m = g_cs_map[i].mu;
+    for (uint32_t probe = 0; probe < 32; probe++) {
+        CsEntry *e = &g_cs_ht[(idx + probe) & CS_HASH_MASK];
+        if (!e->mu) {
+            pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
+            pthread_mutexattr_t attr;
+            pthread_mutexattr_init(&attr);
+            pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+            pthread_mutex_init(m, &attr);
+            pthread_mutexattr_destroy(&attr);
+            e->guest_addr = key;
+            __atomic_store_n(&e->mu, m, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_cs_map_mu);
+            return m;
+        }
+        if (e->guest_addr == key) {
+            pthread_mutex_t *m = e->mu;
             pthread_mutex_unlock(&g_cs_map_mu);
             return m;
         }
     }
-    if (g_cs_n == g_cs_cap) {
-        g_cs_cap = g_cs_cap ? g_cs_cap * 2 : 64;
-        g_cs_map = (CsEntry *)realloc(g_cs_map, g_cs_cap * sizeof(CsEntry));
+    for (size_t i = 0; i < g_cs_ov_n; i++) {
+        if (g_cs_overflow[i].guest_addr == key) {
+            pthread_mutex_t *m = g_cs_overflow[i].mu;
+            pthread_mutex_unlock(&g_cs_map_mu);
+            return m;
+        }
+    }
+    if (g_cs_ov_n == g_cs_ov_cap) {
+        g_cs_ov_cap = g_cs_ov_cap ? g_cs_ov_cap * 2 : 64;
+        g_cs_overflow = (CsEntry *)realloc(g_cs_overflow, g_cs_ov_cap * sizeof(CsEntry));
     }
     pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
     pthread_mutexattr_t attr;
@@ -190,9 +227,9 @@ static pthread_mutex_t *lookup_cs(uint64_t addr) {
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(m, &attr);
     pthread_mutexattr_destroy(&attr);
-    g_cs_map[g_cs_n].guest_addr = addr;
-    g_cs_map[g_cs_n].mu = m;
-    g_cs_n++;
+    g_cs_overflow[g_cs_ov_n].guest_addr = key;
+    g_cs_overflow[g_cs_ov_n].mu = m;
+    g_cs_ov_n++;
     pthread_mutex_unlock(&g_cs_map_mu);
     return m;
 }
@@ -327,6 +364,13 @@ static int is_host_system_dll(const char *name) {
         "ole32", "oleaut32", "shell32", "shlwapi", "version", "winmm",
         "bcrypt", "ws2_32", "wsock32", "dbghelp", "winhttp", "wininet", "d3d11", "dxgi",
         "imm32", "dsound", "rpcrt4", "iphlpapi", "vulkan-1", "sdl2",
+        "hostfxr", "dwmapi", "shcore", "avrt", "crypt32", "hid", "dwrite",
+        "uiautomationcore", "uxtheme", "xinput1_4", "xinput1_3", "xinput9_1_0",
+        "opengl32", "glu32", "d3d12", "psapi", "setupapi", "comdlg32", "comctl32",
+        "msvcp140", "vcruntime140_1", "dinput8", "d3dcompiler_47",
+        "xaudio2_9", "xaudio2_8", "xaudio2_7", "openal32", "wlanapi", "netapi32",
+        "secur32", "powrprof", "wtsapi32", "pdh", "propsys", "mfplat", "mfreadwrite",
+        "ncrypt", "normaliz", "mswsock", "dnsapi", "cryptsp", "rsaenh", "userenv",
         "libfreetype-6", "libfontconfig-1", "libfbxsdk",
         "ucrtbase", "msvcrt", "vcruntime140", "steam_api64", NULL
     };
@@ -339,6 +383,23 @@ static int is_host_system_dll(const char *name) {
     return 0;
 }
 
+uint64_t win32_host_hmodule(void) {
+    /* Readable minimal PE32+ header so guest code inspecting DOS/NT headers on host DLLs never faults. */
+    static uint8_t pe[4096];
+    static int inited = 0;
+    if (!inited) {
+        pe[0] = 'M'; pe[1] = 'Z';
+        pe[0x3C] = 0x80; /* e_lfanew = 0x80 */
+        pe[0x80] = 'P'; pe[0x81] = 'E';
+        pe[0x84] = 0x64; pe[0x85] = 0x86; /* IMAGE_FILE_MACHINE_AMD64 */
+        pe[0x94] = 0xF0;                  /* SizeOfOptionalHeader = 240 */
+        pe[0x98] = 0x0B; pe[0x99] = 0x02; /* IMAGE_NT_OPTIONAL_HDR64_MAGIC */
+        pe[0xD0] = 0x00; pe[0xD1] = 0x10; /* SizeOfImage = 0x1000 */
+        inited = 1;
+    }
+    return (uint64_t)(uintptr_t)pe;
+}
+
 static void w_GetModuleHandleA(CPU64 *c, void *ud) {
     (void)ud;
     const char *name = (const char *)(uintptr_t)c->rcx;
@@ -347,7 +408,7 @@ static void w_GetModuleHandleA(CPU64 *c, void *ud) {
     if (!base && name && strstr(name, "d3d9")) base = rt_find_module_base("dxvk_d3d9.dll");
     if (name && strstr(name, "shaderapidx9") && rt_find_module_base("shaderapivk.dll"))
         base = rt_find_module_base("shaderapivk.dll");
-    if (!base && name && is_host_system_dll(name)) base = 0x7090000000ULL;
+    if (!base && name && is_host_system_dll(name)) base = win32_host_hmodule();
     if (!base && name && getenv("ELF64_TRACE")) {
         fprintf(stderr, "[win32] LoadLibrary/GetModuleHandle('%s') -> NULL (not loaded)\n", name);
     }
@@ -361,7 +422,7 @@ static void w_GetModuleHandleW(CPU64 *c, void *ud) {
     if (!base && c->rcx && strstr(buf, "d3d9")) base = rt_find_module_base("dxvk_d3d9.dll");
     if (c->rcx && strstr(buf, "shaderapidx9") && rt_find_module_base("shaderapivk.dll"))
         base = rt_find_module_base("shaderapivk.dll");
-    if (!base && c->rcx && is_host_system_dll(buf)) base = 0x7090000000ULL;
+    if (!base && c->rcx && is_host_system_dll(buf)) base = win32_host_hmodule();
     if (!base && c->rcx && getenv("ELF64_TRACE")) {
         fprintf(stderr, "[win32] LoadLibraryW/GetModuleHandleW('%s') -> NULL (not loaded)\n", buf);
     }
@@ -375,7 +436,8 @@ static void w_GetProcAddress(CPU64 *c, void *ud) {
     (void)ud;
     const char *sym = (const char *)(uintptr_t)c->rdx;
     if (!sym || (uintptr_t)sym < 0x10000) { c->rax = 0; return; }
-    if (c->rcx && c->rcx != 0x7090000000ULL) {
+    uint64_t host_hm = win32_host_hmodule();
+    if (c->rcx && c->rcx != host_hm) {
         uint64_t mod_exp = rt_lookup_export_in_module(c->rcx, sym);
         if (mod_exp) { c->rax = mod_exp; return; }
         /* Guest module does not export this symbol; do not cross-leak another DLL's export! */
@@ -383,7 +445,7 @@ static void w_GetProcAddress(CPU64 *c, void *ud) {
             if (g_rt_modules[i].map_addr == c->rcx) { c->rax = 0; return; }
         }
     }
-    if (c->rcx == 0x7090000000ULL) {
+    if (c->rcx == host_hm) {
         void *sud = NULL;
         RTShimFn fn = rt_find_shim(sym, &sud);
         c->rax = fn ? rt_alloc_dynamic_thunk(sym, fn, sud) : 0;
@@ -419,11 +481,11 @@ static void format_win_module_path(uint64_t hmod, char *out, size_t cap) {
         if (access(probe, F_OK) == 0) {
             snprintf(raw, sizeof(raw), "C:%s\\bin\\x64\\%s", root, mname);
         } else {
-            snprintf(probe, sizeof(probe), "%s/tf/bin/x64/%s", root, mname);
+            snprintf(probe, sizeof(probe), "%s/bin/win64/%s", root, mname);
             if (access(probe, F_OK) == 0) {
-                snprintf(raw, sizeof(raw), "C:%s\\tf\\bin\\x64\\%s", root, mname);
-            } else {
                 snprintf(raw, sizeof(raw), "C:%s\\bin\\win64\\%s", root, mname);
+            } else {
+                snprintf(raw, sizeof(raw), "C:%s\\%s", root, mname);
             }
         }
     }
@@ -944,6 +1006,10 @@ static WinHwndObj *win32_find_hwnd_for_sdl(SDL_Window *win) {
     return NULL;
 }
 
+static int io_log_enabled(void);
+void win32_post_size(uint64_t hwnd, int w, int h);
+void win32_sync_drawable_size(uint64_t hwnd);
+
 void win32_fit_window_size(SDL_Window *win, int req_w, int req_h) {
     if (!win || req_w < 64 || req_h < 64 || req_w > 8192 || req_h > 8192) return;
     WinHwndObj *o = win32_find_hwnd_for_sdl(win);
@@ -953,12 +1019,19 @@ void win32_fit_window_size(SDL_Window *win, int req_w, int req_h) {
     int dw = 1920, dh = 1080;
     win32_desktop_size(&dw, &dh);
     if (!getenv("ELF64_HEADLESS") && borderless && req_w >= dw && req_h >= dh) {
-        if (!is_fs) SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP);
+        /* Use borderless desktop-sized window instead of macOS Space fullscreen
+         * so MoltenVK swapchain init never stalls before the event loop pumps. */
+        SDL_SetWindowBordered(win, SDL_FALSE);
+        SDL_SetWindowSize(win, dw, dh);
+        SDL_SetWindowPosition(win, 0, 0);
         if (o) o->borderless_fs = 1;
+        for (int i = 0; i < 64; i++) {
+            if (g_hwnds[i] == o) { win32_sync_drawable_size((uint64_t)(0x1000 + i)); break; }
+        }
         return;
     }
     if (o && o->borderless_fs) {
-        if (!getenv("ELF64_HEADLESS")) SDL_SetWindowFullscreen(win, 0);
+        if (!getenv("ELF64_HEADLESS") && is_fs) SDL_SetWindowFullscreen(win, 0);
         o->borderless_fs = 0;
         is_fs = 0;
     }
@@ -987,6 +1060,86 @@ void win32_fit_window_size(SDL_Window *win, int req_w, int req_h) {
     if (!getenv("ELF64_HEADLESS")) {
         SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     }
+    for (int i = 0; i < 64; i++) {
+        if (g_hwnds[i] == o) { win32_sync_drawable_size((uint64_t)(0x1000 + i)); break; }
+    }
+}
+
+void win32_sync_drawable_size(uint64_t hwnd) {
+    /* In D3D11 mode, g_bb_w/g_bb_h drives backbuffer size; skip overriding HWND size. */
+    if (g_bb_w > 0 && g_bb_h > 0) return;
+    if (hwnd < 0x1000 || hwnd >= 0x1000 + 64 || !g_hwnds[hwnd - 0x1000]) return;
+    WinHwndObj *o = g_hwnds[hwnd - 0x1000];
+    if (!o->sdl) return;
+    int dw = 0, dh = 0, ww = 0, wh = 0;
+    SDL_GetWindowSize(o->sdl, &ww, &wh);
+    if (SDL_GetWindowFlags(o->sdl) & SDL_WINDOW_OPENGL) {
+        SDL_GL_GetDrawableSize(o->sdl, &dw, &dh);
+    } else {
+        SDL_Metal_GetDrawableSize(o->sdl, &dw, &dh);
+    }
+    if (dw <= 0 || dh <= 0) { dw = ww; dh = wh; }
+    if (io_log_enabled())
+        fprintf(stderr, "[io] sync_drawable hwnd=0x%llx win=%dx%d drawable=%dx%d\n",
+                (unsigned long long)hwnd, ww, wh, dw, dh);
+    if (dw >= 64 && dh >= 64) {
+        o->w = dw;
+        o->h = dh;
+        win32_post_size(hwnd, dw, dh);
+    }
+}
+
+SDL_Window *win32_ensure_gl_window(uint64_t hwnd, int major, int minor, int core_profile) {
+    if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_Init(SDL_INIT_VIDEO);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+    if (core_profile) {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, major >= 3 ? major : 3);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, major >= 4 ? minor : 2);
+    } else {
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    }
+
+    if (hwnd < 0x1000 || hwnd >= 0x1000 + 64 || !g_hwnds[hwnd - 0x1000]) {
+        hwnd = win32_primary_hwnd();
+    }
+    WinHwndObj *o = (hwnd >= 0x1000 && hwnd < 0x1000 + 64) ? g_hwnds[hwnd - 0x1000] : NULL;
+    if (!o) return NULL;
+    if (o->sdl && (SDL_GetWindowFlags(o->sdl) & SDL_WINDOW_OPENGL)) {
+        return o->sdl;
+    }
+    char title[256] = "elf64-recomp";
+    int x = SDL_WINDOWPOS_CENTERED, y = SDL_WINDOWPOS_CENTERED;
+    int w = o->w > 1 ? o->w : 64;
+    int h = o->h > 1 ? o->h : 64;
+    uint32_t extra = (o->borderless ? SDL_WINDOW_BORDERLESS : 0);
+    if (o->sdl) {
+        const char *t = SDL_GetWindowTitle(o->sdl);
+        if (t && *t) snprintf(title, sizeof(title), "%s", t);
+        SDL_GetWindowPosition(o->sdl, &x, &y);
+        SDL_GetWindowSize(o->sdl, &w, &h);
+        if (SDL_GetWindowFlags(o->sdl) & SDL_WINDOW_HIDDEN) extra |= SDL_WINDOW_HIDDEN;
+        SDL_DestroyWindow(o->sdl);
+        o->sdl = NULL;
+    } else {
+        extra |= SDL_WINDOW_HIDDEN;
+    }
+    if (getenv("ELF64_HEADLESS")) extra |= SDL_WINDOW_HIDDEN;
+    o->sdl = SDL_CreateWindow(title, x, y, w, h, SDL_WINDOW_OPENGL | extra);
+    if (o->sdl && w >= 64 && h >= 64) {
+        win32_sync_drawable_size(hwnd);
+    }
+    return o->sdl;
 }
 
 uint32_t win32_get_hwnd_style(uint64_t hwnd) {
@@ -1048,14 +1201,19 @@ void win32_get_backbuffer_size(int *w, int *h) {
     if (h) *h = g_bb_h;
 }
 static void scale_sdl_mouse(Uint32 win_id, int sx, int sy, int *ox, int *oy) {
-    if (g_bb_w > 0 && g_bb_h > 0) {
-        SDL_Window *w = SDL_GetWindowFromID(win_id);
-        if (w) {
+    SDL_Window *w = SDL_GetWindowFromID(win_id);
+    if (w) {
+        int tw = g_bb_w, th = g_bb_h;
+        if (tw <= 0 || th <= 0) {
+            WinHwndObj *o = win32_find_hwnd_for_sdl(w);
+            if (o && o->w > 0 && o->h > 0) { tw = o->w; th = o->h; }
+        }
+        if (tw > 0 && th > 0) {
             int ww = 0, wh = 0;
             SDL_GetWindowSize(w, &ww, &wh);
-            if (ww > 0 && wh > 0 && (ww != g_bb_w || wh != g_bb_h)) {
-                *ox = (int)((int64_t)sx * g_bb_w / ww);
-                *oy = (int)((int64_t)sy * g_bb_h / wh);
+            if (ww > 0 && wh > 0 && (ww != tw || wh != th)) {
+                *ox = (int)((int64_t)sx * tw / ww);
+                *oy = (int)((int64_t)sy * th / wh);
                 return;
             }
         }
@@ -1139,37 +1297,41 @@ uint64_t win32_set_wndproc(uint64_t hwnd, uint64_t fn) {
 int  win32_vk_is_down(int vk) { return (vk >= 0 && vk < 256) ? (int)g_vk_down[vk] : 0; }
 void win32_get_mouse_xy(int *x, int *y) { if (x) *x = g_mouse_x; if (y) *y = g_mouse_y; }
 
-/* Bidirectional VK <-> Windows PS/2 Set-1 scancode table for InputSystem. */
-static const struct { SDL_Scancode sdl; uint8_t vk; uint8_t vsc; } g_keymap[] = {
-    {SDL_SCANCODE_ESCAPE, 0x1B, 0x01}, {SDL_SCANCODE_1, '1', 0x02}, {SDL_SCANCODE_2, '2', 0x03},
-    {SDL_SCANCODE_3, '3', 0x04}, {SDL_SCANCODE_4, '4', 0x05}, {SDL_SCANCODE_5, '5', 0x06},
-    {SDL_SCANCODE_6, '6', 0x07}, {SDL_SCANCODE_7, '7', 0x08}, {SDL_SCANCODE_8, '8', 0x09},
-    {SDL_SCANCODE_9, '9', 0x0A}, {SDL_SCANCODE_0, '0', 0x0B}, {SDL_SCANCODE_MINUS, 0xBD, 0x0C},
-    {SDL_SCANCODE_EQUALS, 0xBB, 0x0D}, {SDL_SCANCODE_BACKSPACE, 0x08, 0x0E},
-    {SDL_SCANCODE_TAB, 0x09, 0x0F}, {SDL_SCANCODE_Q, 'Q', 0x10}, {SDL_SCANCODE_W, 'W', 0x11},
-    {SDL_SCANCODE_E, 'E', 0x12}, {SDL_SCANCODE_R, 'R', 0x13}, {SDL_SCANCODE_T, 'T', 0x14},
-    {SDL_SCANCODE_Y, 'Y', 0x15}, {SDL_SCANCODE_U, 'U', 0x16}, {SDL_SCANCODE_I, 'I', 0x17},
-    {SDL_SCANCODE_O, 'O', 0x18}, {SDL_SCANCODE_P, 'P', 0x19}, {SDL_SCANCODE_LEFTBRACKET, 0xDB, 0x1A},
-    {SDL_SCANCODE_RIGHTBRACKET, 0xDD, 0x1B}, {SDL_SCANCODE_RETURN, 0x0D, 0x1C},
-    {SDL_SCANCODE_LCTRL, 0x11, 0x1D}, {SDL_SCANCODE_A, 'A', 0x1E}, {SDL_SCANCODE_S, 'S', 0x1F},
-    {SDL_SCANCODE_D, 'D', 0x20}, {SDL_SCANCODE_F, 'F', 0x21}, {SDL_SCANCODE_G, 'G', 0x22},
-    {SDL_SCANCODE_H, 'H', 0x23}, {SDL_SCANCODE_J, 'J', 0x24}, {SDL_SCANCODE_K, 'K', 0x25},
-    {SDL_SCANCODE_L, 'L', 0x26}, {SDL_SCANCODE_SEMICOLON, 0xBA, 0x27},
-    {SDL_SCANCODE_APOSTROPHE, 0xDE, 0x28}, {SDL_SCANCODE_GRAVE, 0xC0, 0x29},
-    {SDL_SCANCODE_LSHIFT, 0x10, 0x2A}, {SDL_SCANCODE_BACKSLASH, 0xDC, 0x2B},
-    {SDL_SCANCODE_Z, 'Z', 0x2C}, {SDL_SCANCODE_X, 'X', 0x2D}, {SDL_SCANCODE_C, 'C', 0x2E},
-    {SDL_SCANCODE_V, 'V', 0x2F}, {SDL_SCANCODE_B, 'B', 0x30}, {SDL_SCANCODE_N, 'N', 0x31},
-    {SDL_SCANCODE_M, 'M', 0x32}, {SDL_SCANCODE_COMMA, 0xBC, 0x33}, {SDL_SCANCODE_PERIOD, 0xBE, 0x34},
-    {SDL_SCANCODE_SLASH, 0xBF, 0x35}, {SDL_SCANCODE_RSHIFT, 0x10, 0x36},
-    {SDL_SCANCODE_LALT, 0x12, 0x38}, {SDL_SCANCODE_SPACE, 0x20, 0x39},
-    {SDL_SCANCODE_CAPSLOCK, 0x14, 0x3A},
-    {SDL_SCANCODE_F1, 0x70, 0x3B}, {SDL_SCANCODE_F2, 0x71, 0x3C}, {SDL_SCANCODE_F3, 0x72, 0x3D},
-    {SDL_SCANCODE_F4, 0x73, 0x3E}, {SDL_SCANCODE_F5, 0x74, 0x3F}, {SDL_SCANCODE_F6, 0x75, 0x40},
-    {SDL_SCANCODE_F7, 0x76, 0x41}, {SDL_SCANCODE_F8, 0x77, 0x42}, {SDL_SCANCODE_F9, 0x78, 0x43},
-    {SDL_SCANCODE_F10, 0x79, 0x44}, {SDL_SCANCODE_F11, 0x7A, 0x57}, {SDL_SCANCODE_F12, 0x7B, 0x58},
-    {SDL_SCANCODE_UP, 0x26, 0x48}, {SDL_SCANCODE_LEFT, 0x25, 0x4B},
-    {SDL_SCANCODE_RIGHT, 0x27, 0x4D}, {SDL_SCANCODE_DOWN, 0x28, 0x50},
-    {SDL_SCANCODE_DELETE, 0x2E, 0x53}, {SDL_SCANCODE_RCTRL, 0x11, 0x1D}, {SDL_SCANCODE_RALT, 0x12, 0x38},
+/* Bidirectional VK <-> Windows PS/2 Set-1 scancode table (ext=1 sets WM_KEYDOWN bit 24). */
+static const struct { SDL_Scancode sdl; uint8_t vk; uint8_t vsc; uint8_t ext; } g_keymap[] = {
+    {SDL_SCANCODE_ESCAPE, 0x1B, 0x01, 0}, {SDL_SCANCODE_1, '1', 0x02, 0}, {SDL_SCANCODE_2, '2', 0x03, 0},
+    {SDL_SCANCODE_3, '3', 0x04, 0}, {SDL_SCANCODE_4, '4', 0x05, 0}, {SDL_SCANCODE_5, '5', 0x06, 0},
+    {SDL_SCANCODE_6, '6', 0x07, 0}, {SDL_SCANCODE_7, '7', 0x08, 0}, {SDL_SCANCODE_8, '8', 0x09, 0},
+    {SDL_SCANCODE_9, '9', 0x0A, 0}, {SDL_SCANCODE_0, '0', 0x0B, 0}, {SDL_SCANCODE_MINUS, 0xBD, 0x0C, 0},
+    {SDL_SCANCODE_EQUALS, 0xBB, 0x0D, 0}, {SDL_SCANCODE_BACKSPACE, 0x08, 0x0E, 0},
+    {SDL_SCANCODE_TAB, 0x09, 0x0F, 0}, {SDL_SCANCODE_Q, 'Q', 0x10, 0}, {SDL_SCANCODE_W, 'W', 0x11, 0},
+    {SDL_SCANCODE_E, 'E', 0x12, 0}, {SDL_SCANCODE_R, 'R', 0x13, 0}, {SDL_SCANCODE_T, 'T', 0x14, 0},
+    {SDL_SCANCODE_Y, 'Y', 0x15, 0}, {SDL_SCANCODE_U, 'U', 0x16, 0}, {SDL_SCANCODE_I, 'I', 0x17, 0},
+    {SDL_SCANCODE_O, 'O', 0x18, 0}, {SDL_SCANCODE_P, 'P', 0x19, 0}, {SDL_SCANCODE_LEFTBRACKET, 0xDB, 0x1A, 0},
+    {SDL_SCANCODE_RIGHTBRACKET, 0xDD, 0x1B, 0}, {SDL_SCANCODE_RETURN, 0x0D, 0x1C, 0},
+    {SDL_SCANCODE_KP_ENTER, 0x0D, 0x1C, 1},
+    {SDL_SCANCODE_LCTRL, 0x11, 0x1D, 0}, {SDL_SCANCODE_A, 'A', 0x1E, 0}, {SDL_SCANCODE_S, 'S', 0x1F, 0},
+    {SDL_SCANCODE_D, 'D', 0x20, 0}, {SDL_SCANCODE_F, 'F', 0x21, 0}, {SDL_SCANCODE_G, 'G', 0x22, 0},
+    {SDL_SCANCODE_H, 'H', 0x23, 0}, {SDL_SCANCODE_J, 'J', 0x24, 0}, {SDL_SCANCODE_K, 'K', 0x25, 0},
+    {SDL_SCANCODE_L, 'L', 0x26, 0}, {SDL_SCANCODE_SEMICOLON, 0xBA, 0x27, 0},
+    {SDL_SCANCODE_APOSTROPHE, 0xDE, 0x28, 0}, {SDL_SCANCODE_GRAVE, 0xC0, 0x29, 0},
+    {SDL_SCANCODE_LSHIFT, 0x10, 0x2A, 0}, {SDL_SCANCODE_BACKSLASH, 0xDC, 0x2B, 0},
+    {SDL_SCANCODE_Z, 'Z', 0x2C, 0}, {SDL_SCANCODE_X, 'X', 0x2D, 0}, {SDL_SCANCODE_C, 'C', 0x2E, 0},
+    {SDL_SCANCODE_V, 'V', 0x2F, 0}, {SDL_SCANCODE_B, 'B', 0x30, 0}, {SDL_SCANCODE_N, 'N', 0x31, 0},
+    {SDL_SCANCODE_M, 'M', 0x32, 0}, {SDL_SCANCODE_COMMA, 0xBC, 0x33, 0}, {SDL_SCANCODE_PERIOD, 0xBE, 0x34, 0},
+    {SDL_SCANCODE_SLASH, 0xBF, 0x35, 0}, {SDL_SCANCODE_RSHIFT, 0x10, 0x36, 0},
+    {SDL_SCANCODE_LALT, 0x12, 0x38, 0}, {SDL_SCANCODE_SPACE, 0x20, 0x39, 0},
+    {SDL_SCANCODE_CAPSLOCK, 0x14, 0x3A, 0},
+    {SDL_SCANCODE_F1, 0x70, 0x3B, 0}, {SDL_SCANCODE_F2, 0x71, 0x3C, 0}, {SDL_SCANCODE_F3, 0x72, 0x3D, 0},
+    {SDL_SCANCODE_F4, 0x73, 0x3E, 0}, {SDL_SCANCODE_F5, 0x74, 0x3F, 0}, {SDL_SCANCODE_F6, 0x75, 0x40, 0},
+    {SDL_SCANCODE_F7, 0x76, 0x41, 0}, {SDL_SCANCODE_F8, 0x77, 0x42, 0}, {SDL_SCANCODE_F9, 0x78, 0x43, 0},
+    {SDL_SCANCODE_F10, 0x79, 0x44, 0}, {SDL_SCANCODE_F11, 0x7A, 0x57, 0}, {SDL_SCANCODE_F12, 0x7B, 0x58, 0},
+    {SDL_SCANCODE_HOME, 0x24, 0x47, 1}, {SDL_SCANCODE_UP, 0x26, 0x48, 1},
+    {SDL_SCANCODE_PAGEUP, 0x21, 0x49, 1}, {SDL_SCANCODE_LEFT, 0x25, 0x4B, 1},
+    {SDL_SCANCODE_RIGHT, 0x27, 0x4D, 1}, {SDL_SCANCODE_END, 0x23, 0x4F, 1},
+    {SDL_SCANCODE_DOWN, 0x28, 0x50, 1}, {SDL_SCANCODE_PAGEDOWN, 0x22, 0x51, 1},
+    {SDL_SCANCODE_INSERT, 0x2D, 0x52, 1}, {SDL_SCANCODE_DELETE, 0x2E, 0x53, 1},
+    {SDL_SCANCODE_RCTRL, 0x11, 0x1D, 1}, {SDL_SCANCODE_RALT, 0x12, 0x38, 1},
 };
 
 uint32_t win32_map_virtual_key(uint32_t code, uint32_t map_type) {
@@ -1184,10 +1346,14 @@ uint32_t win32_map_virtual_key(uint32_t code, uint32_t map_type) {
     return 0;
 }
 
-static void sdl_key_to_vk_vsc(SDL_Keysym ks, int *out_vk, int *out_vsc) {
+static void sdl_key_to_vk_vsc(SDL_Keysym ks, int *out_vk, int *out_vsc, int *out_ext) {
+    *out_ext = 0;
     size_t n = sizeof(g_keymap) / sizeof(g_keymap[0]);
     for (size_t i = 0; i < n; i++) {
-        if (g_keymap[i].sdl == ks.scancode) { *out_vk = g_keymap[i].vk; *out_vsc = g_keymap[i].vsc; return; }
+        if (g_keymap[i].sdl == ks.scancode) {
+            *out_vk = g_keymap[i].vk; *out_vsc = g_keymap[i].vsc; *out_ext = g_keymap[i].ext;
+            return;
+        }
     }
     if (ks.sym >= 'a' && ks.sym <= 'z') { *out_vk = (int)(ks.sym - 'a' + 'A'); *out_vsc = (int)win32_map_virtual_key((uint32_t)*out_vk, 0); return; }
     if (ks.sym >= '0' && ks.sym <= '9') { *out_vk = (int)ks.sym; *out_vsc = (int)win32_map_virtual_key((uint32_t)*out_vk, 0); return; }
@@ -1393,12 +1559,14 @@ static void pump_sdl_to_msgq(void) {
         } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
             uint64_t h = hwnd_for_sdl_id(ev.key.windowID);
             int dn = (ev.type == SDL_KEYDOWN);
-            int vk = 0, vsc = 0;
-            sdl_key_to_vk_vsc(ev.key.keysym, &vk, &vsc);
+            int vk = 0, vsc = 0, ext = 0;
+            sdl_key_to_vk_vsc(ev.key.keysym, &vk, &vsc, &ext);
             if (vk) {
                 g_vk_down[vk] = (uint8_t)dn;
                 uint32_t wm = dn ? 0x0100 : 0x0101;
-                uint64_t lp = 1ULL | ((uint64_t)(vsc & 0xFF) << 16) | (dn ? 0ULL : (3ULL << 30));
+                uint64_t lp = 1ULL | ((uint64_t)(vsc & 0xFF) << 16)
+                            | (ext ? (1ULL << 24) : 0ULL)
+                            | (dn ? 0ULL : (3ULL << 30));
                 if (io_log_enabled())
                     fprintf(stderr, "[io] key vk=0x%02x vsc=0x%02x dn=%d hwnd=0x%llx\n",
                             vk, vsc, dn, (unsigned long long)h);
@@ -1417,6 +1585,9 @@ static void pump_sdl_to_msgq(void) {
                 SDL_SetRelativeMouseMode(SDL_FALSE);
                 msg_push(h, 0x001C /* WM_ACTIVATEAPP */, 0, 0);
                 msg_push(h, 0x0008 /* WM_KILLFOCUS */, 0, 0);
+            } else if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                       ev.window.event == SDL_WINDOWEVENT_RESIZED) {
+                win32_sync_drawable_size(h);
             }
         }
     }

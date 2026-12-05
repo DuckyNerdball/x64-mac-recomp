@@ -2,6 +2,7 @@
 #define ELF64_RECOMP_WIN64_ABI_H
 
 #include "cpu64.h"
+#include <stdio.h>
 
 /* Win64 x86_64 calling convention:
  *   args 0..3: rcx, rdx, r8, r9 (or xmm0..xmm3 for float/double)
@@ -35,6 +36,8 @@ static inline double win64_arg_d(const CPU64 *c, int idx) {
 
 struct SDL_Window;
 struct SDL_Window *win32_hwnd_to_sdl(uint64_t hwnd);
+uint64_t win32_primary_hwnd(void);
+uint64_t win32_host_hmodule(void);
 uint64_t win32_get_wndproc(uint64_t hwnd);
 uint64_t win32_set_wndproc(uint64_t hwnd, uint64_t fn);
 int      win32_vk_is_down(int vk);
@@ -48,5 +51,11 @@ void     rt_register_win32_steam(void);
 void     rt_register_win32_net(void);
 void     rt_register_win32_gdi(void);
 void     rt_register_win32_audio(void);
+void     rt_register_win32_godot(void);
+void     rt_register_win32_ucrt(void);
+void     rt_register_hostfxr_dotnet(void);
+void     rt_register_opengl(void);
+FILE    *win32_file_ptr(uint64_t va);
+void     win32_desktop_size(int *w, int *h);
 
 #endif /* ELF64_RECOMP_WIN64_ABI_H */

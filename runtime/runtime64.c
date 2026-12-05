@@ -94,6 +94,13 @@ static void disp_insert(uint64_t addr, SlotKind kind, RTLiftedFn lifted,
     abort();
 }
 
+#define DISP_L1_SIZE 4096U
+#define DISP_L1_MASK (DISP_L1_SIZE - 1U)
+typedef struct {
+    uint64_t            addr;
+    const DispatchSlot *slot;
+} DispL1Ent;
+
 static inline const DispatchSlot *disp_lookup(uint64_t addr) {
     size_t idx = (size_t)(hash_addr(addr) & g_disp_mask);
     for (size_t probe = 0; probe <= g_disp_mask; probe++) {
@@ -103,6 +110,23 @@ static inline const DispatchSlot *disp_lookup(uint64_t addr) {
         if (s->addr == addr) return s;
     }
     return NULL;
+}
+
+static inline const DispatchSlot *disp_lookup_cpu(CPU64 *c, uint64_t addr) {
+    DispL1Ent *l1 = (DispL1Ent *)c->rt_disp_l1;
+    if (__builtin_expect(l1 != NULL, 1)) {
+        uint32_t l1_idx = (uint32_t)((addr >> 4) ^ (addr >> 16)) & DISP_L1_MASK;
+        if (__builtin_expect(l1[l1_idx].addr == addr && l1[l1_idx].slot != NULL, 1)) {
+            return l1[l1_idx].slot;
+        }
+        const DispatchSlot *s = disp_lookup(addr);
+        if (s) {
+            l1[l1_idx].addr = addr;
+            l1[l1_idx].slot = s;
+        }
+        return s;
+    }
+    return disp_lookup(addr);
 }
 
 void rt_register_shim(const char *name, RTShimFn fn, void *userdata) {
@@ -411,12 +435,15 @@ void rt_init_thread_cpu(CPU64 *c, size_t stack_size) {
         c->gs_base = teb_va;
     }
     c->rt_thread_allocs = ta;
+    c->rt_disp_l1 = calloc(DISP_L1_SIZE, sizeof(DispL1Ent));
     g_tls_cpu = c;
 }
 
 void rt_destroy_thread_cpu(CPU64 *c) {
     if (!c) return;
     if (g_tls_cpu == c) g_tls_cpu = NULL;
+    free(c->rt_disp_l1);
+    c->rt_disp_l1 = NULL;
     RTThreadAllocs *ta = (RTThreadAllocs *)c->rt_thread_allocs;
     if (!ta) return;
     c->rt_thread_allocs = NULL;
@@ -489,6 +516,10 @@ void rt_init(int argc, char **argv, char **envp) {
     }
 
     load_module_images();
+    if (g_rt_is_win64) {
+        extern void win32_patch_mingw_data_imports(void);
+        win32_patch_mingw_data_imports();
+    }
     init_data_imports(argv, envp);
 
     disp_init(g_rt_func_count + g_rt_import_count + 16384);
@@ -838,7 +869,7 @@ static int rt_try_exec_thunk(CPU64 *c, uint64_t target) {
 
 void rt_call(CPU64 *c, uint64_t target) {
     if (c->halted) return;
-    const DispatchSlot *s = disp_lookup(target);
+    const DispatchSlot *s = disp_lookup_cpu(c, target);
     if (!s) {
         if (rt_try_exec_thunk(c, target)) return;
         fprintf(stderr, "elf64-recomp: FATAL unmapped call target 0x%llx (rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rdi=0x%llx)\n",

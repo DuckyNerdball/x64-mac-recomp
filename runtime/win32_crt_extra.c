@@ -188,55 +188,115 @@ static void w_FlsFree(CPU64 *c, void *ud) {
     } else c->rax = 0;
 }
 
-/* ---- SRWLock, ConditionVariable, InitOnce, SList ---- */
+/* ---- SRWLock, ConditionVariable, InitOnce, SList (lock-free fast lookup) ---- */
+#define SRW_HASH_SIZE 65536U
+#define SRW_HASH_MASK (SRW_HASH_SIZE - 1U)
 typedef struct { uint64_t addr; pthread_mutex_t *mu; } SrwEnt;
 typedef struct { uint64_t addr; pthread_cond_t  *cv; } CvEnt;
 static pthread_mutex_t g_srw_map_mu = PTHREAD_MUTEX_INITIALIZER;
-static SrwEnt *g_srw_map = NULL; static size_t g_srw_n = 0, g_srw_cap = 0;
-static CvEnt  *g_cv_map  = NULL; static size_t g_cv_n  = 0, g_cv_cap  = 0;
+static SrwEnt  g_srw_ht[SRW_HASH_SIZE];
+static CvEnt   g_cv_ht[SRW_HASH_SIZE];
+static SrwEnt *g_srw_ov = NULL; static size_t g_srw_ov_n = 0, g_srw_ov_cap = 0;
+static CvEnt  *g_cv_ov  = NULL; static size_t g_cv_ov_n  = 0, g_cv_ov_cap  = 0;
+
+static inline uint32_t srw_hash(uint64_t a) {
+    a ^= a >> 33; a *= 0xff51afd7ed558ccdULL; a ^= a >> 33;
+    return (uint32_t)a & SRW_HASH_MASK;
+}
 
 static pthread_mutex_t *get_srw(uint64_t addr) {
+    uint64_t key = addr ? addr : 1ULL;
+    uint32_t idx = srw_hash(key);
+    for (uint32_t probe = 0; probe < 32; probe++) {
+        SrwEnt *e = &g_srw_ht[(idx + probe) & SRW_HASH_MASK];
+        pthread_mutex_t *m = __atomic_load_n(&e->mu, __ATOMIC_ACQUIRE);
+        if (!m) break;
+        if (e->addr == key) return m;
+    }
     pthread_mutex_lock(&g_srw_map_mu);
-    for (size_t i = 0; i < g_srw_n; i++) {
-        if (g_srw_map[i].addr == addr) {
-            pthread_mutex_t *m = g_srw_map[i].mu;
+    for (uint32_t probe = 0; probe < 32; probe++) {
+        SrwEnt *e = &g_srw_ht[(idx + probe) & SRW_HASH_MASK];
+        if (!e->mu) {
+            pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
+            pthread_mutex_init(m, NULL);
+            e->addr = key;
+            __atomic_store_n(&e->mu, m, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_srw_map_mu);
+            return m;
+        }
+        if (e->addr == key) {
+            pthread_mutex_t *m = e->mu;
             pthread_mutex_unlock(&g_srw_map_mu);
             return m;
         }
     }
-    if (g_srw_n == g_srw_cap) {
-        g_srw_cap = g_srw_cap ? g_srw_cap * 2 : 64;
-        g_srw_map = (SrwEnt *)realloc(g_srw_map, g_srw_cap * sizeof(SrwEnt));
+    for (size_t i = 0; i < g_srw_ov_n; i++) {
+        if (g_srw_ov[i].addr == key) {
+            pthread_mutex_t *m = g_srw_ov[i].mu;
+            pthread_mutex_unlock(&g_srw_map_mu);
+            return m;
+        }
+    }
+    if (g_srw_ov_n == g_srw_ov_cap) {
+        g_srw_ov_cap = g_srw_ov_cap ? g_srw_ov_cap * 2 : 64;
+        g_srw_ov = (SrwEnt *)realloc(g_srw_ov, g_srw_ov_cap * sizeof(SrwEnt));
     }
     pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
     pthread_mutex_init(m, NULL);
-    g_srw_map[g_srw_n].addr = addr; g_srw_map[g_srw_n].mu = m; g_srw_n++;
+    g_srw_ov[g_srw_ov_n].addr = key; g_srw_ov[g_srw_ov_n].mu = m; g_srw_ov_n++;
     pthread_mutex_unlock(&g_srw_map_mu);
     return m;
 }
 static pthread_cond_t *get_cv(uint64_t addr) {
+    uint64_t key = addr ? addr : 1ULL;
+    uint32_t idx = srw_hash(key);
+    for (uint32_t probe = 0; probe < 32; probe++) {
+        CvEnt *e = &g_cv_ht[(idx + probe) & SRW_HASH_MASK];
+        pthread_cond_t *cv = __atomic_load_n(&e->cv, __ATOMIC_ACQUIRE);
+        if (!cv) break;
+        if (e->addr == key) return cv;
+    }
     pthread_mutex_lock(&g_srw_map_mu);
-    for (size_t i = 0; i < g_cv_n; i++) {
-        if (g_cv_map[i].addr == addr) {
-            pthread_cond_t *cv = g_cv_map[i].cv;
+    for (uint32_t probe = 0; probe < 32; probe++) {
+        CvEnt *e = &g_cv_ht[(idx + probe) & SRW_HASH_MASK];
+        if (!e->cv) {
+            pthread_cond_t *cv = (pthread_cond_t *)calloc(1, sizeof(pthread_cond_t));
+            pthread_cond_init(cv, NULL);
+            e->addr = key;
+            __atomic_store_n(&e->cv, cv, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_srw_map_mu);
+            return cv;
+        }
+        if (e->addr == key) {
+            pthread_cond_t *cv = e->cv;
             pthread_mutex_unlock(&g_srw_map_mu);
             return cv;
         }
     }
-    if (g_cv_n == g_cv_cap) {
-        g_cv_cap = g_cv_cap ? g_cv_cap * 2 : 64;
-        g_cv_map = (CvEnt *)realloc(g_cv_map, g_cv_cap * sizeof(CvEnt));
+    for (size_t i = 0; i < g_cv_ov_n; i++) {
+        if (g_cv_ov[i].addr == key) {
+            pthread_cond_t *cv = g_cv_ov[i].cv;
+            pthread_mutex_unlock(&g_srw_map_mu);
+            return cv;
+        }
+    }
+    if (g_cv_ov_n == g_cv_ov_cap) {
+        g_cv_ov_cap = g_cv_ov_cap ? g_cv_ov_cap * 2 : 64;
+        g_cv_ov = (CvEnt *)realloc(g_cv_ov, g_cv_ov_cap * sizeof(CvEnt));
     }
     pthread_cond_t *cv = (pthread_cond_t *)calloc(1, sizeof(pthread_cond_t));
     pthread_cond_init(cv, NULL);
-    g_cv_map[g_cv_n].addr = addr; g_cv_map[g_cv_n].cv = cv; g_cv_n++;
+    g_cv_ov[g_cv_ov_n].addr = key; g_cv_ov[g_cv_ov_n].cv = cv; g_cv_ov_n++;
     pthread_mutex_unlock(&g_srw_map_mu);
     return cv;
 }
 
+static void w_InitializeSRWLock(CPU64 *c, void *ud)          { (void)ud; if (c->rcx) W64(c->rcx, 0); get_srw(c->rcx); }
 static void w_AcquireSRWLockExclusive(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_lock(get_srw(c->rcx)); }
 static void w_TryAcquireSRWLockExclusive(CPU64 *c, void *ud) { (void)ud; c->rax = (pthread_mutex_trylock(get_srw(c->rcx)) == 0) ? 1 : 0; }
 static void w_ReleaseSRWLockExclusive(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_unlock(get_srw(c->rcx)); }
+static void w_AcquireSRWLockShared(CPU64 *c, void *ud)       { (void)ud; pthread_mutex_lock(get_srw(c->rcx)); }
+static void w_ReleaseSRWLockShared(CPU64 *c, void *ud)       { (void)ud; pthread_mutex_unlock(get_srw(c->rcx)); }
 static void w_InitializeConditionVariable(CPU64 *c, void *ud){ (void)ud; get_cv(c->rcx); }
 static void w_WakeConditionVariable(CPU64 *c, void *ud)      { (void)ud; pthread_cond_signal(get_cv(c->rcx)); }
 static void w_WakeAllConditionVariable(CPU64 *c, void *ud)   { (void)ud; pthread_cond_broadcast(get_cv(c->rcx)); }
@@ -334,9 +394,29 @@ static void w_GetEnvironmentStringsW(CPU64 *c, void *ud) {
     c->rax = (uint64_t)(uintptr_t)buf;
 }
 static void w_FreeEnvironmentStringsW(CPU64 *c, void *ud) { (void)ud; free((void *)(uintptr_t)c->rcx); c->rax = 1; }
+static const char *win32_getenv_or_synth(const char *name, char *buf, size_t cap) {
+    if (!name) return NULL;
+    const char *v = getenv(name);
+    if (v) return v;
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    if (strcasecmp(name, "APPDATA") == 0 || strcasecmp(name, "LOCALAPPDATA") == 0) {
+        char px[1024];
+        snprintf(px, sizeof(px), "%s/Library/Application Support/elf64-recomp", home);
+        mkdir(px, 0755);
+        posix_to_win_path(px, buf, cap);
+        return buf;
+    }
+    if (strcasecmp(name, "USERPROFILE") == 0) {
+        posix_to_win_path(home, buf, cap);
+        return buf;
+    }
+    return NULL;
+}
 static void w_GetEnvironmentVariableA(CPU64 *c, void *ud) {
     (void)ud;
-    const char *v = c->rcx ? getenv((const char *)(uintptr_t)c->rcx) : NULL;
+    char sbuf[1024];
+    const char *v = win32_getenv_or_synth((const char *)(uintptr_t)c->rcx, sbuf, sizeof(sbuf));
     if (!v) { c->rax = 0; return; }
     size_t n = strlen(v);
     if (c->rdx && c->r8 > n) { memcpy((void *)(uintptr_t)c->rdx, v, n + 1); c->rax = n; }
@@ -773,6 +853,9 @@ static void w_CreateDirectoryW(CPU64 *c, void *ud) {
     (void)ud;
     char u8[1024], px[1024]; w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     win_path_to_posix(u8, px, sizeof(px));
+    for (char *p = px + 1; *p; p++) {
+        if (*p == '/') { *p = '\0'; mkdir(px, 0755); *p = '/'; }
+    }
     c->rax = (mkdir(px, 0755) == 0 || errno == EEXIST) ? 1 : 0;
 }
 static void w_GetTempPathA(CPU64 *c, void *ud) {
@@ -1498,6 +1581,10 @@ static void w_GetWindowRect(CPU64 *c, void *ud) {
     if (c->rdx) { W32(c->rdx, 0); W32(c->rdx + 4, 0); W32(c->rdx + 8, (uint32_t)w); W32(c->rdx + 12, (uint32_t)h); }
     c->rax = 1;
 }
+static void w_GetDC(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = c->rcx ? c->rcx : win32_primary_hwnd();
+}
 static void w_SetWindowPos(CPU64 *c, void *ud) {
     (void)ud;
     int cx = (int)win64_arg_i(c, 4);
@@ -1510,7 +1597,9 @@ static void w_SetWindowPos(CPU64 *c, void *ud) {
                     (unsigned long long)c->rcx, cx, cy, flags);
         win32_set_hwnd_size(c->rcx, cx, cy);
         win32_fit_window_size(win, cx, cy);
-        win32_post_size(c->rcx, cx, cy);
+        int aw = cx, ah = cy;
+        win32_get_hwnd_size(c->rcx, &aw, &ah);
+        win32_post_size(c->rcx, aw, ah);
     }
     if (win && !getenv("ELF64_HEADLESS")) {
         if (flags & 0x0040U /* SWP_SHOWWINDOW */) { SDL_ShowWindow(win); SDL_RaiseWindow(win); }
@@ -1528,7 +1617,9 @@ static void w_MoveWindow(CPU64 *c, void *ud) {
             fprintf(stderr, "[io] MoveWindow hwnd=0x%llx %dx%d\n", (unsigned long long)c->rcx, w, h);
         win32_set_hwnd_size(c->rcx, w, h);
         win32_fit_window_size(win, w, h);
-        win32_post_size(c->rcx, w, h);
+        int aw = w, ah = h;
+        win32_get_hwnd_size(c->rcx, &aw, &ah);
+        win32_post_size(c->rcx, aw, ah);
     }
     c->rax = 1;
 }
@@ -1859,14 +1950,18 @@ static void w_GetWindowInfo(CPU64 *c, void *ud) {
 
 /* ---- Team Fortress 2 / Source 1 x64: MSVCRT, SDL2, Kernel32, User32, Winsock1 ---- */
 static uint8_t g_win_iob[3 * 48];
-static void w_iob_func(CPU64 *c, void *ud) {
-    (void)ud;
+uint64_t win32_iob_ptr(uint32_t idx) {
     W32((uint64_t)(uintptr_t)&g_win_iob[0 * 48 + 24], 0);
     W32((uint64_t)(uintptr_t)&g_win_iob[1 * 48 + 24], 1);
     W32((uint64_t)(uintptr_t)&g_win_iob[2 * 48 + 24], 2);
-    c->rax = (uint64_t)(uintptr_t)g_win_iob;
+    if (idx > 2) idx = 1;
+    return (uint64_t)(uintptr_t)&g_win_iob[idx * 48];
 }
-static FILE *win_file_ptr(uint64_t va) {
+static void w_iob_func(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = win32_iob_ptr(0);
+}
+FILE *win32_file_ptr(uint64_t va) {
     if (!va) return NULL;
     uint64_t base = (uint64_t)(uintptr_t)g_win_iob;
     if (va == base + 0 * 48) return stdin;
@@ -1874,6 +1969,7 @@ static FILE *win_file_ptr(uint64_t va) {
     if (va == base + 2 * 48) return stderr;
     return (FILE *)(uintptr_t)va;
 }
+#define win_file_ptr win32_file_ptr
 static void w_lc_codepage_func(CPU64 *c, void *ud) { (void)ud; c->rax = 65001; }
 static void w_mb_cur_max_func(CPU64 *c, void *ud)  { (void)ud; c->rax = 4; }
 static void w_aligned_malloc(CPU64 *c, void *ud) {
@@ -2195,15 +2291,40 @@ static void w_GetWindowsDirectoryA(CPU64 *c, void *ud) {
 }
 static void w_GetEnvironmentVariableW(CPU64 *c, void *ud) {
     (void)ud;
-    char name[256];
+    char name[256], sbuf[1024];
     w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, name, sizeof(name));
-    const char *val = getenv(name);
+    const char *val = win32_getenv_or_synth(name, sbuf, sizeof(sbuf));
     if (!val) { c->rax = 0; return; }
     size_t len = strlen(val);
     if (c->rdx && c->r8 > len) {
         u8_to_w16(val, (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
         c->rax = len;
     } else c->rax = len + 1;
+}
+static void w_SetWindowTextA(CPU64 *c, void *ud) {
+    (void)ud;
+    SDL_Window *w = win32_hwnd_to_sdl(c->rcx);
+    if (w && c->rdx) SDL_SetWindowTitle(w, (const char *)(uintptr_t)c->rdx);
+    c->rax = 1;
+}
+static void w_SetWindowTextW(CPU64 *c, void *ud) {
+    (void)ud;
+    SDL_Window *w = win32_hwnd_to_sdl(c->rcx);
+    if (w && c->rdx) {
+        char u8[512];
+        w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, u8, sizeof(u8));
+        SDL_SetWindowTitle(w, u8);
+    }
+    c->rax = 1;
+}
+static void w_SHGetFolderPathW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t out_va = win64_arg_i(c, 4);
+    if (!out_va) { c->rax = 0x80070057ULL; return; }
+    char sbuf[1024];
+    const char *p = win32_getenv_or_synth("APPDATA", sbuf, sizeof(sbuf));
+    u8_to_w16(p ? p : "C:\\tmp", (uint16_t *)(uintptr_t)out_va, 260);
+    c->rax = 0; /* S_OK */
 }
 static void w_GetModuleHandleExA(CPU64 *c, void *ud) {
     (void)ud;
@@ -2220,7 +2341,7 @@ static void w_GetModuleHandleExA(CPU64 *c, void *ud) {
     } else {
         const char *name = (const char *)(uintptr_t)c->rdx;
         base = rt_find_module_base(name);
-        if (!base && name) base = 0x7090000000ULL;
+        if (!base && name) base = win32_host_hmodule();
     }
     if (c->r8) W64(c->r8, base);
     c->rax = base ? 1 : 0;
@@ -2728,9 +2849,12 @@ void rt_register_win32_extra(void) {
     REG("FlsAlloc", w_FlsAlloc); REG("FlsGetValue", w_FlsGetValue);
     REG("FlsSetValue", w_FlsSetValue); REG("FlsFree", w_FlsFree);
     REG("InitializeCriticalSectionEx", w_ret_1);
+    REG("InitializeSRWLock", w_InitializeSRWLock);
     REG("AcquireSRWLockExclusive", w_AcquireSRWLockExclusive);
     REG("TryAcquireSRWLockExclusive", w_TryAcquireSRWLockExclusive);
     REG("ReleaseSRWLockExclusive", w_ReleaseSRWLockExclusive);
+    REG("AcquireSRWLockShared", w_AcquireSRWLockShared);
+    REG("ReleaseSRWLockShared", w_ReleaseSRWLockShared);
     REG("InitializeConditionVariable", w_InitializeConditionVariable);
     REG("WakeConditionVariable", w_WakeConditionVariable);
     REG("WakeAllConditionVariable", w_WakeAllConditionVariable);
@@ -2836,7 +2960,7 @@ void rt_register_win32_extra(void) {
     REG("CoInitialize", w_ret_0); REG("CoUninitialize", w_ret_0);
     REG("timeBeginPeriod", w_ret_0);
     REG("SetCurrentProcessExplicitAppUserModelID", w_ret_0);
-    REG("SHGetFolderPathW", w_ret_err2); REG("ShellExecuteA", w_ret_0);
+    REG("SHGetFolderPathW", w_SHGetFolderPathW); REG("ShellExecuteA", w_ret_0);
     REG("GetFileVersionInfoSizeW", w_ret_0); REG("GetFileVersionInfoW", w_ret_0); REG("VerQueryValueW", w_ret_0);
     REG("SymInitialize", w_ret_0); REG("SymSetOptions", w_ret_0); REG("SymGetOptions", w_ret_0);
     /* Engine Kernel32 / FS / Memory / Process */
@@ -2869,9 +2993,9 @@ void rt_register_win32_extra(void) {
     REG("AdjustWindowRect", w_ret_1); REG("AdjustWindowRectEx", w_ret_1);
     REG("ChangeDisplaySettingsA", w_ret_0); REG("ChangeDisplaySettingsExA", w_ret_0);
     REG("ClientToScreen", w_ret_1); REG("ScreenToClient", w_ret_1);
-    REG("BeginPaint", w_ret_1); REG("EndPaint", w_ret_1); REG("GetDC", w_ret_1); REG("ReleaseDC", w_ret_1);
+    REG("BeginPaint", w_ret_1); REG("EndPaint", w_ret_1); REG("GetDC", w_GetDC); REG("ReleaseDC", w_ret_1);
     REG("InvalidateRect", w_ret_1); REG("IsIconic", w_ret_0); REG("IsWindowVisible", w_ret_1);
-    REG("MoveWindow", w_MoveWindow); REG("SetWindowPos", w_SetWindowPos); REG("SetWindowTextA", w_ret_1);
+    REG("MoveWindow", w_MoveWindow); REG("SetWindowPos", w_SetWindowPos); REG("SetWindowTextA", w_SetWindowTextA);
     REG("SetForegroundWindow", w_ret_1); REG("ShowCursor", w_ShowCursor); REG("ReleaseCapture", w_ret_1);
     REG("LoadCursorA", w_ret_1); REG("LoadIconA", w_ret_1); REG("LoadImageA", w_ret_1);
     REG("UnregisterClassW", w_ret_1);
@@ -2906,14 +3030,12 @@ void rt_register_win32_extra(void) {
     REG("GetForegroundWindow", w_GetForegroundWindow); REG("SetActiveWindow", w_GetForegroundWindow);
     REG("GetParent", w_ret_0); REG("WindowFromPoint", w_GetForegroundWindow);
     REG("IsWindowEnabled", w_ret_1); REG("ValidateRect", w_ret_1); REG("FlashWindow", w_ret_1);
-    REG("SetWindowTextW", w_ret_1); REG("SetCapture", w_ret_0); REG("SetCursor", w_SetCursor);
+    REG("SetWindowTextW", w_SetWindowTextW); REG("SetCapture", w_ret_0); REG("SetCursor", w_SetCursor);
     REG("SetTimer", w_ret_1); REG("GetMessageA", w_ret_0); REG("GetGUIThreadInfo", w_ret_0);
     REG("SystemParametersInfoA", w_ret_0); REG("RegisterRawInputDevices", w_ret_1); REG("GetRawInputData", w_GetRawInputData);
     REG("CopyIcon", w_ret_1); REG("CreateIconIndirect", w_ret_1); REG("DestroyCursor", w_ret_1);
     REG("DestroyIcon", w_ret_1); REG("DrawIconEx", w_ret_1); REG("GetIconInfo", w_ret_0);
     REG("LoadCursorFromFileA", w_ret_1);
-    REG("OpenClipboard", w_ret_0); REG("CloseClipboard", w_ret_1); REG("EmptyClipboard", w_ret_1);
-    REG("GetClipboardData", w_ret_0); REG("SetClipboardData", w_ret_0);
     REG("ImmGetContext", w_ret_0); REG("ImmReleaseContext", w_ret_1);
     REG("ImmGetCandidateListCountW", w_ret_0); REG("ImmGetCandidateListW", w_ret_0);
     REG("ImmGetCompositionStringW", w_ret_0); REG("ImmGetConversionStatus", w_ret_0);
@@ -3184,4 +3306,8 @@ void rt_register_win32_extra(void) {
     rt_register_win32_net();
     rt_register_win32_gdi();
     rt_register_win32_audio();
+    rt_register_win32_godot();
+    rt_register_win32_ucrt();
+    rt_register_hostfxr_dotnet();
+    rt_register_opengl();
 }

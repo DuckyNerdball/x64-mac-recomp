@@ -89,9 +89,28 @@ typedef struct {
 } XA2SourceVoice;
 
 static uint64_t g_vt_mm_enum[8], g_vt_mm_coll[8], g_vt_mm_dev[8], g_vt_prop_store[8];
+static uint64_t g_vt_wasapi_client[16], g_vt_wasapi_render[8];
 static uint64_t g_vt_xa2[16], g_vt_xa2_27[16], g_vt_xa2_master[24], g_vt_xa2_27_master[24], g_vt_xa2_source[32];
 static int      g_audio_vt_ready = 0;
 static AudioComObj g_mm_enum_obj, g_mm_coll_obj, g_mm_dev_obj, g_prop_store_obj;
+
+typedef struct {
+    const uint64_t   *lpVtbl;
+    const uint64_t   *render_vtbl;
+    SDL_AudioDeviceID dev;
+    uint32_t          sample_rate;
+    uint32_t          channels;
+    uint32_t          bits;
+    uint32_t          frame_bytes;
+    uint32_t          buffer_frames;
+    uint8_t          *scratch;
+    size_t            scratch_cap;
+    int               started;
+} WasapiClient;
+typedef struct {
+    const uint64_t *lpVtbl;
+    WasapiClient   *client;
+} WasapiRender;
 static XA2SourceVoice *g_active_xa2_voice = NULL;
 static pthread_mutex_t g_xa2_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -116,6 +135,11 @@ static void mme_EnumAudioEndpoints(CPU64 *c, void *ud) {
 }
 static void mme_GetDefaultAudioEndpoint(CPU64 *c, void *ud) {
     (void)ud;
+    if ((uint32_t)c->rdx == 1 /* eCapture */) {
+        if (c->r9) W64(c->r9, 0);
+        c->rax = 0x80070490ULL; /* E_NOTFOUND */
+        return;
+    }
     if (c->r9) W64(c->r9, (uint64_t)(uintptr_t)&g_mm_dev_obj);
     c->rax = 0;
 }
@@ -134,9 +158,163 @@ static void mmc_Item(CPU64 *c, void *ud) {
     if ((uint32_t)c->rdx == 0 && c->r8) { W64(c->r8, (uint64_t)(uintptr_t)&g_mm_dev_obj); c->rax = 0; }
     else c->rax = 0x80070057ULL;
 }
+
+/* ---- WASAPI IAudioClient / IAudioRenderClient -> SDL2 Audio ---- */
+static void wasapi_GetMixFormat(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rdx) { c->rax = 0x80004003ULL; return; }
+    uint8_t *wf = (uint8_t *)calloc(1, 40);
+    /* WAVEFORMATEX: IEEE_FLOAT, 2ch, 48000 Hz, 32-bit */
+    uint16_t tag = 3, ch = 2, align = 8, bits = 32, cb = 0;
+    uint32_t hz = 48000, bps = 48000 * 8;
+    memcpy(wf + 0,  &tag,   2); memcpy(wf + 2,  &ch,    2);
+    memcpy(wf + 4,  &hz,    4); memcpy(wf + 8,  &bps,   4);
+    memcpy(wf + 12, &align, 2); memcpy(wf + 14, &bits,  2);
+    memcpy(wf + 16, &cb,    2);
+    W64(c->rdx, (uint64_t)(uintptr_t)wf);
+    c->rax = 0;
+}
+static void wasapi_IsFormatSupported(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->r9) W64(c->r9, 0);
+    c->rax = 0; /* S_OK */
+}
+static void wasapi_Initialize(CPU64 *c, void *ud) {
+    (void)ud;
+    WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
+    uint64_t fmt_va = win64_arg_i(c, 5);
+    wc->channels = 2; wc->sample_rate = 48000; wc->bits = 32;
+    int is_float = 1;
+    if (fmt_va) {
+        uint16_t tag = R16(fmt_va + 0);
+        uint16_t ch  = R16(fmt_va + 2);
+        uint32_t hz  = R32(fmt_va + 4);
+        uint16_t bits = R16(fmt_va + 14);
+        if (ch >= 1 && ch <= 8) wc->channels = ch;
+        if (hz >= 8000 && hz <= 192000) wc->sample_rate = hz;
+        if (bits == 16 || bits == 32) wc->bits = bits;
+        is_float = (tag == 3) || (tag == 0xFFFE && wc->bits == 32);
+    }
+    wc->frame_bytes = wc->channels * (wc->bits / 8);
+    wc->buffer_frames = 2048;
+    wc->scratch_cap = (size_t)wc->buffer_frames * wc->frame_bytes;
+    wc->scratch = (uint8_t *)calloc(1, wc->scratch_cap);
+    if (!getenv("ELF64_HEADLESS")) {
+        if (!SDL_WasInit(SDL_INIT_AUDIO)) SDL_InitSubSystem(SDL_INIT_AUDIO);
+        SDL_AudioSpec want;
+        SDL_zero(want);
+        want.freq = (int)wc->sample_rate;
+        want.channels = (Uint8)(wc->channels > 2 ? 2 : wc->channels);
+        want.format = (is_float && wc->bits == 32) ? AUDIO_F32SYS : (wc->bits == 32 ? AUDIO_S32LSB : AUDIO_S16LSB);
+        want.samples = 1024;
+        wc->dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    }
+    c->rax = 0;
+}
+static void wasapi_GetBufferSize(CPU64 *c, void *ud) {
+    (void)ud;
+    WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
+    if (c->rdx) W32(c->rdx, wc ? wc->buffer_frames : 2048);
+    c->rax = 0;
+}
+static void wasapi_GetCurrentPadding(CPU64 *c, void *ud) {
+    (void)ud;
+    WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
+    uint32_t pad = 0;
+    if (wc && wc->dev && wc->frame_bytes) {
+        uint32_t q = SDL_GetQueuedAudioSize(wc->dev) / wc->frame_bytes;
+        pad = q > wc->buffer_frames ? wc->buffer_frames : q;
+    }
+    if (c->rdx) W32(c->rdx, pad);
+    c->rax = 0;
+}
+static void wasapi_GetDevicePeriod(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) W64(c->rdx, 100000ULL); /* 10 ms in 100ns units */
+    if (c->r8)  W64(c->r8,  30000ULL);
+    c->rax = 0;
+}
+static void wasapi_Start(CPU64 *c, void *ud) {
+    (void)ud;
+    WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
+    if (wc) { wc->started = 1; if (wc->dev) SDL_PauseAudioDevice(wc->dev, 0); }
+    c->rax = 0;
+}
+static void wasapi_Stop(CPU64 *c, void *ud) {
+    (void)ud;
+    WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
+    if (wc) { wc->started = 0; if (wc->dev) SDL_PauseAudioDevice(wc->dev, 1); }
+    c->rax = 0;
+}
+static void wasapi_Reset(CPU64 *c, void *ud) {
+    (void)ud;
+    WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
+    if (wc && wc->dev) SDL_ClearQueuedAudio(wc->dev);
+    c->rax = 0;
+}
+static void wasapi_GetService(CPU64 *c, void *ud) {
+    (void)ud;
+    WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
+    /* IID_IAudioRenderClient = {F294ACFC-3146-4483-A7BF-ADDCA7C260E2} */
+    static const uint8_t k_render[16] = {
+        0xFC,0xAC,0x94,0xF2, 0x46,0x31, 0x83,0x44, 0xA7,0xBF, 0xAD,0xDC,0xA7,0xC2,0x60,0xE2
+    };
+    if (c->rdx && memcmp((const void *)(uintptr_t)c->rdx, k_render, 16) == 0 && c->r8) {
+        WasapiRender *wr = (WasapiRender *)calloc(1, sizeof(WasapiRender));
+        wr->lpVtbl = g_vt_wasapi_render;
+        wr->client = wc;
+        W64(c->r8, (uint64_t)(uintptr_t)wr);
+        c->rax = 0;
+        return;
+    }
+    if (c->r8) W64(c->r8, 0);
+    c->rax = 0x80004002ULL;
+}
+static void wasapi_GetBuffer(CPU64 *c, void *ud) {
+    (void)ud;
+    WasapiRender *wr = (WasapiRender *)(uintptr_t)c->rcx;
+    WasapiClient *wc = wr ? wr->client : NULL;
+    uint32_t nframes = (uint32_t)c->rdx;
+    if (!wc || !c->r8) { c->rax = 0x80070057ULL; return; }
+    size_t need = (size_t)nframes * wc->frame_bytes;
+    if (need > wc->scratch_cap) {
+        wc->scratch = (uint8_t *)realloc(wc->scratch, need);
+        wc->scratch_cap = need;
+    }
+    memset(wc->scratch, 0, need);
+    W64(c->r8, (uint64_t)(uintptr_t)wc->scratch);
+    c->rax = 0;
+}
+static void wasapi_ReleaseBuffer(CPU64 *c, void *ud) {
+    (void)ud;
+    WasapiRender *wr = (WasapiRender *)(uintptr_t)c->rcx;
+    WasapiClient *wc = wr ? wr->client : NULL;
+    uint32_t nframes = (uint32_t)c->rdx;
+    uint32_t flags   = (uint32_t)c->r8;
+    if (wc && wc->dev && nframes > 0 && wc->scratch) {
+        size_t bytes = (size_t)nframes * wc->frame_bytes;
+        if (flags & 2U /* AUDCLNT_BUFFERFLAGS_SILENT */) memset(wc->scratch, 0, bytes);
+        if (SDL_GetQueuedAudioSize(wc->dev) < (uint32_t)(wc->buffer_frames * wc->frame_bytes * 4U)) {
+            SDL_QueueAudio(wc->dev, wc->scratch, (Uint32)bytes);
+        }
+    }
+    c->rax = 0;
+}
 static void mmd_Activate(CPU64 *c, void *ud) {
     (void)ud;
+    uint64_t iid_va = c->rdx;
     uint64_t ppv = win64_arg_i(c, 4);
+    /* IID_IAudioClient = {1CB9AD4C-DBFA-4C32-B178-C2F568A703B2} */
+    static const uint8_t k_ac[16] = {
+        0x4C,0xAD,0xB9,0x1C, 0xFA,0xDB, 0x32,0x4C, 0xB1,0x78, 0xC2,0xF5,0x68,0xA7,0x03,0xB2
+    };
+    if (iid_va && ppv && memcmp((const void *)(uintptr_t)iid_va, k_ac, 16) == 0) {
+        WasapiClient *wc = (WasapiClient *)calloc(1, sizeof(WasapiClient));
+        wc->lpVtbl = g_vt_wasapi_client;
+        W64(ppv, (uint64_t)(uintptr_t)wc);
+        c->rax = 0;
+        return;
+    }
     if (ppv) W64(ppv, 0);
     c->rax = 0x80004002ULL; /* E_NOINTERFACE */
 }
@@ -404,13 +582,27 @@ static void init_audio_vtables(void) {
     uint64_t t_rel  = rt_alloc_dynamic_thunk("Audio::Release", ac_rel, NULL);
     uint64_t t_ok   = rt_alloc_dynamic_thunk("Audio::OK", ac_ok, NULL);
     uint64_t t_void = rt_alloc_dynamic_thunk("Audio::Void", ac_void, NULL);
-    for (int i = 0; i < 8; i++)  { g_vt_mm_enum[i] = t_ok; g_vt_mm_coll[i] = t_ok; g_vt_mm_dev[i] = t_ok; g_vt_prop_store[i] = t_ok; }
-    for (int i = 0; i < 16; i++) { g_vt_xa2[i] = t_ok; g_vt_xa2_27[i] = t_ok; }
+    for (int i = 0; i < 8; i++)  { g_vt_mm_enum[i] = t_ok; g_vt_mm_coll[i] = t_ok; g_vt_mm_dev[i] = t_ok; g_vt_prop_store[i] = t_ok; g_vt_wasapi_render[i] = t_ok; }
+    for (int i = 0; i < 16; i++) { g_vt_xa2[i] = t_ok; g_vt_xa2_27[i] = t_ok; g_vt_wasapi_client[i] = t_ok; }
     for (int i = 0; i < 24; i++) { g_vt_xa2_master[i] = t_ok; g_vt_xa2_27_master[i] = t_ok; }
     for (int i = 0; i < 32; i++) g_vt_xa2_source[i] = t_ok;
     #define IUNK(vt) do { (vt)[0]=t_qi; (vt)[1]=t_add; (vt)[2]=t_rel; } while(0)
-    IUNK(g_vt_mm_enum); IUNK(g_vt_mm_coll); IUNK(g_vt_mm_dev); IUNK(g_vt_prop_store); IUNK(g_vt_xa2); IUNK(g_vt_xa2_27);
+    IUNK(g_vt_mm_enum); IUNK(g_vt_mm_coll); IUNK(g_vt_mm_dev); IUNK(g_vt_prop_store);
+    IUNK(g_vt_wasapi_client); IUNK(g_vt_wasapi_render);
+    IUNK(g_vt_xa2); IUNK(g_vt_xa2_27);
     #undef IUNK
+    g_vt_wasapi_client[3]  = rt_alloc_dynamic_thunk("IAudioClient::Initialize", wasapi_Initialize, NULL);
+    g_vt_wasapi_client[4]  = rt_alloc_dynamic_thunk("IAudioClient::GetBufferSize", wasapi_GetBufferSize, NULL);
+    g_vt_wasapi_client[6]  = rt_alloc_dynamic_thunk("IAudioClient::GetCurrentPadding", wasapi_GetCurrentPadding, NULL);
+    g_vt_wasapi_client[7]  = rt_alloc_dynamic_thunk("IAudioClient::IsFormatSupported", wasapi_IsFormatSupported, NULL);
+    g_vt_wasapi_client[8]  = rt_alloc_dynamic_thunk("IAudioClient::GetMixFormat", wasapi_GetMixFormat, NULL);
+    g_vt_wasapi_client[9]  = rt_alloc_dynamic_thunk("IAudioClient::GetDevicePeriod", wasapi_GetDevicePeriod, NULL);
+    g_vt_wasapi_client[10] = rt_alloc_dynamic_thunk("IAudioClient::Start", wasapi_Start, NULL);
+    g_vt_wasapi_client[11] = rt_alloc_dynamic_thunk("IAudioClient::Stop", wasapi_Stop, NULL);
+    g_vt_wasapi_client[12] = rt_alloc_dynamic_thunk("IAudioClient::Reset", wasapi_Reset, NULL);
+    g_vt_wasapi_client[14] = rt_alloc_dynamic_thunk("IAudioClient::GetService", wasapi_GetService, NULL);
+    g_vt_wasapi_render[3]  = rt_alloc_dynamic_thunk("IAudioRenderClient::GetBuffer", wasapi_GetBuffer, NULL);
+    g_vt_wasapi_render[4]  = rt_alloc_dynamic_thunk("IAudioRenderClient::ReleaseBuffer", wasapi_ReleaseBuffer, NULL);
     g_vt_mm_enum[3] = rt_alloc_dynamic_thunk("IMMDeviceEnumerator::EnumAudioEndpoints", mme_EnumAudioEndpoints, NULL);
     g_vt_mm_enum[4] = rt_alloc_dynamic_thunk("IMMDeviceEnumerator::GetDefaultAudioEndpoint", mme_GetDefaultAudioEndpoint, NULL);
     g_vt_mm_enum[5] = rt_alloc_dynamic_thunk("IMMDeviceEnumerator::GetDevice", mme_GetDevice, NULL);

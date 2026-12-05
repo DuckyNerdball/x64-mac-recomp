@@ -38,6 +38,7 @@ typedef struct CPU64 {
     int      halted;
     int      exit_code;
     void    *rt_thread_allocs;
+    void    *rt_disp_l1;
 } CPU64;
 
 /* x87 FPU stack and 80-bit extended precision helpers */
@@ -105,18 +106,89 @@ static inline uint32_t rt_crc32c(uint32_t crc, uint64_t val, int nbytes) {
     return crc;
 }
 
-/* Unified 64-bit direct memory access (unaligned-safe; compiles to single LDR/STR). */
-static inline uint8_t  R8(uint64_t a)  { uint8_t  v; memcpy(&v, (const void *)(uintptr_t)a, 1); return v; }
-static inline uint16_t R16(uint64_t a) { uint16_t v; memcpy(&v, (const void *)(uintptr_t)a, 2); return v; }
-static inline uint32_t R32(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
-static inline uint64_t R64(uint64_t a) { uint64_t v; memcpy(&v, (const void *)(uintptr_t)a, 8); return v; }
-static inline Xmm128   R128(uint64_t a){ Xmm128   v; memcpy(&v, (const void *)(uintptr_t)a, 16); return v; }
+static inline float rt_f16_to_f32(uint16_t h) {
+    __fp16 f16;
+    memcpy(&f16, &h, 2);
+    return (float)f16;
+}
+static inline uint16_t rt_f32_to_f16(float f) {
+    __fp16 f16 = (__fp16)f;
+    uint16_t h;
+    memcpy(&h, &f16, 2);
+    return h;
+}
 
-static inline void W8(uint64_t a, uint8_t v)   { memcpy((void *)(uintptr_t)a, &v, 1); }
-static inline void W16(uint64_t a, uint16_t v) { memcpy((void *)(uintptr_t)a, &v, 2); }
-static inline void W32(uint64_t a, uint32_t v) { memcpy((void *)(uintptr_t)a, &v, 4); }
-static inline void W64(uint64_t a, uint64_t v) { memcpy((void *)(uintptr_t)a, &v, 8); }
-static inline void W128(uint64_t a, Xmm128 v)  { memcpy((void *)(uintptr_t)a, &v, 16); }
+/* Unified 64-bit direct memory access (unaligned-safe).
+ * On ARM64, x86-64 TSO requires acquire loads (LDAPR) and release stores (STLR)
+ * so spinlocks, C++ std::atomic, and lock-free queues do not reorder across threads
+ * or get hoisted out of spin loops. Unaligned accesses fall back to memcpy. */
+#define RT_INLINE static __attribute__((always_inline)) inline
+
+/* Stack-local ([rsp ± imm]) memory access: thread-private, no cross-thread barrier. */
+RT_INLINE uint8_t  RS8(uint64_t a)  { uint8_t  v; memcpy(&v, (const void *)(uintptr_t)a, 1); return v; }
+RT_INLINE uint16_t RS16(uint64_t a) { uint16_t v; memcpy(&v, (const void *)(uintptr_t)a, 2); return v; }
+RT_INLINE uint32_t RS32(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
+RT_INLINE uint64_t RS64(uint64_t a) { uint64_t v; memcpy(&v, (const void *)(uintptr_t)a, 8); return v; }
+RT_INLINE void WS8(uint64_t a, uint8_t v)   { memcpy((void *)(uintptr_t)a, &v, 1); }
+RT_INLINE void WS16(uint64_t a, uint16_t v) { memcpy((void *)(uintptr_t)a, &v, 2); }
+RT_INLINE void WS32(uint64_t a, uint32_t v) { memcpy((void *)(uintptr_t)a, &v, 4); }
+RT_INLINE void WS64(uint64_t a, uint64_t v) { memcpy((void *)(uintptr_t)a, &v, 8); }
+
+#if defined(__aarch64__)
+RT_INLINE uint8_t R8(uint64_t a) {
+    return __atomic_load_n((const uint8_t *)(uintptr_t)a, __ATOMIC_ACQUIRE);
+}
+RT_INLINE uint16_t R16(uint64_t a) {
+    if (__builtin_expect((a & 1ULL) == 0, 1))
+        return __atomic_load_n((const uint16_t *)(uintptr_t)a, __ATOMIC_ACQUIRE);
+    uint16_t v; memcpy(&v, (const void *)(uintptr_t)a, 2); return v;
+}
+RT_INLINE uint32_t R32(uint64_t a) {
+    if (__builtin_expect((a & 3ULL) == 0, 1))
+        return __atomic_load_n((const uint32_t *)(uintptr_t)a, __ATOMIC_ACQUIRE);
+    uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v;
+}
+RT_INLINE uint64_t R64(uint64_t a) {
+    if (__builtin_expect((a & 7ULL) == 0, 1))
+        return __atomic_load_n((const uint64_t *)(uintptr_t)a, __ATOMIC_ACQUIRE);
+    uint64_t v; memcpy(&v, (const void *)(uintptr_t)a, 8); return v;
+}
+RT_INLINE void W8(uint64_t a, uint8_t v) {
+    __atomic_store_n((uint8_t *)(uintptr_t)a, v, __ATOMIC_RELEASE);
+}
+RT_INLINE void W16(uint64_t a, uint16_t v) {
+    if (__builtin_expect((a & 1ULL) == 0, 1)) {
+        __atomic_store_n((uint16_t *)(uintptr_t)a, v, __ATOMIC_RELEASE);
+        return;
+    }
+    memcpy((void *)(uintptr_t)a, &v, 2);
+}
+RT_INLINE void W32(uint64_t a, uint32_t v) {
+    if (__builtin_expect((a & 3ULL) == 0, 1)) {
+        __atomic_store_n((uint32_t *)(uintptr_t)a, v, __ATOMIC_RELEASE);
+        return;
+    }
+    memcpy((void *)(uintptr_t)a, &v, 4);
+}
+RT_INLINE void W64(uint64_t a, uint64_t v) {
+    if (__builtin_expect((a & 7ULL) == 0, 1)) {
+        __atomic_store_n((uint64_t *)(uintptr_t)a, v, __ATOMIC_RELEASE);
+        return;
+    }
+    memcpy((void *)(uintptr_t)a, &v, 8);
+}
+#else
+RT_INLINE uint8_t  R8(uint64_t a)  { uint8_t  v; memcpy(&v, (const void *)(uintptr_t)a, 1); return v; }
+RT_INLINE uint16_t R16(uint64_t a) { uint16_t v; memcpy(&v, (const void *)(uintptr_t)a, 2); return v; }
+RT_INLINE uint32_t R32(uint64_t a) { uint32_t v; memcpy(&v, (const void *)(uintptr_t)a, 4); return v; }
+RT_INLINE uint64_t R64(uint64_t a) { uint64_t v; memcpy(&v, (const void *)(uintptr_t)a, 8); return v; }
+RT_INLINE void W8(uint64_t a, uint8_t v)   { memcpy((void *)(uintptr_t)a, &v, 1); }
+RT_INLINE void W16(uint64_t a, uint16_t v) { memcpy((void *)(uintptr_t)a, &v, 2); }
+RT_INLINE void W32(uint64_t a, uint32_t v) { memcpy((void *)(uintptr_t)a, &v, 4); }
+RT_INLINE void W64(uint64_t a, uint64_t v) { memcpy((void *)(uintptr_t)a, &v, 8); }
+#endif
+RT_INLINE Xmm128 R128(uint64_t a) { Xmm128 v; memcpy(&v, (const void *)(uintptr_t)a, 16); return v; }
+RT_INLINE void W128(uint64_t a, Xmm128 v) { memcpy((void *)(uintptr_t)a, &v, 16); }
 
 /* Sub-register writes: 32-bit zero-extends to 64-bit; 8/16-bit preserve upper bits. */
 #define SET8L(r, v) ((r) = ((r) & ~0xFFULL) | (uint64_t)(uint8_t)(v))
@@ -131,9 +203,9 @@ static inline void W128(uint64_t a, Xmm128 v)  { memcpy((void *)(uintptr_t)a, &v
 #define GET32(r) ((uint32_t)((r) & 0xFFFFFFFFULL))
 #define GET64(r) ((uint64_t)(r))
 
-/* Stack helpers */
-static inline void push64(CPU64 *c, uint64_t v) { c->rsp -= 8; W64(c->rsp, v); }
-static inline uint64_t pop64(CPU64 *c) { uint64_t v = R64(c->rsp); c->rsp += 8; return v; }
+/* Stack helpers (thread-local stack slot: no cross-thread barrier needed). */
+RT_INLINE void push64(CPU64 *c, uint64_t v) { c->rsp -= 8; memcpy((void *)(uintptr_t)c->rsp, &v, 8); }
+RT_INLINE uint64_t pop64(CPU64 *c) { uint64_t v; memcpy(&v, (const void *)(uintptr_t)c->rsp, 8); c->rsp += 8; return v; }
 
 /* System V AMD64 argument extraction (valid at shim entry, [rsp] = return addr). */
 static inline uint64_t sysv_arg_i(const CPU64 *c, int idx) {

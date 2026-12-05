@@ -149,6 +149,13 @@ static void sh_vkCreateInstance(CPU64 *c, void *ud) {
     local_ci.ppEnabledExtensionNames = exts;
     local_ci.enabledLayerCount = 0;
     local_ci.ppEnabledLayerNames = NULL;
+    /* Strip guest debug messenger/report pNext nodes whose callbacks are guest x86_64 code. */
+    const VkBaseInStructure *pn = (const VkBaseInStructure *)ci->pNext;
+    while (pn && (pn->sType == 1000128004 /* VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT */ ||
+                  pn->sType == 1000011000 /* VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT */)) {
+        pn = pn->pNext;
+    }
+    local_ci.pNext = pn;
 
     /* shortcut: pass NULL for guest VkAllocationCallbacks because callback ptrs are guest x86_64 code; wrap via rt_invoke64 if a game requires custom allocators. */
     VkResult r = g_mvk_create_instance(&local_ci, NULL, out);
@@ -260,6 +267,8 @@ static void sh_vkCreateWin32SurfaceKHR(CPU64 *c, void *ud) {
         c->rax = (uint64_t)(uint32_t)VK_ERROR_SURFACE_LOST_KHR;
         return;
     }
+    extern void win32_sync_drawable_size(uint64_t hwnd);
+    win32_sync_drawable_size(hwnd ? hwnd : win32_primary_hwnd());
     VkMetalSurfaceCreateInfoEXT_Local mci;
     memset(&mci, 0, sizeof(mci));
     mci.sType  = (VkStructureType)1000217000; /* VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT */
@@ -810,7 +819,21 @@ static void sh_vkCreateGraphicsPipelines(CPU64 *c, void *ud) {
     c->rax = (uint64_t)(uint32_t)r;
 }
 
+static void sh_vkCreateDebugStub(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t out_va = vk_arg(c, 3);
+    if (out_va) W64(out_va, 0xDEDE0001ULL);
+    c->rax = (uint64_t)(uint32_t)VK_SUCCESS;
+}
+static void sh_vkDestroyDebugStub(CPU64 *c, void *ud) { (void)ud; (void)c; }
+
 static uint64_t wrap_vk_proc(const char *name, PFN_vkVoidFunction pfn) {
+    if (strcmp(name, "vkCreateDebugUtilsMessengerEXT") == 0 ||
+        strcmp(name, "vkCreateDebugReportCallbackEXT") == 0)
+        return rt_alloc_dynamic_thunk(name, sh_vkCreateDebugStub, NULL);
+    if (strcmp(name, "vkDestroyDebugUtilsMessengerEXT") == 0 ||
+        strcmp(name, "vkDestroyDebugReportCallbackEXT") == 0)
+        return rt_alloc_dynamic_thunk(name, sh_vkDestroyDebugStub, NULL);
     if (strcmp(name, "vkGetInstanceProcAddr") == 0)
         return rt_alloc_dynamic_thunk("vkGetInstanceProcAddr", sh_vkGetInstanceProcAddr, NULL);
     if (strcmp(name, "vkGetDeviceProcAddr") == 0)

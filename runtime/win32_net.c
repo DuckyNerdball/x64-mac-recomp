@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -328,18 +329,173 @@ static void w_wsa_gethostbyname(CPU64 *c, void *ud) {
     c->rax = (uint64_t)(uintptr_t)&tls_hostent;
 }
 
+static void w_wsa_getsockname(CPU64 *c, void *ud) {
+    (void)ud;
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof(ss);
+    int r = getsockname((int)c->rcx, (struct sockaddr *)&ss, &sl);
+    if (r == 0) {
+        if (c->rdx) bsd_to_win_sa(&ss, sl, (uint8_t *)(uintptr_t)c->rdx);
+        if (c->r8) W32(c->r8, (uint32_t)sl);
+    } else g_wsa_err = posix_to_wsa_err(errno);
+    c->rax = (uint64_t)(int64_t)r;
+}
+static void w_wsa_fdisset(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t s = c->rcx, set = c->rdx;
+    if (!set) { c->rax = 0; return; }
+    uint32_t cnt = R32(set);
+    if (cnt > 64) cnt = 64;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (R64(set + 8 + i * 8ULL) == s) { c->rax = 1; return; }
+    }
+    c->rax = 0;
+}
+static void w_wsa_getnameinfo(CPU64 *c, void *ud) {
+    (void)ud;
+    struct sockaddr_storage ss;
+    int slen = (int)c->rdx;
+    win_to_bsd_sa((const uint8_t *)(uintptr_t)c->rcx, slen, &ss);
+    char *host = (char *)(uintptr_t)c->r8;
+    uint32_t hlen = (uint32_t)c->r9;
+    char *serv = (char *)(uintptr_t)win64_arg_i(c, 4);
+    uint32_t svlen = (uint32_t)win64_arg_i(c, 5);
+    int flags = (int)win64_arg_i(c, 6);
+    int r = getnameinfo((const struct sockaddr *)&ss, (socklen_t)slen,
+                        host, (socklen_t)hlen, serv, (socklen_t)svlen, flags);
+    c->rax = (uint64_t)(int64_t)r;
+}
+static void w_wsa_inet_ntoa(CPU64 *c, void *ud) {
+    (void)ud;
+    static _Thread_local char buf[32];
+    struct in_addr a;
+    a.s_addr = (uint32_t)c->rcx;
+    inet_ntop(AF_INET, &a, buf, sizeof(buf));
+    c->rax = (uint64_t)(uintptr_t)buf;
+}
+static void w_wsa_getprotobyname(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *name = (const char *)(uintptr_t)c->rcx;
+    struct protoent *pe = name ? getprotobyname(name) : NULL;
+    if (!pe) { c->rax = 0; return; }
+    static _Thread_local struct { uint64_t p_name; uint64_t p_aliases; int16_t p_proto; int16_t pad[3]; } wpe;
+    static _Thread_local char pname[32];
+    static _Thread_local uint64_t aliases[1] = {0};
+    snprintf(pname, sizeof(pname), "%s", pe->p_name ? pe->p_name : "");
+    wpe.p_name = (uint64_t)(uintptr_t)pname;
+    wpe.p_aliases = (uint64_t)(uintptr_t)aliases;
+    wpe.p_proto = (int16_t)pe->p_proto;
+    c->rax = (uint64_t)(uintptr_t)&wpe;
+}
+static void w_wsa_poll(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t fds_va = c->rcx;
+    uint32_t nfds = (uint32_t)c->rdx;
+    int timeout = (int)(int32_t)c->r8;
+    if (!fds_va || nfds == 0) { c->rax = 0; return; }
+    if (nfds > 256) nfds = 256;
+    /* Win32 WSAPOLLFD (16 bytes): SOCKET fd (8B), SHORT events (2B), SHORT revents (2B), pad (4B) */
+    struct pollfd pfds[256];
+    for (uint32_t i = 0; i < nfds; i++) {
+        uint64_t b = fds_va + (uint64_t)i * 16ULL;
+        pfds[i].fd = (int)R64(b);
+        uint16_t we = R16(b + 8);
+        short ev = 0;
+        if (we & 0x0300) ev |= POLLIN;
+        if (we & 0x0010) ev |= POLLOUT;
+        if (we & 0x0200) ev |= POLLPRI;
+        pfds[i].events = ev;
+        pfds[i].revents = 0;
+    }
+    int r = poll(pfds, (nfds_t)nfds, timeout);
+    if (r < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
+    for (uint32_t i = 0; i < nfds; i++) {
+        uint64_t b = fds_va + (uint64_t)i * 16ULL;
+        short rv = pfds[i].revents;
+        uint16_t wr = 0;
+        if (rv & POLLIN)  wr |= 0x0100;
+        if (rv & POLLOUT) wr |= 0x0010;
+        if (rv & POLLERR) wr |= 0x0001;
+        if (rv & POLLHUP) wr |= 0x0002;
+        if (rv & POLLNVAL) wr |= 0x0004;
+        W16(b + 10, wr);
+    }
+    c->rax = (uint64_t)(int64_t)r;
+}
+static void w_wsa_ioctl(CPU64 *c, void *ud) {
+    (void)ud;
+    int fd = (int)c->rcx;
+    uint32_t code = (uint32_t)c->rdx;
+    uint64_t in_va = c->r8, out_va = win64_arg_i(c, 4), cb_va = win64_arg_i(c, 6);
+    if (code == 0x8004667E /* FIONBIO */ && in_va) {
+        int nb = R32(in_va) ? 1 : 0;
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, nb ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+        if (cb_va) W32(cb_va, 0);
+        c->rax = 0; return;
+    }
+    if (code == 0x4004667F /* FIONREAD */ && out_va) {
+        int avail = 0;
+        ioctl(fd, FIONREAD, &avail);
+        W32(out_va, (uint32_t)avail);
+        if (cb_va) W32(cb_va, 4);
+        c->rax = 0; return;
+    }
+    g_wsa_err = 10045; /* WSAEOPNOTSUPP */
+    c->rax = (uint64_t)-1LL;
+}
+static void w_wsa_string_to_addr_common(CPU64 *c, const char *str) {
+    int af = ((int)c->rdx == 23) ? AF_INET6 : (int)c->rdx;
+    uint64_t sa_va = win64_arg_i(c, 3);
+    uint64_t len_va = win64_arg_i(c, 4);
+    if (!str || !sa_va || !len_va) { g_wsa_err = 10022; c->rax = (uint64_t)-1LL; return; }
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof(ss));
+    if (af == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)&ss;
+        sin->sin_family = AF_INET;
+        if (inet_pton(AF_INET, str, &sin->sin_addr) != 1) { g_wsa_err = 10022; c->rax = (uint64_t)-1LL; return; }
+        bsd_to_win_sa(&ss, sizeof(struct sockaddr_in), (uint8_t *)(uintptr_t)sa_va);
+        W32(len_va, sizeof(struct sockaddr_in));
+        c->rax = 0; return;
+    }
+    if (af == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)&ss;
+        sin6->sin6_family = AF_INET6;
+        if (inet_pton(AF_INET6, str, &sin6->sin6_addr) != 1) { g_wsa_err = 10022; c->rax = (uint64_t)-1LL; return; }
+        bsd_to_win_sa(&ss, sizeof(struct sockaddr_in6), (uint8_t *)(uintptr_t)sa_va);
+        W32(len_va, sizeof(struct sockaddr_in6));
+        c->rax = 0; return;
+    }
+    g_wsa_err = 10047;
+    c->rax = (uint64_t)-1LL;
+}
+static void w_wsa_string_to_addr_a(CPU64 *c, void *ud) {
+    (void)ud;
+    w_wsa_string_to_addr_common(c, (const char *)(uintptr_t)c->rcx);
+}
+static void w_wsa_string_to_addr_w(CPU64 *c, void *ud) {
+    (void)ud;
+    char buf[128];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, buf, sizeof(buf));
+    w_wsa_string_to_addr_common(c, buf);
+}
 
 void rt_register_win32_net(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
-    /* Winsock2 (ws2_32.dll) */
+    /* Winsock2 (ws2_32.dll) — full standard ordinal + name coverage */
     REG("ws2_32.dll!#1", w_wsa_accept); REG("accept", w_wsa_accept);
     REG("ws2_32.dll!#2", w_wsa_bind); REG("bind", w_wsa_bind);
     REG("ws2_32.dll!#3", w_wsa_closesocket); REG("closesocket", w_wsa_closesocket);
-    REG("ws2_32.dll!#5", w_wsa_getpeername);
-    REG("ws2_32.dll!#7", w_wsa_getsockopt);
+    REG("ws2_32.dll!#4", w_wsa_connect);
+    REG("ws2_32.dll!#5", w_wsa_getpeername); REG("getpeername", w_wsa_getpeername);
+    REG("ws2_32.dll!#6", w_wsa_getsockname);
+    REG("ws2_32.dll!#7", w_wsa_getsockopt); REG("getsockopt", w_wsa_getsockopt);
     REG("ws2_32.dll!#8", w_wsa_htonl);
     REG("ws2_32.dll!#9", w_wsa_htons); REG("htons", w_wsa_htons);
     REG("ws2_32.dll!#10", w_wsa_inet_addr); REG("inet_addr", w_wsa_inet_addr);
+    REG("ws2_32.dll!#11", w_wsa_inet_ntoa); REG("inet_ntoa", w_wsa_inet_ntoa);
+    REG("ws2_32.dll!#12", w_wsa_ioctlsocket);
     REG("ws2_32.dll!#13", w_wsa_listen); REG("listen", w_wsa_listen);
     REG("ws2_32.dll!#14", w_wsa_ntohl);
     REG("ws2_32.dll!#15", w_wsa_ntohs); REG("ntohs", w_wsa_ntohs);
@@ -349,13 +505,19 @@ void rt_register_win32_net(void) {
     REG("ws2_32.dll!#19", w_wsa_send); REG("send", w_wsa_send);
     REG("ws2_32.dll!#20", w_wsa_sendto); REG("sendto", w_wsa_sendto);
     REG("ws2_32.dll!#21", w_wsa_setsockopt); REG("setsockopt", w_wsa_setsockopt);
-    REG("ws2_32.dll!#22", w_wsa_shutdown);
+    REG("ws2_32.dll!#22", w_wsa_shutdown); REG("shutdown", w_wsa_shutdown);
     REG("ws2_32.dll!#23", w_wsa_socket); REG("socket", w_wsa_socket);
+    REG("ws2_32.dll!#52", w_wsa_gethostbyname);
+    REG("ws2_32.dll!#53", w_wsa_getprotobyname); REG("getprotobyname", w_wsa_getprotobyname);
     REG("ws2_32.dll!#57", w_wsa_gethostname); REG("gethostname", w_wsa_gethostname);
     REG("ws2_32.dll!#111", w_wsa_GetLastError); REG("WSAGetLastError", w_wsa_GetLastError);
-    REG("ws2_32.dll!#112", w_wsa_SetLastError);
+    REG("ws2_32.dll!#112", w_wsa_SetLastError); REG("WSASetLastError", w_wsa_SetLastError);
     REG("ws2_32.dll!#115", w_net_ret0); REG("WSAStartup", w_net_ret0);
     REG("ws2_32.dll!#116", w_net_ret0); REG("WSACleanup", w_net_ret0);
+    REG("ws2_32.dll!#151", w_wsa_fdisset);
+    REG("WSAPoll", w_wsa_poll); REG("WSAIoctl", w_wsa_ioctl);
+    REG("WSAStringToAddressA", w_wsa_string_to_addr_a);
+    REG("WSAStringToAddressW", w_wsa_string_to_addr_w);
     REG("WSACreateEvent", w_net_ret1); REG("WSACloseEvent", w_net_ret1); REG("WSASetEvent", w_net_ret1);
     REG("WSAEventSelect", w_net_ret0); REG("WSAEnumNetworkEvents", w_net_ret0); REG("WSAWaitForMultipleEvents", w_net_ret0);
     REG("WSASocketW", w_wsa_socket); REG("WSARecv", w_net_ret_inv); REG("WSASend", w_net_ret_inv);
@@ -376,8 +538,13 @@ void rt_register_win32_net(void) {
     REG("wsock32.dll!#57", w_wsa_gethostname); REG("wsock32.dll!#111", w_wsa_GetLastError);
     REG("wsock32.dll!#115", w_net_ret0); REG("wsock32.dll!#116", w_net_ret0);
     REG("wsock32.dll!#151", w_net_ret0);
+    REG("connect", w_wsa_connect); REG("WSAConnect", w_wsa_connect);
+    REG("getsockname", w_wsa_getsockname); REG("__WSAFDIsSet", w_wsa_fdisset);
+    REG("htonl", w_wsa_htonl); REG("ntohl", w_wsa_ntohl);
+    REG("ioctlsocket", w_wsa_ioctlsocket); REG("getnameinfo", w_wsa_getnameinfo);
     /* IPHlpApi / WinHTTP / WinINet */
     REG("GetAdaptersInfo", w_net_ret_err2);
+    REG("GetAdaptersAddresses", w_net_ret_err2); REG("GetBestInterfaceEx", w_net_ret_err2);
     REG("WinHttpOpen", w_net_ret0); REG("WinHttpConnect", w_net_ret0); REG("WinHttpOpenRequest", w_net_ret0);
     REG("WinHttpSendRequest", w_net_ret0); REG("WinHttpReceiveResponse", w_net_ret0);
     REG("WinHttpQueryHeaders", w_net_ret0); REG("WinHttpCrackUrl", w_net_ret0); REG("WinHttpCloseHandle", w_net_ret1);
