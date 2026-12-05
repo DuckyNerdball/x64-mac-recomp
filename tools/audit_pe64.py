@@ -29,14 +29,16 @@ def collect_implemented_shims() -> Set[str]:
     shims: Set[str] = set()
     pat = re.compile(r'(?:REG|rt_register_shim)\(\s*"([^"]+)"')
     pat_tbl = re.compile(r'\{\s*LIB_[A-Z0-9_]+\s*,\s*"([^"]+)"')
+    pat_gl = re.compile(r'\{\s*"(gl[A-Z]\w*)"\s*,\s*sh_gl')
     for fn in os.listdir(RUNTIME_DIR):
         if fn in ("libc64.c", "sdl2_64.c"):
             continue
-        if fn.endswith((".c", ".m")):
+        if fn.endswith((".c", ".m", ".inc")):
             with open(os.path.join(RUNTIME_DIR, fn)) as f:
                 txt = f.read()
                 shims.update(pat.findall(txt))
                 shims.update(pat_tbl.findall(txt))
+                shims.update(pat_gl.findall(txt))
     return shims
 
 

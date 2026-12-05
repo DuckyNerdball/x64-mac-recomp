@@ -1,0 +1,845 @@
+#include "runtime64.h"
+#include "win64_abi.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <locale.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <wctype.h>
+
+extern int    g_rt_argc;
+extern char **g_rt_argv;
+extern char **g_rt_envp;
+extern int    win32_vfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr);
+extern uint64_t win32_iob_ptr(uint32_t idx);
+
+static void w_u_ret0(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
+static void w_u_ret1(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
+
+/* ---- UCRT Math (double & float) ---- */
+#define DEF_MATH_D1(nm, fn) static void w_m_##nm(CPU64 *c, void *ud) { (void)ud; c->xmm[0].df[0] = fn(c->xmm[0].df[0]); }
+#define DEF_MATH_D2(nm, fn) static void w_m_##nm(CPU64 *c, void *ud) { (void)ud; c->xmm[0].df[0] = fn(c->xmm[0].df[0], c->xmm[1].df[0]); }
+#define DEF_MATH_F1(nm, fn) static void w_m_##nm(CPU64 *c, void *ud) { (void)ud; c->xmm[0].f[0] = fn(c->xmm[0].f[0]); }
+#define DEF_MATH_F2(nm, fn) static void w_m_##nm(CPU64 *c, void *ud) { (void)ud; c->xmm[0].f[0] = fn(c->xmm[0].f[0], c->xmm[1].f[0]); }
+
+DEF_MATH_D1(sin, sin)       DEF_MATH_F1(sinf, sinf)
+DEF_MATH_D1(cos, cos)       DEF_MATH_F1(cosf, cosf)
+DEF_MATH_F1(tanf, tanf)     DEF_MATH_F1(asinf, asinf)
+DEF_MATH_F1(acosf, acosf)   DEF_MATH_F1(atanf, atanf)
+DEF_MATH_D2(atan2, atan2)   DEF_MATH_F2(atan2f, atan2f)
+DEF_MATH_F1(sinhf, sinhf)   DEF_MATH_F1(coshf, coshf)   DEF_MATH_F1(tanhf, tanhf)
+DEF_MATH_D1(exp, exp)       DEF_MATH_F1(expf, expf)
+DEF_MATH_D1(exp2, exp2)     DEF_MATH_F1(exp2f, exp2f)
+DEF_MATH_D1(log, log)       DEF_MATH_F1(logf, logf)
+DEF_MATH_D1(log2, log2)     DEF_MATH_F1(log2f, log2f)   DEF_MATH_F1(log10f, log10f)
+DEF_MATH_D2(pow, pow)       DEF_MATH_F2(powf, powf)
+DEF_MATH_D1(sqrt, sqrt)     DEF_MATH_F1(sqrtf, sqrtf)
+DEF_MATH_D1(cbrt, cbrt)     DEF_MATH_F1(cbrtf, cbrtf)
+DEF_MATH_D1(floor, floor)   DEF_MATH_F1(floorf, floorf) DEF_MATH_F1(ceilf, ceilf)
+DEF_MATH_D1(trunc, trunc)   DEF_MATH_F1(truncf, truncf)
+DEF_MATH_D1(round, round)   DEF_MATH_F1(roundf, roundf)
+DEF_MATH_D2(fmod, fmod)     DEF_MATH_F2(fmodf, fmodf)
+DEF_MATH_D2(hypot, hypot)   DEF_MATH_F2(hypotf, hypotf)
+DEF_MATH_D2(copysign, copysign)     DEF_MATH_F2(copysignf, copysignf)
+DEF_MATH_D2(remainder, remainder)   DEF_MATH_F2(remainderf, remainderf)
+DEF_MATH_D2(fmax, fmax)             DEF_MATH_F2(fmaxf, fmaxf)
+DEF_MATH_D2(fmin, fmin)             DEF_MATH_F2(fminf, fminf)
+
+static void w_m_frexp(CPU64 *c, void *ud) {
+    (void)ud;
+    int exp_v = 0;
+    c->xmm[0].df[0] = frexp(c->xmm[0].df[0], &exp_v);
+    if (c->rdx) W32(c->rdx, (uint32_t)exp_v);
+}
+
+static void w_m_fma(CPU64 *c, void *ud)  { (void)ud; c->xmm[0].df[0] = fma(c->xmm[0].df[0], c->xmm[1].df[0], c->xmm[2].df[0]); }
+static void w_m_fmaf(CPU64 *c, void *ud) { (void)ud; c->xmm[0].f[0] = fmaf(c->xmm[0].f[0], c->xmm[1].f[0], c->xmm[2].f[0]); }
+static void w_m_ldexp(CPU64 *c, void *ud) { (void)ud; c->xmm[0].df[0] = ldexp(c->xmm[0].df[0], (int)c->rdx); }
+static void w_m_modf(CPU64 *c, void *ud) {
+    (void)ud;
+    double ip = 0.0;
+    c->xmm[0].df[0] = modf(c->xmm[0].df[0], &ip);
+    if (c->rdx) { uint64_t u; memcpy(&u, &ip, 8); W64(c->rdx, u); }
+}
+static void w_m_modff(CPU64 *c, void *ud) {
+    (void)ud;
+    float ip = 0.0f;
+    c->xmm[0].f[0] = modff(c->xmm[0].f[0], &ip);
+    if (c->rdx) { uint32_t u; memcpy(&u, &ip, 4); W32(c->rdx, u); }
+}
+static int msvc_fpclass(int k) {
+    switch (k) {
+        case FP_INFINITE:  return 1;
+        case FP_NAN:       return 2;
+        case FP_NORMAL:    return -1;
+        case FP_SUBNORMAL: return -2;
+        default:           return 0;
+    }
+}
+static void w_m_dclass(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(int64_t)msvc_fpclass(fpclassify(c->xmm[0].df[0])); }
+static void w_m_fdclass(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)msvc_fpclass(fpclassify(c->xmm[0].f[0])); }
+static void w_m_dsign(CPU64 *c, void *ud)   { (void)ud; c->rax = signbit(c->xmm[0].df[0]) ? 1 : 0; }
+static void w_m_fdsign(CPU64 *c, void *ud)  { (void)ud; c->rax = signbit(c->xmm[0].f[0]) ? 1 : 0; }
+static void w_m_lrint(CPU64 *c, void *ud)   { (void)ud; c->rax = (uint64_t)lrint(c->xmm[0].df[0]); }
+static void w_m_lrintf(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)lrintf(c->xmm[0].f[0]); }
+static void w_m_llrint(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)llrint(c->xmm[0].df[0]); }
+static void w_m_llrintf(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)llrintf(c->xmm[0].f[0]); }
+
+/* ---- UCRT Stdio ---- */
+static void w_acrt_iob_func(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = win32_iob_ptr((uint32_t)c->rcx);
+}
+static void w_stdio_common_vfprintf(CPU64 *c, void *ud) {
+    (void)ud;
+    /* (opts, FILE*, fmt, locale, va_list) */
+    FILE *f = win32_file_ptr(c->rdx);
+    const char *fmt = (const char *)(uintptr_t)c->r8;
+    uint64_t va = win64_arg_i(c, 4);
+    char buf[4096];
+    int n = win32_vfmt(buf, sizeof(buf), fmt, va);
+    if (f && n > 0) fwrite(buf, 1, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1), f);
+    c->rax = (uint64_t)(int64_t)n;
+}
+static void w_stdio_common_vsprintf(CPU64 *c, void *ud) {
+    (void)ud;
+    /* (opts, dst, cap, fmt, locale, va_list) */
+    uint64_t opts = c->rcx;
+    char *dst = (char *)(uintptr_t)c->rdx;
+    size_t cap = (size_t)c->r8;
+    const char *fmt = (const char *)(uintptr_t)c->r9;
+    uint64_t va = win64_arg_i(c, 5);
+    int n = win32_vfmt(dst, cap, fmt, va);
+    if ((opts & 0x02ULL) && (!dst || cap == 0)) { c->rax = (uint64_t)(int64_t)n; return; }
+    c->rax = (uint64_t)(int64_t)n;
+}
+static void w_stdio_common_vsnprintf_s(CPU64 *c, void *ud) {
+    (void)ud;
+    /* (opts, dst, cap, maxcount, fmt, locale, va_list) */
+    char *dst = (char *)(uintptr_t)c->rdx;
+    size_t cap = (size_t)c->r8;
+    size_t maxc = (size_t)c->r9;
+    const char *fmt = (const char *)(uintptr_t)win64_arg_i(c, 4);
+    uint64_t va = win64_arg_i(c, 6);
+    if (maxc != (size_t)-1 && maxc + 1 < cap) cap = maxc + 1;
+    c->rax = (uint64_t)(int64_t)win32_vfmt(dst, cap, fmt, va);
+}
+static void w_stdio_common_vswprintf(CPU64 *c, void *ud) {
+    (void)ud;
+    /* (opts, wdst, cap, wfmt, locale, va_list) */
+    uint16_t *wdst = (uint16_t *)(uintptr_t)c->rdx;
+    size_t cap = (size_t)c->r8;
+    const uint16_t *wfmt = (const uint16_t *)(uintptr_t)c->r9;
+    uint64_t va = win64_arg_i(c, 5);
+    char fmt8[1024], out8[4096];
+    win32_w16_to_u8(wfmt, fmt8, sizeof(fmt8));
+    int n = win32_vfmt(out8, sizeof(out8), fmt8, va);
+    if (wdst && cap > 0) win32_u8_to_w16(out8, wdst, cap);
+    c->rax = (uint64_t)(int64_t)n;
+}
+static void w_stdio_common_vfwprintf(CPU64 *c, void *ud) {
+    (void)ud;
+    FILE *f = win32_file_ptr(c->rdx);
+    char fmt8[1024], out8[4096];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->r8, fmt8, sizeof(fmt8));
+    int n = win32_vfmt(out8, sizeof(out8), fmt8, win64_arg_i(c, 4));
+    if (f && n > 0) fwrite(out8, 1, (size_t)(n < (int)sizeof(out8) ? n : (int)sizeof(out8) - 1), f);
+    c->rax = (uint64_t)(int64_t)n;
+}
+static void w_stdio_common_vsscanf(CPU64 *c, void *ud) {
+    (void)ud;
+    /* (opts, buf, len, fmt, locale, va_list) — handles common %d/%u/%lld/%f/%lf/%x/%s */
+    const char *s = (const char *)(uintptr_t)c->rdx;
+    const char *fmt = (const char *)(uintptr_t)c->r9;
+    uint64_t va = win64_arg_i(c, 5);
+    if (!s || !fmt) { c->rax = (uint64_t)-1LL; return; }
+    int matched = 0;
+    uint64_t slot = 0;
+    while (*fmt && *s) {
+        if (isspace((unsigned char)*fmt)) { while (isspace((unsigned char)*s)) s++; fmt++; continue; }
+        if (*fmt != '%') { if (*s != *fmt) break; s++; fmt++; continue; }
+        fmt++;
+        int is_l = 0, is_ll = 0;
+        if (*fmt == 'l') { is_l = 1; fmt++; if (*fmt == 'l') { is_ll = 1; fmt++; } }
+        char conv = *fmt ? *fmt++ : 0;
+        uint64_t ptr = va ? R64(va + (slot++) * 8ULL) : 0;
+        char *end = NULL;
+        if (conv == 'd' || conv == 'i') {
+            long long v = strtoll(s, &end, conv == 'i' ? 0 : 10);
+            if (end == s) break;
+            if (ptr) { if (is_ll) W64(ptr, (uint64_t)v); else W32(ptr, (uint32_t)v); }
+            s = end; matched++;
+        } else if (conv == 'u' || conv == 'x' || conv == 'X') {
+            unsigned long long v = strtoull(s, &end, conv == 'u' ? 10 : 16);
+            if (end == s) break;
+            if (ptr) { if (is_ll) W64(ptr, v); else W32(ptr, (uint32_t)v); }
+            s = end; matched++;
+        } else if (conv == 'f' || conv == 'g' || conv == 'e') {
+            double v = strtod(s, &end);
+            if (end == s) break;
+            if (ptr) {
+                if (is_l) { uint64_t u; memcpy(&u, &v, 8); W64(ptr, u); }
+                else { float fv = (float)v; uint32_t u; memcpy(&u, &fv, 4); W32(ptr, u); }
+            }
+            s = end; matched++;
+        } else if (conv == 's') {
+            while (isspace((unsigned char)*s)) s++;
+            char *dst = (char *)(uintptr_t)ptr;
+            int k = 0;
+            while (*s && !isspace((unsigned char)*s)) { if (dst) dst[k++] = *s; s++; }
+            if (dst) dst[k] = '\0';
+            if (k == 0) break;
+            matched++;
+        } else break;
+    }
+    c->rax = (uint64_t)(int64_t)matched;
+}
+
+static void w_fseeki64(CPU64 *c, void *ud) {
+    (void)ud;
+    FILE *f = win32_file_ptr(c->rcx);
+    c->rax = (uint64_t)(int64_t)(f ? fseeko(f, (off_t)(int64_t)c->rdx, (int)c->r8) : -1);
+}
+static void w_ftelli64(CPU64 *c, void *ud) {
+    (void)ud;
+    FILE *f = win32_file_ptr(c->rcx);
+    c->rax = (uint64_t)(int64_t)(f ? ftello(f) : -1);
+}
+static void w_crt_close(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)close((int)c->rcx); }
+static void w_crt_open(CPU64 *c, void *ud) {
+    (void)ud;
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    int wf = (int)c->rdx, pf = (wf & 3);
+    if (wf & 0x0100) pf |= O_CREAT;
+    if (wf & 0x0200) pf |= O_TRUNC;
+    if (wf & 0x0008) pf |= O_APPEND;
+    c->rax = (uint64_t)(int64_t)open(px, pf, 0644);
+}
+static void w_crt_wopen(CPU64 *c, void *ud) {
+    (void)ud;
+    char u8[1024], px[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
+    win32_path_to_posix(u8, px, sizeof(px));
+    int wf = (int)c->rdx, pf = (wf & 3);
+    if (wf & 0x0100) pf |= O_CREAT;
+    if (wf & 0x0200) pf |= O_TRUNC;
+    if (wf & 0x0008) pf |= O_APPEND;
+    c->rax = (uint64_t)(int64_t)open(px, pf, 0644);
+}
+static void w_crt_lseek(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(int64_t)lseek((int)c->rcx, (off_t)(int32_t)c->rdx, (int)c->r8); }
+static void w_crt_fileno(CPU64 *c, void *ud) { (void)ud; FILE *f = win32_file_ptr(c->rcx); c->rax = (uint64_t)(int64_t)(f ? fileno(f) : -1); }
+static void w_crt_isatty(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)isatty((int)c->rcx); }
+static void w_crt_ungetc(CPU64 *c, void *ud) { (void)ud; FILE *f = win32_file_ptr(c->rdx); c->rax = (uint64_t)(int64_t)(f ? ungetc((int)c->rcx, f) : EOF); }
+static void w_crt_fgetc(CPU64 *c, void *ud)  { (void)ud; FILE *f = win32_file_ptr(c->rcx); c->rax = (uint64_t)(int64_t)(f ? fgetc(f) : EOF); }
+static void w_crt_fopen_s(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx || !c->r8) { c->rax = 22; return; }
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rdx, px, sizeof(px));
+    FILE *f = fopen(px, (const char *)(uintptr_t)c->r8);
+    W64(c->rcx, (uint64_t)(uintptr_t)f);
+    c->rax = f ? 0 : (uint64_t)errno;
+}
+static void w_crt_freopen(CPU64 *c, void *ud) {
+    (void)ud;
+    FILE *old = win32_file_ptr(c->r8);
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    FILE *f = (old && c->rdx) ? freopen(px, (const char *)(uintptr_t)c->rdx, old) : NULL;
+    c->rax = (uint64_t)(uintptr_t)f;
+}
+static void w_crt_tmpfile(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)tmpfile(); }
+static void w_crt_tmpnam(CPU64 *c, void *ud) {
+    (void)ud;
+    static char buf[64];
+    char *dst = c->rcx ? (char *)(uintptr_t)c->rcx : buf;
+    snprintf(dst, 64, "/tmp/elf64_tmp_%d_%u", (int)getpid(), (unsigned)rand());
+    c->rax = (uint64_t)(uintptr_t)dst;
+}
+static void w_crt_popen(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)(c->rcx && c->rdx ? popen((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx) : NULL); }
+static void w_crt_pclose(CPU64 *c, void *ud) { (void)ud; FILE *f = win32_file_ptr(c->rcx); c->rax = (uint64_t)(int64_t)(f ? pclose(f) : -1); }
+static void w_crt_strerror_s(CPU64 *c, void *ud) {
+    (void)ud;
+    char *dst = (char *)(uintptr_t)c->rcx;
+    size_t sz = (size_t)c->rdx;
+    if (!dst || sz == 0) { c->rax = 22; return; }
+    snprintf(dst, sz, "%s", strerror((int)c->r8));
+    c->rax = 0;
+}
+static void w_crt_wcsstr(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *h = (const uint16_t *)(uintptr_t)c->rcx;
+    const uint16_t *n = (const uint16_t *)(uintptr_t)c->rdx;
+    if (!h || !n) { c->rax = 0; return; }
+    if (!n[0]) { c->rax = c->rcx; return; }
+    for (size_t i = 0; h[i]; i++) {
+        size_t j = 0;
+        while (n[j] && h[i + j] == n[j]) j++;
+        if (!n[j]) { c->rax = c->rcx + i * 2ULL; return; }
+    }
+    c->rax = 0;
+}
+static void w_crt_clearerr(CPU64 *c, void *ud) { (void)ud; FILE *f = win32_file_ptr(c->rcx); if (f) clearerr(f); }
+static void w_crt_ferror(CPU64 *c, void *ud)   { (void)ud; FILE *f = win32_file_ptr(c->rcx); c->rax = f ? (uint64_t)ferror(f) : 0; }
+static void w_crt_fgetpos(CPU64 *c, void *ud) {
+    (void)ud;
+    FILE *f = win32_file_ptr(c->rcx);
+    off_t p = f ? ftello(f) : -1;
+    if (p < 0) { c->rax = (uint64_t)-1LL; return; }
+    if (c->rdx) W64(c->rdx, (uint64_t)p);
+    c->rax = 0;
+}
+static void w_crt_fsetpos(CPU64 *c, void *ud) {
+    (void)ud;
+    FILE *f = win32_file_ptr(c->rcx);
+    if (!f || !c->rdx) { c->rax = (uint64_t)-1LL; return; }
+    c->rax = (uint64_t)(int64_t)fseeko(f, (off_t)(int64_t)R64(c->rdx), SEEK_SET);
+}
+static void w_crt_rename(CPU64 *c, void *ud) {
+    (void)ud;
+    char a[1024], b[1024];
+    win32_path_to_posix((const char *)(uintptr_t)c->rcx, a, sizeof(a));
+    win32_path_to_posix((const char *)(uintptr_t)c->rdx, b, sizeof(b));
+    c->rax = (uint64_t)(int64_t)rename(a, b);
+}
+static void w_crt_wrename(CPU64 *c, void *ud) {
+    (void)ud;
+    char au[1024], bu[1024], a[1024], b[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, au, sizeof(au));
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, bu, sizeof(bu));
+    win32_path_to_posix(au, a, sizeof(a)); win32_path_to_posix(bu, b, sizeof(b));
+    c->rax = (uint64_t)(int64_t)rename(a, b);
+}
+static void w_crt_unlink(CPU64 *c, void *ud) {
+    (void)ud;
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    c->rax = (uint64_t)(int64_t)unlink(px);
+}
+static void w_crt_wunlink(CPU64 *c, void *ud) {
+    (void)ud;
+    char u8[1024], px[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
+    win32_path_to_posix(u8, px, sizeof(px));
+    c->rax = (uint64_t)(int64_t)unlink(px);
+}
+static void w_crt_mkdir(CPU64 *c, void *ud) {
+    (void)ud;
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    c->rax = (uint64_t)(int64_t)mkdir(px, 0755);
+}
+static void w_crt_wmkdir(CPU64 *c, void *ud) {
+    (void)ud;
+    char u8[1024], px[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
+    win32_path_to_posix(u8, px, sizeof(px));
+    c->rax = (uint64_t)(int64_t)mkdir(px, 0755);
+}
+static void w_crt_rmdir(CPU64 *c, void *ud) {
+    (void)ud;
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    c->rax = (uint64_t)(int64_t)rmdir(px);
+}
+static void w_crt_access(CPU64 *c, void *ud) {
+    (void)ud;
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    int mode = F_OK;
+    if (c->rdx & 2) mode |= W_OK;
+    if (c->rdx & 4) mode |= R_OK;
+    c->rax = (uint64_t)(int64_t)access(px, mode);
+}
+static void w_crt_waccess(CPU64 *c, void *ud) {
+    (void)ud;
+    char u8[1024], px[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
+    win32_path_to_posix(u8, px, sizeof(px));
+    int mode = F_OK;
+    if (c->rdx & 2) mode |= W_OK;
+    if (c->rdx & 4) mode |= R_OK;
+    c->rax = (uint64_t)(int64_t)access(px, mode);
+}
+static void write_win_stat64i32(uint64_t out, const struct stat *st, int is_64sz) {
+    memset((void *)(uintptr_t)out, 0, is_64sz ? 56 : 48);
+    W32(out + 0, (uint32_t)st->st_dev);
+    W16(out + 4, (uint16_t)st->st_ino);
+    W16(out + 6, (uint16_t)st->st_mode);
+    W16(out + 8, (uint16_t)st->st_nlink);
+    if (is_64sz) {
+        W64(out + 24, (uint64_t)st->st_size);
+        W64(out + 32, (uint64_t)st->st_atime);
+        W64(out + 40, (uint64_t)st->st_mtime);
+        W64(out + 48, (uint64_t)st->st_ctime);
+    } else {
+        W32(out + 20, (uint32_t)st->st_size);
+        W64(out + 24, (uint64_t)st->st_atime);
+        W64(out + 32, (uint64_t)st->st_mtime);
+        W64(out + 40, (uint64_t)st->st_ctime);
+    }
+}
+static void w_stat64i32(CPU64 *c, void *ud) {
+    (void)ud;
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    struct stat st;
+    if (stat(px, &st) != 0) { c->rax = (uint64_t)-1LL; return; }
+    if (c->rdx) write_win_stat64i32(c->rdx, &st, 0);
+    c->rax = 0;
+}
+static void w_stat64(CPU64 *c, void *ud) {
+    (void)ud;
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    struct stat st;
+    if (stat(px, &st) != 0) { c->rax = (uint64_t)-1LL; return; }
+    if (c->rdx) write_win_stat64i32(c->rdx, &st, 1);
+    c->rax = 0;
+}
+static void w_wstat64(CPU64 *c, void *ud) {
+    (void)ud;
+    char u8[1024], px[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
+    win32_path_to_posix(u8, px, sizeof(px));
+    struct stat st;
+    if (stat(px, &st) != 0) { c->rax = (uint64_t)-1LL; return; }
+    if (c->rdx) write_win_stat64i32(c->rdx, &st, 1);
+    c->rax = 0;
+}
+static void w_wstat64i32(CPU64 *c, void *ud) {
+    (void)ud;
+    char u8[1024], px[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
+    win32_path_to_posix(u8, px, sizeof(px));
+    struct stat st;
+    if (stat(px, &st) != 0) { c->rax = (uint64_t)-1LL; return; }
+    if (c->rdx) write_win_stat64i32(c->rdx, &st, 0);
+    c->rax = 0;
+}
+
+/* ---- UCRT Runtime / Startup ---- */
+static void w_initterm_e(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t p = c->rcx, end = c->rdx;
+    while (p && p < end) {
+        uint64_t fn = R64(p);
+        if (fn) {
+            uint64_t r = rt_invoke_win64(c, fn, 0, 0, 0, 0, 0, 0);
+            if ((int32_t)r != 0) { c->rax = r; return; }
+        }
+        p += 8;
+    }
+    c->rax = 0;
+}
+static char g_narrow_cmdline[2048];
+static uint16_t g_wide_cmdline[2048];
+static void build_cmdlines(void) {
+    if (g_narrow_cmdline[0]) return;
+    size_t pos = 0;
+    for (int i = 0; i < g_rt_argc; i++) {
+        if (i > 0 && pos + 1 < sizeof(g_narrow_cmdline)) g_narrow_cmdline[pos++] = ' ';
+        const char *a = g_rt_argv[i] ? g_rt_argv[i] : "";
+        size_t n = strlen(a);
+        if (pos + n >= sizeof(g_narrow_cmdline)) n = sizeof(g_narrow_cmdline) - pos - 1;
+        memcpy(g_narrow_cmdline + pos, a, n);
+        pos += n;
+    }
+    g_narrow_cmdline[pos] = '\0';
+    win32_u8_to_w16(g_narrow_cmdline, g_wide_cmdline, 2048);
+}
+static void w_get_narrow_winmain_cmdline(CPU64 *c, void *ud) {
+    (void)ud; build_cmdlines();
+    const char *p = g_narrow_cmdline;
+    while (*p && *p != ' ') p++;
+    while (*p == ' ') p++;
+    c->rax = (uint64_t)(uintptr_t)p;
+}
+static void w_get_wide_winmain_cmdline(CPU64 *c, void *ud) {
+    (void)ud; build_cmdlines();
+    const uint16_t *p = g_wide_cmdline;
+    while (*p && *p != ' ') p++;
+    while (*p == ' ') p++;
+    c->rax = (uint64_t)(uintptr_t)p;
+}
+static int32_t g_ucrt_commode = 0, g_ucrt_fmode = 0, g_ucrt_daylight = 0;
+static int32_t g_ucrt_timezone = 0;
+static void w_p_commode(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)&g_ucrt_commode; }
+static void w_p_fmode(CPU64 *c, void *ud)    { (void)ud; c->rax = (uint64_t)(uintptr_t)&g_ucrt_fmode; }
+static void w_daylight(CPU64 *c, void *ud)   { (void)ud; c->rax = (uint64_t)(uintptr_t)&g_ucrt_daylight; }
+static void w_timezone_p(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)&g_ucrt_timezone; }
+static void w_get_stream_buf_ptrs(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
+
+/* ---- UCRT Strings / Char classes / Convert ---- */
+static void w_strnicmp(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *a = (const char *)(uintptr_t)c->rcx, *b = (const char *)(uintptr_t)c->rdx;
+    c->rax = (uint64_t)(int64_t)((a && b) ? strncasecmp(a, b, (size_t)c->r8) : 0);
+}
+static void w_strncpy_s(CPU64 *c, void *ud) {
+    (void)ud;
+    char *dst = (char *)(uintptr_t)c->rcx;
+    size_t dsz = (size_t)c->rdx, cnt = (size_t)c->r9;
+    const char *src = (const char *)(uintptr_t)c->r8;
+    if (!dst || dsz == 0) { c->rax = 22; return; }
+    if (!src) { dst[0] = '\0'; c->rax = 22; return; }
+    size_t n = (cnt == (size_t)-1) ? strlen(src) : strnlen(src, cnt);
+    if (n >= dsz) n = dsz - 1;
+    memcpy(dst, src, n); dst[n] = '\0';
+    c->rax = 0;
+}
+static void w_strnlen(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx ? strnlen((const char *)(uintptr_t)c->rcx, (size_t)c->rdx) : 0; }
+static void w_strspn(CPU64 *c, void *ud)  { (void)ud; c->rax = (c->rcx && c->rdx) ? strspn((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx) : 0; }
+static void w_strtok(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)strtok((char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx); }
+static void w_strtok_s(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = (uint64_t)(uintptr_t)strtok_r((char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx, (char **)(uintptr_t)c->r8);
+}
+static void w_memcpy_s(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->r8 || c->r9 > c->rdx) { c->rax = 22; return; }
+    memcpy((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->r8, (size_t)c->r9);
+    c->rax = 0;
+}
+static void w_memmove_s(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->r8 || c->r9 > c->rdx) { c->rax = 22; return; }
+    memmove((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->r8, (size_t)c->r9);
+    c->rax = 0;
+}
+#define DEF_CTYPE(nm, fn) static void w_ct_##nm(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)fn((int)(unsigned char)c->rcx); }
+DEF_CTYPE(iscntrl, iscntrl) DEF_CTYPE(isgraph, isgraph) DEF_CTYPE(islower, islower)
+DEF_CTYPE(isprint, isprint) DEF_CTYPE(ispunct, ispunct) DEF_CTYPE(isupper, isupper)
+DEF_CTYPE(isblank, isblank)
+static void w_atoll(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx ? (uint64_t)atoll((const char *)(uintptr_t)c->rcx) : 0; }
+static void w_atol(CPU64 *c, void *ud)  { (void)ud; c->rax = c->rcx ? (uint64_t)(int64_t)atol((const char *)(uintptr_t)c->rcx) : 0; }
+static void w_atof(CPU64 *c, void *ud)  { (void)ud; c->xmm[0].df[0] = c->rcx ? atof((const char *)(uintptr_t)c->rcx) : 0.0; }
+static void w_strtod(CPU64 *c, void *ud) {
+    (void)ud; char *end = NULL;
+    c->xmm[0].df[0] = c->rcx ? strtod((const char *)(uintptr_t)c->rcx, &end) : 0.0;
+    if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)end);
+}
+static void w_strtof(CPU64 *c, void *ud) {
+    (void)ud; char *end = NULL;
+    c->xmm[0].f[0] = c->rcx ? strtof((const char *)(uintptr_t)c->rcx, &end) : 0.0f;
+    if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)end);
+}
+static void w_strtol(CPU64 *c, void *ud) {
+    (void)ud; char *end = NULL;
+    c->rax = c->rcx ? (uint64_t)(int64_t)(int32_t)strtol((const char *)(uintptr_t)c->rcx, &end, (int)c->r8) : 0;
+    if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)end);
+}
+static void w_strtoul(CPU64 *c, void *ud) {
+    (void)ud; char *end = NULL;
+    c->rax = c->rcx ? (uint64_t)(uint32_t)strtoul((const char *)(uintptr_t)c->rcx, &end, (int)c->r8) : 0;
+    if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)end);
+}
+static void w_strtoll(CPU64 *c, void *ud) {
+    (void)ud; char *end = NULL;
+    c->rax = c->rcx ? (uint64_t)strtoll((const char *)(uintptr_t)c->rcx, &end, (int)c->r8) : 0;
+    if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)end);
+}
+static void w_strtoull(CPU64 *c, void *ud) {
+    (void)ud; char *end = NULL;
+    c->rax = c->rcx ? (uint64_t)strtoull((const char *)(uintptr_t)c->rcx, &end, (int)c->r8) : 0;
+    if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)end);
+}
+
+/* ---- UCRT Time ---- */
+static void tm_to_win(const struct tm *src, uint64_t dst) {
+    W32(dst + 0, (uint32_t)src->tm_sec);   W32(dst + 4, (uint32_t)src->tm_min);
+    W32(dst + 8, (uint32_t)src->tm_hour);  W32(dst + 12, (uint32_t)src->tm_mday);
+    W32(dst + 16, (uint32_t)src->tm_mon);  W32(dst + 20, (uint32_t)src->tm_year);
+    W32(dst + 24, (uint32_t)src->tm_wday); W32(dst + 28, (uint32_t)src->tm_yday);
+    W32(dst + 32, (uint32_t)src->tm_isdst);
+}
+static void win_to_tm(uint64_t src, struct tm *dst) {
+    memset(dst, 0, sizeof(*dst));
+    dst->tm_sec  = (int)R32(src + 0);  dst->tm_min  = (int)R32(src + 4);
+    dst->tm_hour = (int)R32(src + 8);  dst->tm_mday = (int)R32(src + 12);
+    dst->tm_mon  = (int)R32(src + 16); dst->tm_year = (int)R32(src + 20);
+    dst->tm_wday = (int)R32(src + 24); dst->tm_yday = (int)R32(src + 28);
+    dst->tm_isdst = (int)R32(src + 32);
+}
+static void w_difftime64(CPU64 *c, void *ud) {
+    (void)ud; c->xmm[0].df[0] = difftime((time_t)(int64_t)c->rcx, (time_t)(int64_t)c->rdx);
+}
+static void w_localtime64(CPU64 *c, void *ud) {
+    (void)ud;
+    static _Thread_local uint32_t wtm[9];
+    time_t t = c->rcx ? (time_t)(int64_t)R64(c->rcx) : time(NULL);
+    struct tm out;
+    if (!localtime_r(&t, &out)) { c->rax = 0; return; }
+    tm_to_win(&out, (uint64_t)(uintptr_t)wtm);
+    c->rax = (uint64_t)(uintptr_t)wtm;
+}
+static void w_localtime64_s(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx) { c->rax = 22; return; }
+    time_t t = (time_t)(int64_t)R64(c->rdx);
+    struct tm out;
+    if (!localtime_r(&t, &out)) { c->rax = 22; return; }
+    tm_to_win(&out, c->rcx);
+    c->rax = 0;
+}
+static void w_gmtime64_s(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx) { c->rax = 22; return; }
+    time_t t = (time_t)(int64_t)R64(c->rdx);
+    struct tm out;
+    if (!gmtime_r(&t, &out)) { c->rax = 22; return; }
+    tm_to_win(&out, c->rcx);
+    c->rax = 0;
+}
+static void w_mktime64(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = (uint64_t)-1LL; return; }
+    struct tm t; win_to_tm(c->rcx, &t);
+    c->rax = (uint64_t)(int64_t)mktime(&t);
+}
+static void w_mkgmtime64(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = (uint64_t)-1LL; return; }
+    struct tm t; win_to_tm(c->rcx, &t);
+    c->rax = (uint64_t)(int64_t)timegm(&t);
+}
+
+/* ---- UCRT Heap / Locale / VCRuntime ---- */
+static void w_aligned_realloc(CPU64 *c, void *ud) {
+    (void)ud;
+    void *old = (void *)(uintptr_t)c->rcx;
+    size_t sz = (size_t)c->rdx, align = (size_t)c->r8;
+    if (align < sizeof(void *)) align = sizeof(void *);
+    if (sz == 0) { free(old); c->rax = 0; return; }
+    void *np = NULL;
+    if (posix_memalign(&np, align, sz) != 0) { c->rax = 0; return; }
+    if (old) { memcpy(np, old, sz); free(old); }
+    c->rax = (uint64_t)(uintptr_t)np;
+}
+static void w_std_exception_copy(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx && c->rdx) {
+        uint64_t what = R64(c->rcx);
+        uint8_t dofree = R8(c->rcx + 8);
+        if (dofree && what) {
+            char *dup = strdup((const char *)(uintptr_t)what);
+            W64(c->rdx, (uint64_t)(uintptr_t)dup);
+            W8(c->rdx + 8, 1);
+        } else {
+            W64(c->rdx, what);
+            W8(c->rdx + 8, 0);
+        }
+    }
+}
+static void w_std_exception_destroy(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) {
+        if (R8(c->rcx + 8)) free((void *)(uintptr_t)R64(c->rcx));
+        W64(c->rcx, 0); W8(c->rcx + 8, 0);
+    }
+}
+static void w_CxxThrowException(CPU64 *c, void *ud) {
+    (void)ud;
+    fprintf(stderr, "[vcrt] unhandled _CxxThrowException(obj=0x%llx, info=0x%llx)\n",
+            (unsigned long long)c->rcx, (unsigned long long)c->rdx);
+    c->halted = 1; c->exit_code = 1;
+}
+
+/* ---- General Win32 GUI / Process / Rect / Crypto helpers ---- */
+static void w_PtInRect(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0; return; }
+    int32_t l = (int32_t)R32(c->rcx), t = (int32_t)R32(c->rcx + 4);
+    int32_t r = (int32_t)R32(c->rcx + 8), b = (int32_t)R32(c->rcx + 12);
+    int32_t x = (int32_t)(c->rdx & 0xFFFFFFFFULL);
+    int32_t y = (int32_t)(c->rdx >> 32);
+    c->rax = (x >= l && x < r && y >= t && y < b) ? 1 : 0;
+}
+static void w_GetWindowPlacement(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) {
+        memset((void *)(uintptr_t)c->rdx, 0, 44);
+        W32(c->rdx + 0, 44);
+        W32(c->rdx + 8, 1 /* SW_SHOWNORMAL */);
+        W32(c->rdx + 36, 1280); W32(c->rdx + 40, 720);
+    }
+    c->rax = 1;
+}
+static void w_EnumDisplayDevicesW(CPU64 *c, void *ud) {
+    (void)ud;
+    if ((uint32_t)c->rdx > 0) { c->rax = 0; return; }
+    if (c->r8) {
+        win32_u8_to_w16("\\\\.\\DISPLAY1", (uint16_t *)(uintptr_t)(c->r8 + 4), 32);
+        win32_u8_to_w16("Apple Silicon Display", (uint16_t *)(uintptr_t)(c->r8 + 68), 128);
+        W32(c->r8 + 324, 5 /* DISPLAY_DEVICE_ACTIVE | PRIMARY */);
+    }
+    c->rax = 1;
+}
+static void w_EnumDisplaySettingsExW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t mode = (uint32_t)c->rdx;
+    uint64_t dm = c->r8;
+    if (mode != (uint32_t)-1 && mode != (uint32_t)-2 && mode > 0) { c->rax = 0; return; }
+    if (dm) {
+        int dw = 1920, dh = 1080;
+        win32_desktop_size(&dw, &dh);
+        W16(dm + 68, 220); /* dmSize for DEVMODEW */
+        W32(dm + 72, 0x005C0000U); /* DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY */
+        W32(dm + 168, 32);
+        W32(dm + 172, (uint32_t)dw);
+        W32(dm + 176, (uint32_t)dh);
+        W32(dm + 184, 60);
+    }
+    c->rax = 1;
+}
+static void w_GetProcessMemoryInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx && c->r8 >= 72) {
+        memset((void *)(uintptr_t)c->rdx, 0, (size_t)c->r8);
+        W32(c->rdx, (uint32_t)c->r8);
+    }
+    c->rax = 1;
+}
+static void w_RemoveDirectoryA(CPU64 *c, void *ud) {
+    (void)ud;
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    c->rax = (rmdir(px) == 0) ? 1 : 0;
+}
+
+void rt_register_win32_ucrt(void) {
+    #define REG(name, fn) rt_register_shim(name, fn, NULL)
+    /* UCRT Math */
+    REG("sin", w_m_sin); REG("sinf", w_m_sinf);
+    REG("cos", w_m_cos); REG("cosf", w_m_cosf);
+    REG("tanf", w_m_tanf); REG("asinf", w_m_asinf); REG("acosf", w_m_acosf); REG("atanf", w_m_atanf);
+    REG("atan2", w_m_atan2); REG("atan2f", w_m_atan2f);
+    REG("sinhf", w_m_sinhf); REG("coshf", w_m_coshf); REG("tanhf", w_m_tanhf);
+    REG("exp", w_m_exp); REG("expf", w_m_expf); REG("exp2", w_m_exp2); REG("exp2f", w_m_exp2f);
+    REG("log", w_m_log); REG("logf", w_m_logf); REG("log2", w_m_log2); REG("log2f", w_m_log2f);
+    REG("log10f", w_m_log10f);
+    REG("pow", w_m_pow); REG("powf", w_m_powf);
+    REG("sqrt", w_m_sqrt); REG("sqrtf", w_m_sqrtf); REG("cbrt", w_m_cbrt); REG("cbrtf", w_m_cbrtf);
+    REG("floor", w_m_floor); REG("floorf", w_m_floorf); REG("ceilf", w_m_ceilf);
+    REG("trunc", w_m_trunc); REG("truncf", w_m_truncf); REG("round", w_m_round); REG("roundf", w_m_roundf);
+    REG("fmod", w_m_fmod); REG("fmodf", w_m_fmodf); REG("hypot", w_m_hypot); REG("hypotf", w_m_hypotf);
+    REG("copysign", w_m_copysign); REG("copysignf", w_m_copysignf);
+    REG("remainder", w_m_remainder); REG("remainderf", w_m_remainderf);
+    REG("fmax", w_m_fmax); REG("fmaxf", w_m_fmaxf);
+    REG("fmin", w_m_fmin); REG("fminf", w_m_fminf);
+    REG("frexp", w_m_frexp);
+    REG("fma", w_m_fma); REG("fmaf", w_m_fmaf); REG("ldexp", w_m_ldexp);
+    REG("modf", w_m_modf); REG("modff", w_m_modff);
+    REG("_dclass", w_m_dclass); REG("_fdclass", w_m_fdclass);
+    REG("_dsign", w_m_dsign); REG("_fdsign", w_m_fdsign);
+    REG("lrint", w_m_lrint); REG("lrintf", w_m_lrintf); REG("llrint", w_m_llrint); REG("llrintf", w_m_llrintf);
+
+    /* UCRT Stdio */
+    REG("__acrt_iob_func", w_acrt_iob_func);
+    REG("__stdio_common_vfprintf", w_stdio_common_vfprintf);
+    REG("__stdio_common_vsprintf", w_stdio_common_vsprintf);
+    REG("__stdio_common_vsprintf_s", w_stdio_common_vsprintf);
+    REG("__stdio_common_vsnprintf_s", w_stdio_common_vsnprintf_s);
+    REG("__stdio_common_vswprintf", w_stdio_common_vswprintf);
+    REG("__stdio_common_vswprintf_s", w_stdio_common_vswprintf);
+    REG("__stdio_common_vfwprintf", w_stdio_common_vfwprintf);
+    REG("__stdio_common_vsscanf", w_stdio_common_vsscanf);
+    REG("_fseeki64", w_fseeki64); REG("_ftelli64", w_ftelli64);
+    REG("_close", w_crt_close); REG("_open", w_crt_open); REG("_wopen", w_crt_wopen);
+    REG("_lseek", w_crt_lseek); REG("_fileno", w_crt_fileno); REG("_isatty", w_crt_isatty);
+    REG("_setmode", w_u_ret0); REG("_lock_file", w_u_ret0); REG("_unlock_file", w_u_ret0);
+    REG("_get_stream_buffer_pointers", w_get_stream_buf_ptrs);
+    REG("ungetc", w_crt_ungetc); REG("fgetc", w_crt_fgetc);
+    REG("fopen_s", w_crt_fopen_s); REG("freopen", w_crt_freopen);
+    REG("tmpfile", w_crt_tmpfile); REG("tmpnam", w_crt_tmpnam);
+    REG("_popen", w_crt_popen); REG("_pclose", w_crt_pclose);
+    REG("_set_fmode", w_u_ret0); REG("strerror_s", w_crt_strerror_s);
+    REG("_wassert", w_u_ret0); REG("raise", w_u_ret0); REG("terminate", w_CxxThrowException);
+    REG("wcsstr", w_crt_wcsstr);
+    REG("SetWindowPlacement", w_u_ret1); REG("SystemParametersInfoW", w_u_ret0); REG("ToUnicode", w_u_ret0);
+    REG("clearerr", w_crt_clearerr); REG("ferror", w_crt_ferror);
+    REG("fgetpos", w_crt_fgetpos); REG("fsetpos", w_crt_fsetpos);
+    REG("rename", w_crt_rename); REG("_wrename", w_crt_wrename);
+    REG("remove", w_crt_unlink); REG("_unlink", w_crt_unlink); REG("_wunlink", w_crt_wunlink);
+    REG("_mkdir", w_crt_mkdir); REG("_wmkdir", w_crt_wmkdir);
+    REG("_rmdir", w_crt_rmdir); REG("_wrmdir", w_crt_rmdir);
+    REG("_access", w_crt_access); REG("_waccess", w_crt_waccess);
+    REG("_stat64", w_stat64); REG("_stat64i32", w_stat64i32);
+    REG("_wstat64", w_wstat64); REG("_wstat64i32", w_wstat64i32); REG("_wstat32i64", w_wstat64);
+
+    /* UCRT Runtime / Startup */
+    REG("_initterm_e", w_initterm_e);
+    REG("_c_exit", w_u_ret0); REG("_set_app_type", w_u_ret0);
+    REG("_crt_atexit", w_u_ret0); REG("_crt_at_quick_exit", w_u_ret0);
+    REG("_configure_narrow_argv", w_u_ret0); REG("_configure_wide_argv", w_u_ret0);
+    REG("_initialize_narrow_environment", w_u_ret0); REG("_initialize_wide_environment", w_u_ret0);
+    REG("_initialize_onexit_table", w_u_ret0); REG("_register_onexit_function", w_u_ret0);
+    REG("_execute_onexit_table", w_u_ret0); REG("_register_thread_local_exe_atexit_callback", w_u_ret0);
+    REG("_seh_filter_exe", w_u_ret0); REG("_seh_filter_dll", w_u_ret0);
+    REG("_invalid_parameter_noinfo", w_u_ret0); REG("_invalid_parameter_noinfo_noreturn", w_u_ret0);
+    REG("_get_narrow_winmain_command_line", w_get_narrow_winmain_cmdline);
+    REG("_get_wide_winmain_command_line", w_get_wide_winmain_cmdline);
+    REG("__p__commode", w_p_commode); REG("__p__fmode", w_p_fmode);
+    REG("__daylight", w_daylight); REG("__timezone", w_timezone_p);
+
+    /* UCRT String / Convert / Time / Heap / Locale */
+    REG("_strnicmp", w_strnicmp); REG("strncpy_s", w_strncpy_s);
+    REG("strnlen", w_strnlen); REG("strspn", w_strspn);
+    REG("strtok", w_strtok); REG("strtok_s", w_strtok_s);
+    REG("memcpy_s", w_memcpy_s); REG("memmove_s", w_memmove_s);
+    REG("iscntrl", w_ct_iscntrl); REG("isgraph", w_ct_isgraph); REG("islower", w_ct_islower);
+    REG("isprint", w_ct_isprint); REG("ispunct", w_ct_ispunct); REG("isupper", w_ct_isupper);
+    REG("isblank", w_ct_isblank);
+    REG("atoll", w_atoll); REG("atol", w_atol); REG("atof", w_atof);
+    REG("strtod", w_strtod); REG("strtof", w_strtof);
+    REG("strtol", w_strtol); REG("strtoul", w_strtoul);
+    REG("strtoll", w_strtoll); REG("strtoull", w_strtoull);
+    REG("_difftime64", w_difftime64); REG("_localtime64", w_localtime64);
+    REG("_localtime64_s", w_localtime64_s); REG("_gmtime64_s", w_gmtime64_s);
+    REG("_mktime64", w_mktime64); REG("_mkgmtime64", w_mkgmtime64);
+    REG("_aligned_realloc", w_aligned_realloc);
+    REG("_callnewh", w_u_ret0); REG("_set_new_mode", w_u_ret0); REG("_query_new_mode", w_u_ret0);
+    REG("_configthreadlocale", w_u_ret0);
+
+    /* VCRuntime140 / VCRuntime140_1 */
+    REG("__intrinsic_setjmp", w_u_ret0); REG("__intrinsic_setjmpex", w_u_ret0);
+    REG("__std_exception_copy", w_std_exception_copy);
+    REG("__std_exception_destroy", w_std_exception_destroy);
+    REG("__std_terminate", w_CxxThrowException);
+    REG("__current_exception", w_u_ret0); REG("__current_exception_context", w_u_ret0);
+    REG("_purecall", w_u_ret0); REG("__RTDynamicCast", w_u_ret0);
+    REG("__C_specific_handler_noexcept", w_u_ret0);
+    REG("__CxxFrameHandler3", w_u_ret0); REG("__CxxFrameHandler4", w_u_ret0);
+    REG("_CxxThrowException", w_CxxThrowException);
+    REG("__vcrt_GetModuleFileNameW", w_u_ret0); REG("__vcrt_LoadLibraryExW", w_u_ret0);
+
+    /* General Win32 GUI / Process / Shell / Crypto / Fiber */
+    REG("BringWindowToTop", w_u_ret1); REG("RedrawWindow", w_u_ret1);
+    REG("SetLayeredWindowAttributes", w_u_ret1); REG("GetClassLongPtrW", w_u_ret0);
+    REG("GetProcessWindowStation", w_u_ret1); REG("GetUserObjectInformationW", w_u_ret0);
+    REG("GetWindowPlacement", w_GetWindowPlacement);
+    REG("LoadCursorW", w_u_ret1); REG("LoadImageW", w_u_ret1);
+    REG("PtInRect", w_PtInRect);
+    REG("EnumDisplayDevicesW", w_EnumDisplayDevicesW);
+    REG("EnumDisplaySettingsExW", w_EnumDisplaySettingsExW);
+    REG("GetProcessMemoryInfo", w_GetProcessMemoryInfo);
+    REG("SetThreadExecutionState", w_u_ret1);
+    REG("RemoveDirectoryA", w_RemoveDirectoryA);
+    REG("ReadConsoleA", w_u_ret0);
+    REG("K32EnumProcessModules", w_u_ret0); REG("K32GetModuleBaseNameA", w_u_ret0);
+    REG("CreateDCW", w_u_ret1); REG("SetDeviceGammaRamp", w_u_ret1);
+    REG("DragFinish", w_u_ret0); REG("DragQueryPoint", w_u_ret0);
+    REG("VerQueryValueA", w_u_ret0);
+    REG("CreateFiber", w_u_ret1); REG("ConvertThreadToFiber", w_u_ret1);
+    REG("ConvertFiberToThread", w_u_ret1); REG("SwitchToFiber", w_u_ret0); REG("DeleteFiber", w_u_ret0);
+    REG("CertDuplicateCertificateContext", w_u_ret0); REG("CertFindCertificateInStore", w_u_ret0);
+    REG("CertFreeCertificateContext", w_u_ret1); REG("CertGetEnhancedKeyUsage", w_u_ret0);
+    REG("CertGetIntendedKeyUsage", w_u_ret0); REG("CertGetNameStringA", w_u_ret0);
+    REG("CertOpenStore", w_u_ret0);
+    REG("CryptCreateHash", w_u_ret0); REG("CryptDecrypt", w_u_ret0);
+    REG("CryptDestroyHash", w_u_ret1); REG("CryptDestroyKey", w_u_ret1);
+    REG("CryptEnumProvidersW", w_u_ret0); REG("CryptExportKey", w_u_ret0);
+    REG("CryptGetProvParam", w_u_ret0); REG("CryptGetUserKey", w_u_ret0);
+    REG("CryptSetHashParam", w_u_ret0); REG("CryptSignHashW", w_u_ret0);
+    REG("RegisterEventSourceW", w_u_ret0); REG("DeregisterEventSource", w_u_ret1);
+    REG("ReportEventW", w_u_ret1);
+    #undef REG
+}
