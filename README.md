@@ -8,6 +8,7 @@ Ahead-of-time static **x86-64 -> C -> ARM64 macOS** recompiler for Apple Silicon
 - [Demos](#demos)
   - [Team Fortress 2](#team-fortress-2)
   - [Portal: Revolution](#portal-revolution)
+  - [Godot Games (Any Windows .exe)](#godot-games-any-windows-exe)
 - [Requirements](#requirements)
 - [Quick Start](#quick-start)
   - [Interactive CLI](#interactive-cli)
@@ -48,6 +49,14 @@ Ahead-of-time static **x86-64 -> C -> ARM64 macOS** recompiler for Apple Silicon
 ![Portal: Revolution running natively on macOS with live Steam Cloud, playtime, and achievements via native libsteam_api.dylib bridge](docs/portal_revolution_steam_macos.jpg)
 
 <sub>Native macOS Steam integration — Steam detects **Portal: Revolution** as running on macOS with Cloud sync, playtime tracking, and Steam achievements active through the native `libsteam_api.dylib` pass-through bridge.</sub>
+
+### Godot Games (Any Windows `.exe`)
+
+*MacBook Pro M4 Pro — native ARM64 Vulkan (MoltenVK Metal) & OpenGL (shown: Level Up: Game Shop)*
+
+![Level Up: Game Shop (Godot 4 Windows .exe) running natively on Apple Silicon macOS](docs/godot_levelup_demo.jpg)
+
+<sub>Works with **any 64-bit Windows Godot 3 / 4 `.exe`** (GDScript or C#/.NET, external or embedded `.pck`): `make dmg EXE="/path/to/Game.exe"` (or `make` -> Auto-scan) statically recompiles the Windows executable into a standalone native ARM64 macOS `.app` and `.dmg`.</sub>
 
 ## Requirements
 
