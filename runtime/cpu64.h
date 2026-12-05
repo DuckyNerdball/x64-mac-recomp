@@ -420,18 +420,27 @@ static inline void f_ucomi_d(CPU64 *c, double a, double b) {
     else                      { c->zf = 1; c->pf = 0; c->cf = 0; }
 }
 
-/* SSE4.2 PCMPISTRI (implicit-length string compare -> index in ECX + CF/ZF/SF/OF). */
-static inline void f_pcmpistri(CPU64 *c, Xmm128 a, Xmm128 b, uint8_t imm) {
+/* SSE4.2 PCMP{I,E}STR{I,M} unified string compare helper. */
+static inline void f_pcmpstr_core(CPU64 *c, Xmm128 a, Xmm128 b, uint8_t imm, int explicit_len, int is_mask) {
     int is_word = (imm & 1) != 0;
     int is_signed = (imm & 2) != 0;
     int agg = (imm >> 2) & 3;
     int pol = (imm >> 4) & 3;
-    int msb = (imm >> 6) & 1;
+    int ctrl = (imm >> 6) & 1;
     int nlanes = is_word ? 8 : 16;
 
     int alen = 0, blen = 0;
-    while (alen < nlanes && (is_word ? a.w[alen] : a.b[alen]) != 0) alen++;
-    while (blen < nlanes && (is_word ? b.w[blen] : b.b[blen]) != 0) blen++;
+    if (explicit_len) {
+        int32_t sa = (int32_t)(uint32_t)c->rax;
+        int32_t sd = (int32_t)(uint32_t)c->rdx;
+        if (sa < 0) sa = -sa;
+        if (sd < 0) sd = -sd;
+        alen = sa > nlanes ? nlanes : sa;
+        blen = sd > nlanes ? nlanes : sd;
+    } else {
+        while (alen < nlanes && (is_word ? a.w[alen] : a.b[alen]) != 0) alen++;
+        while (blen < nlanes && (is_word ? b.w[blen] : b.b[blen]) != 0) blen++;
+    }
 
     int32_t av[16], bv[16];
     for (int i = 0; i < nlanes; i++) {
@@ -484,13 +493,245 @@ static inline void f_pcmpistri(CPU64 *c, Xmm128 a, Xmm128 b, uint8_t imm) {
     c->of = (uint8_t)(res & 1U);
     c->af = 0; c->pf = 0;
 
-    if (res == 0) {
+    if (is_mask) {
+        memset(&c->xmm[0], 0, 16);
+        if (!ctrl) {
+            c->xmm[0].d[0] = res;
+        } else if (is_word) {
+            for (int i = 0; i < 8; i++) c->xmm[0].w[i] = ((res >> i) & 1U) ? 0xFFFFU : 0U;
+        } else {
+            for (int i = 0; i < 16; i++) c->xmm[0].b[i] = ((res >> i) & 1U) ? 0xFFU : 0U;
+        }
+    } else if (res == 0) {
         SET32(c->rcx, (uint32_t)nlanes);
-    } else if (msb) {
+    } else if (ctrl) {
         SET32(c->rcx, (uint32_t)(31 - __builtin_clz(res)));
     } else {
         SET32(c->rcx, (uint32_t)__builtin_ctz(res));
     }
+}
+static inline void f_pcmpistri(CPU64 *c, Xmm128 a, Xmm128 b, uint8_t imm) { f_pcmpstr_core(c, a, b, imm, 0, 0); }
+static inline void f_pcmpistrm(CPU64 *c, Xmm128 a, Xmm128 b, uint8_t imm) { f_pcmpstr_core(c, a, b, imm, 0, 1); }
+static inline void f_pcmpestri(CPU64 *c, Xmm128 a, Xmm128 b, uint8_t imm) { f_pcmpstr_core(c, a, b, imm, 1, 0); }
+static inline void f_pcmpestrm(CPU64 *c, Xmm128 a, Xmm128 b, uint8_t imm) { f_pcmpstr_core(c, a, b, imm, 1, 1); }
+
+/* BMI2 PDEP / PEXT */
+static inline uint64_t f_pdep(uint64_t val, uint64_t mask) {
+    uint64_t res = 0, bit = 1;
+    for (uint64_t m = mask; m; m &= m - 1, bit <<= 1) {
+        if (val & bit) res |= m & (0ULL - m);
+    }
+    return res;
+}
+static inline uint64_t f_pext(uint64_t val, uint64_t mask) {
+    uint64_t res = 0, bit = 1;
+    for (uint64_t m = mask; m; m &= m - 1, bit <<= 1) {
+        if (val & (m & (0ULL - m))) res |= bit;
+    }
+    return res;
+}
+
+/* PCLMULQDQ: 64x64 -> 128 carry-less multiply over GF(2)[x] */
+static inline Xmm128 f_pclmulqdq(Xmm128 a, Xmm128 b, uint8_t imm) {
+    uint64_t x = a.q[imm & 1], y = b.q[(imm >> 4) & 1];
+    uint64_t lo = 0, hi = 0;
+    for (int i = 0; i < 64; i++) {
+        if ((y >> i) & 1ULL) {
+            lo ^= (x << i);
+            if (i > 0) hi ^= (x >> (64 - i));
+        }
+    }
+    Xmm128 r; r.q[0] = lo; r.q[1] = hi;
+    return r;
+}
+
+/* AES-NI portable FIPS-197 helpers */
+static inline uint8_t _aes_xtime(uint8_t x) { return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1B : 0)); }
+static inline uint8_t _aes_gmul(uint8_t a, uint8_t b) {
+    uint8_t r = 0;
+    for (int i = 0; i < 8; i++) {
+        if (b & 1) r ^= a;
+        a = _aes_xtime(a);
+        b >>= 1;
+    }
+    return r;
+}
+static inline const uint8_t *_aes_sbox(void) {
+    static const uint8_t s[256] = {
+        0x63,0x7c,0x77,0x7b,0xf2,0x6b,0x6f,0xc5,0x30,0x01,0x67,0x2b,0xfe,0xd7,0xab,0x76,
+        0xca,0x82,0xc9,0x7d,0xfa,0x59,0x47,0xf0,0xad,0xd4,0xa2,0xaf,0x9c,0xa4,0x72,0xc0,
+        0xb7,0xfd,0x93,0x26,0x36,0x3f,0xf7,0xcc,0x34,0xa5,0xe5,0xf1,0x71,0xd8,0x31,0x15,
+        0x04,0xc7,0x23,0xc3,0x18,0x96,0x05,0x9a,0x07,0x12,0x80,0xe2,0xeb,0x27,0xb2,0x75,
+        0x09,0x83,0x2c,0x1a,0x1b,0x6e,0x5a,0xa0,0x52,0x3b,0xd6,0xb3,0x29,0xe3,0x2f,0x84,
+        0x53,0xd1,0x00,0xed,0x20,0xfc,0xb1,0x5b,0x6a,0xcb,0xbe,0x39,0x4a,0x4c,0x58,0xcf,
+        0xd0,0xef,0xaa,0xfb,0x43,0x4d,0x33,0x85,0x45,0xf9,0x02,0x7f,0x50,0x3c,0x9f,0xa8,
+        0x51,0xa3,0x40,0x8f,0x92,0x9d,0x38,0xf5,0xbc,0xb6,0xda,0x21,0x10,0xff,0xf3,0xd2,
+        0xcd,0x0c,0x13,0xec,0x5f,0x97,0x44,0x17,0xc4,0xa7,0x7e,0x3d,0x64,0x5d,0x19,0x73,
+        0x60,0x81,0x4f,0xdc,0x22,0x2a,0x90,0x88,0x46,0xee,0xb8,0x14,0xde,0x5e,0x0b,0xdb,
+        0xe0,0x32,0x3a,0x0a,0x49,0x06,0x24,0x5c,0xc2,0xd3,0xac,0x62,0x91,0x95,0xe4,0x79,
+        0xe7,0xc8,0x37,0x6d,0x8d,0xd5,0x4e,0xa9,0x6c,0x56,0xf4,0xea,0x65,0x7a,0xae,0x08,
+        0xba,0x78,0x25,0x2e,0x1c,0xa6,0xb4,0xc6,0xe8,0xdd,0x74,0x1f,0x4b,0xbd,0x8b,0x8a,
+        0x70,0x3e,0xb5,0x66,0x48,0x03,0xf6,0x0e,0x61,0x35,0x57,0xb9,0x86,0xc1,0x1d,0x9e,
+        0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
+        0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
+    };
+    return s;
+}
+static inline const uint8_t *_aes_isbox(void) {
+    static const uint8_t s[256] = {
+        0x52,0x09,0x6a,0xd5,0x30,0x36,0xa5,0x38,0xbf,0x40,0xa3,0x9e,0x81,0xf3,0xd7,0xfb,
+        0x7c,0xe3,0x39,0x82,0x9b,0x2f,0xff,0x87,0x34,0x8e,0x43,0x44,0xc4,0xde,0xe9,0xcb,
+        0x54,0x7b,0x94,0x32,0xa6,0xc2,0x23,0x3d,0xee,0x4c,0x95,0x0b,0x42,0xfa,0xc3,0x4e,
+        0x08,0x2e,0xa1,0x66,0x28,0xd9,0x24,0xb2,0x76,0x5b,0xa2,0x49,0x6d,0x8b,0xd1,0x25,
+        0x72,0xf8,0xf6,0x64,0x86,0x68,0x98,0x16,0xd4,0xa4,0x5c,0xcc,0x5d,0x65,0xb6,0x92,
+        0x6c,0x70,0x48,0x50,0xfd,0xed,0xb9,0xda,0x5e,0x15,0x46,0x57,0xa7,0x8d,0x9d,0x84,
+        0x90,0xd8,0xab,0x00,0x8c,0xbc,0xd3,0x0a,0xf7,0xe4,0x58,0x05,0xb8,0xb3,0x45,0x06,
+        0xd0,0x2c,0x1e,0x8f,0xca,0x3f,0x0f,0x02,0xc1,0xaf,0xbd,0x03,0x01,0x13,0x8a,0x6b,
+        0x3a,0x91,0x11,0x41,0x4f,0x67,0xdc,0xea,0x97,0xf2,0xcf,0xce,0xf0,0xb4,0xe6,0x73,
+        0x96,0xac,0x74,0x22,0xe7,0xad,0x35,0x85,0xe2,0xf9,0x37,0xe8,0x1c,0x75,0xdf,0x6e,
+        0x47,0xf1,0x1a,0x71,0x1d,0x29,0xc5,0x89,0x6f,0xb7,0x62,0x0e,0xaa,0x18,0xbe,0x1b,
+        0xfc,0x56,0x3e,0x4b,0xc6,0xd2,0x79,0x20,0x9a,0xdb,0xc0,0xfe,0x78,0xcd,0x5a,0xf4,
+        0x1f,0xdd,0xa8,0x33,0x88,0x07,0xc7,0x31,0xb1,0x12,0x10,0x59,0x27,0x80,0xec,0x5f,
+        0x60,0x51,0x7f,0xa9,0x19,0xb5,0x4a,0x0d,0x2d,0xe5,0x7a,0x9f,0x93,0xc9,0x9c,0xef,
+        0xa0,0xe0,0x3b,0x4d,0xae,0x2a,0xf5,0xb0,0xc8,0xeb,0xbb,0x3c,0x83,0x53,0x99,0x61,
+        0x17,0x2b,0x04,0x7e,0xba,0x77,0xd6,0x26,0xe1,0x69,0x14,0x63,0x55,0x21,0x0c,0x7d
+    };
+    return s;
+}
+static inline Xmm128 f_aesenc(Xmm128 st, Xmm128 rk, int last) {
+    static const uint8_t sr[16] = { 0,5,10,15, 4,9,14,3, 8,13,2,7, 12,1,6,11 };
+    const uint8_t *sb = _aes_sbox();
+    Xmm128 t, r;
+    for (int i = 0; i < 16; i++) t.b[i] = sb[st.b[sr[i]]];
+    if (last) {
+        r.q[0] = t.q[0] ^ rk.q[0]; r.q[1] = t.q[1] ^ rk.q[1];
+        return r;
+    }
+    for (int c = 0; c < 4; c++) {
+        uint8_t s0 = t.b[4*c+0], s1 = t.b[4*c+1], s2 = t.b[4*c+2], s3 = t.b[4*c+3];
+        uint8_t x = s0 ^ s1 ^ s2 ^ s3;
+        r.b[4*c+0] = s0 ^ x ^ _aes_xtime(s0 ^ s1);
+        r.b[4*c+1] = s1 ^ x ^ _aes_xtime(s1 ^ s2);
+        r.b[4*c+2] = s2 ^ x ^ _aes_xtime(s2 ^ s3);
+        r.b[4*c+3] = s3 ^ x ^ _aes_xtime(s3 ^ s0);
+    }
+    r.q[0] ^= rk.q[0]; r.q[1] ^= rk.q[1];
+    return r;
+}
+static inline Xmm128 f_aesimc(Xmm128 st) {
+    Xmm128 r;
+    for (int c = 0; c < 4; c++) {
+        uint8_t s0 = st.b[4*c+0], s1 = st.b[4*c+1], s2 = st.b[4*c+2], s3 = st.b[4*c+3];
+        r.b[4*c+0] = _aes_gmul(s0,14) ^ _aes_gmul(s1,11) ^ _aes_gmul(s2,13) ^ _aes_gmul(s3,9);
+        r.b[4*c+1] = _aes_gmul(s0,9)  ^ _aes_gmul(s1,14) ^ _aes_gmul(s2,11) ^ _aes_gmul(s3,13);
+        r.b[4*c+2] = _aes_gmul(s0,13) ^ _aes_gmul(s1,9)  ^ _aes_gmul(s2,14) ^ _aes_gmul(s3,11);
+        r.b[4*c+3] = _aes_gmul(s0,11) ^ _aes_gmul(s1,13) ^ _aes_gmul(s2,9)  ^ _aes_gmul(s3,14);
+    }
+    return r;
+}
+static inline Xmm128 f_aesdec(Xmm128 st, Xmm128 rk, int last) {
+    static const uint8_t isr[16] = { 0,13,10,7, 4,1,14,11, 8,5,2,15, 12,9,6,3 };
+    const uint8_t *isb = _aes_isbox();
+    Xmm128 t;
+    for (int i = 0; i < 16; i++) t.b[i] = isb[st.b[isr[i]]];
+    Xmm128 r = last ? t : f_aesimc(t);
+    r.q[0] ^= rk.q[0]; r.q[1] ^= rk.q[1];
+    return r;
+}
+static inline Xmm128 f_aeskeygenassist(Xmm128 src, uint8_t rcon) {
+    const uint8_t *sb = _aes_sbox();
+    uint32_t x1 = src.d[1], x3 = src.d[3];
+    uint32_t s1 = ((uint32_t)sb[x1 & 0xFF]) | ((uint32_t)sb[(x1 >> 8) & 0xFF] << 8)
+                | ((uint32_t)sb[(x1 >> 16) & 0xFF] << 16) | ((uint32_t)sb[x1 >> 24] << 24);
+    uint32_t s3 = ((uint32_t)sb[x3 & 0xFF]) | ((uint32_t)sb[(x3 >> 8) & 0xFF] << 8)
+                | ((uint32_t)sb[(x3 >> 16) & 0xFF] << 16) | ((uint32_t)sb[x3 >> 24] << 24);
+    Xmm128 r;
+    r.d[0] = s1;
+    r.d[1] = ((s1 >> 8) | (s1 << 24)) ^ (uint32_t)rcon;
+    r.d[2] = s3;
+    r.d[3] = ((s3 >> 8) | (s3 << 24)) ^ (uint32_t)rcon;
+    return r;
+}
+
+/* SHA-NI helpers (SHA-1 & SHA-256) */
+static inline uint32_t _sha_rol32(uint32_t v, unsigned n) { return (v << n) | (v >> (32U - n)); }
+static inline uint32_t _sha_ror32(uint32_t v, unsigned n) { return (v >> n) | (v << (32U - n)); }
+static inline Xmm128 f_sha1rnds4(Xmm128 a, Xmm128 b, uint8_t imm) {
+    static const uint32_t K[4] = { 0x5A827999U, 0x6ED9EBA1U, 0x8F1BBCDCU, 0xCA62C1D6U };
+    uint32_t A = a.d[3], B = a.d[2], C = a.d[1], D = a.d[0];
+    uint32_t k = K[imm & 3];
+    uint32_t w[4] = { b.d[3], b.d[2], b.d[1], b.d[0] };
+    for (int i = 0; i < 4; i++) {
+        uint32_t f;
+        switch (imm & 3) {
+            case 0: f = (B & C) ^ (~B & D); break;
+            case 2: f = (B & C) ^ (B & D) ^ (C & D); break;
+            default: f = B ^ C ^ D; break;
+        }
+        uint32_t t = _sha_rol32(A, 5) + f + k + w[i];
+        D = C; C = _sha_rol32(B, 30); B = A; A = t;
+    }
+    Xmm128 r; r.d[3] = A; r.d[2] = B; r.d[1] = C; r.d[0] = D;
+    return r;
+}
+static inline Xmm128 f_sha1nexte(Xmm128 a, Xmm128 b) {
+    Xmm128 r = b;
+    r.d[3] += _sha_rol32(a.d[3], 30);
+    return r;
+}
+static inline Xmm128 f_sha1msg1(Xmm128 a, Xmm128 b) {
+    Xmm128 r;
+    r.d[3] = a.d[3] ^ a.d[1];
+    r.d[2] = a.d[2] ^ a.d[0];
+    r.d[1] = a.d[1] ^ b.d[3];
+    r.d[0] = a.d[0] ^ b.d[2];
+    return r;
+}
+static inline Xmm128 f_sha1msg2(Xmm128 a, Xmm128 b) {
+    Xmm128 r;
+    r.d[3] = _sha_rol32(a.d[3] ^ b.d[2], 1);
+    r.d[2] = _sha_rol32(a.d[2] ^ b.d[1], 1);
+    r.d[1] = _sha_rol32(a.d[1] ^ b.d[0], 1);
+    r.d[0] = _sha_rol32(a.d[0] ^ r.d[3], 1);
+    return r;
+}
+static inline Xmm128 f_sha256rnds2(Xmm128 cdgh, Xmm128 abef, Xmm128 wk) {
+    uint32_t A = abef.d[3], B = abef.d[2], E = abef.d[1], F = abef.d[0];
+    uint32_t C = cdgh.d[3], D = cdgh.d[2], G = cdgh.d[1], H = cdgh.d[0];
+    for (int i = 0; i < 2; i++) {
+        uint32_t ch = (E & F) ^ (~E & G);
+        uint32_t maj = (A & B) ^ (A & C) ^ (B & C);
+        uint32_t s1 = _sha_ror32(E, 6) ^ _sha_ror32(E, 11) ^ _sha_ror32(E, 25);
+        uint32_t s0 = _sha_ror32(A, 2) ^ _sha_ror32(A, 13) ^ _sha_ror32(A, 22);
+        uint32_t t1 = H + s1 + ch + wk.d[i];
+        uint32_t t2 = s0 + maj;
+        H = G; G = F; F = E; E = D + t1;
+        D = C; C = B; B = A; A = t1 + t2;
+    }
+    Xmm128 r; r.d[3] = A; r.d[2] = B; r.d[1] = E; r.d[0] = F;
+    return r;
+}
+static inline Xmm128 f_sha256msg1(Xmm128 a, Xmm128 b) {
+    uint32_t w[5] = { a.d[0], a.d[1], a.d[2], a.d[3], b.d[0] };
+    Xmm128 r;
+    for (int i = 0; i < 4; i++) {
+        uint32_t x = w[i + 1];
+        uint32_t s0 = _sha_ror32(x, 7) ^ _sha_ror32(x, 18) ^ (x >> 3);
+        r.d[i] = w[i] + s0;
+    }
+    return r;
+}
+static inline Xmm128 f_sha256msg2(Xmm128 a, Xmm128 b) {
+    Xmm128 r;
+    uint32_t s1_0 = _sha_ror32(b.d[2], 17) ^ _sha_ror32(b.d[2], 19) ^ (b.d[2] >> 10);
+    r.d[0] = a.d[0] + s1_0;
+    uint32_t s1_1 = _sha_ror32(b.d[3], 17) ^ _sha_ror32(b.d[3], 19) ^ (b.d[3] >> 10);
+    r.d[1] = a.d[1] + s1_1;
+    uint32_t s1_2 = _sha_ror32(r.d[0], 17) ^ _sha_ror32(r.d[0], 19) ^ (r.d[0] >> 10);
+    r.d[2] = a.d[2] + s1_2;
+    uint32_t s1_3 = _sha_ror32(r.d[1], 17) ^ _sha_ror32(r.d[1], 19) ^ (r.d[1] >> 10);
+    r.d[3] = a.d[3] + s1_3;
+    return r;
 }
 
 #endif /* ELF64_RECOMP_CPU64_H */

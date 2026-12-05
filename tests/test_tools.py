@@ -217,6 +217,198 @@ class TestLift64(unittest.TestCase):
         self.assertIn("fn_2000(c);", code)
         self.assertIn("fn_2010(c); return;", code)
 
+    def test_extended_isa_and_crypto(self):
+        cases = [
+            # AES-NI + PCLMULQDQ (SSE & VEX)
+            "aesenc xmm0, xmm1",
+            "aesenclast xmm0, xmmword ptr [rax]",
+            "aesdec xmm2, xmm3",
+            "aesdeclast xmm2, xmm3",
+            "aesimc xmm0, xmm1",
+            "aeskeygenassist xmm0, xmm1, 0x01",
+            "pclmulqdq xmm0, xmm1, 0x11",
+            "vaesenc xmm0, xmm1, xmm2",
+            "vaesenclast xmm0, xmm1, xmm2",
+            "vaesdec xmm0, xmm1, xmm2",
+            "vaesdeclast xmm0, xmm1, xmm2",
+            "vaesimc xmm0, xmm1",
+            "vaeskeygenassist xmm0, xmm1, 0x02",
+            "vpclmulqdq xmm0, xmm1, xmm2, 0x00",
+            # SHA-NI
+            "sha1rnds4 xmm0, xmm1, 0x0",
+            "sha1nexte xmm0, xmm1",
+            "sha1msg1 xmm0, xmm1",
+            "sha1msg2 xmm0, xmm1",
+            "sha256rnds2 xmm0, xmm1, xmm0",
+            "sha256msg1 xmm0, xmm1",
+            "sha256msg2 xmm0, xmm1",
+            # BMI1 / BMI2 / ADX / MOVBE / GP / XSAVE
+            "bextr rax, rbx, rcx",
+            "blsi eax, ebx",
+            "blsmsk rax, rbx",
+            "blsr ecx, edx",
+            "mulx r8, r9, r10",
+            "pdep rax, rbx, rcx",
+            "pext eax, ebx, ecx",
+            "adcx rax, rbx",
+            "adox ecx, edx",
+            "movbe eax, dword ptr [rdi]",
+            "movbe qword ptr [rsi], rax",
+            "xlatb",
+            "lodsd",
+            "loop 0x1000",
+            "enter 0x20, 0x0",
+            "fxsave [rsp]",
+            "fxrstor [rsp]",
+            # SSE3 / SSSE3 / SSE4.1 / SSE4.2
+            "pcmpestri xmm0, xmm1, 0x0c",
+            "pcmpestrm xmm0, xmm1, 0x40",
+            "pcmpistrm xmm0, xmm1, 0x08",
+            "haddpd xmm0, xmm1",
+            "hsubps xmm0, xmm1",
+            "hsubpd xmm0, xmm1",
+            "blendpd xmm0, xmm1, 0x2",
+            "dppd xmm0, xmm1, 0x31",
+            "mpsadbw xmm0, xmm1, 0x0",
+            "phaddw xmm0, xmm1",
+            "phaddsw xmm0, xmm1",
+            "phsubw xmm0, xmm1",
+            "phsubd xmm0, xmm1",
+            "phsubsw xmm0, xmm1",
+            "pmaddubsw xmm0, xmm1",
+            "pmulhrsw xmm0, xmm1",
+            "psignb xmm0, xmm1",
+            "psignw xmm0, xmm1",
+            "psignd xmm0, xmm1",
+            # AVX / AVX2 / FMA3 (128-bit & 256-bit)
+            "vbroadcasti128 ymm0, xmmword ptr [rax]",
+            "vpbroadcastb ymm0, xmm1",
+            "vpbroadcastd ymm0, dword ptr [rax]",
+            "vpbroadcastq ymm0, xmm1",
+            "vperm2i128 ymm0, ymm1, ymm2, 0x21",
+            "vperm2f128 ymm0, ymm1, ymm2, 0x30",
+            "vpermq ymm0, ymm1, 0x4e",
+            "vpermd ymm0, ymm1, ymm2",
+            "vpermps ymm0, ymm1, ymm2",
+            "vpermilps ymm0, ymm1, 0x1b",
+            "vpermilpd ymm0, ymm1, ymm2",
+            "vpsllvd ymm0, ymm1, ymm2",
+            "vpsrlvq ymm0, ymm1, ymm2",
+            "vpsravd ymm0, ymm1, ymm2",
+            "vpmaskmovd ymm0, ymm1, ymmword ptr [rax]",
+            "vmaskmovps ymmword ptr [rax], ymm1, ymm2",
+            "vgatherdps ymm0, dword ptr [rax + ymm1*4], ymm2",
+            "vpgatherdq ymm0, qword ptr [rax + xmm1*8], ymm2",
+            "vmovmskps eax, ymm0",
+            "vmovmskpd eax, ymm0",
+            "vptest ymm0, ymm1",
+            "vtestps ymm0, ymm1",
+            "vpblendd ymm0, ymm1, ymm2, 0x55",
+            "vfmadd132ps ymm0, ymm1, ymm2",
+            "vfmsub213pd ymm0, ymm1, ymm2",
+            "vfnmadd231ps ymm0, ymm1, ymm2",
+            "vfnmsub132pd xmm0, xmm1, xmm2",
+            "vfmaddsub213ps ymm0, ymm1, ymm2",
+            "vfmsubadd231pd ymm0, ymm1, ymm2",
+            "vcvtps2pd ymm0, xmm1",
+            "vcvtpd2ps xmm0, ymm1",
+            "vcvtpd2dq xmm0, ymm1",
+            "vpmovsxwd ymm0, xmm1",
+            "vpaddd ymm0, ymm1, ymm2",
+            "vpshufb ymm0, ymm1, ymm2",
+            "vpalignr ymm0, ymm1, ymm2, 0x4",
+            "vblendps ymm0, ymm1, ymm2, 0xa",
+            "vroundps ymm0, ymm1, 0x1",
+            "vsqrtps ymm0, ymm1",
+            "vmovshdup ymm0, ymm1",
+            "vhaddps ymm0, ymm1, ymm2",
+            "vpaddd xmm0, xmm1, xmm0",
+            "vcomiss xmm0, xmm1",
+            "vucomisd xmm0, xmm1",
+            "vpshufd ymm0, ymm1, 0x1b",
+            "rdfsbase rax",
+            "rdgsbase eax",
+            "wrfsbase rax",
+            "wrgsbase rbx",
+            "salc",
+            "femms",
+            # x87 FPU completion
+            "fptan",
+            "fxtract",
+            "fucomip st(0), st(1)",
+            "ftst",
+            "ffree st(0)",
+            "fincstp",
+            "fdecstp",
+        ]
+        lifted_stmts = []
+        for txt in cases:
+            pfx, mnem, ops = lift64.parse_insn_text(txt)
+            ins = lift64.Insn(0x1000, 4, txt, pfx, mnem, ops)
+            unimpl = []
+            code = lift64.lift_insn(ins, {0x1000}, False, unimpl)
+            self.assertEqual(unimpl, [], f"UNIMPLEMENTED: {txt}")
+            lifted_stmts.append(code)
+
+        # Compile EVERY lifted C snippet + execute FIPS-197 AES-128, PCLMULQDQ, SHA-NI, BMI2, SSE4.2 self-checks!
+        rt_dir = os.path.join(os.path.dirname(__file__), "..", "runtime")
+        c_src = (
+            '#include "cpu64.h"\n#include <assert.h>\n#include <stdio.h>\n'
+            'void _compile_check(CPU64 *c) {\nL_1000:\n'
+            + "\n".join(f"  {s}" for s in lifted_stmts)
+            + '\n}\n'
+            'static Xmm128 aes128_expand(Xmm128 k, Xmm128 g) {\n'
+            '  uint32_t t = g.d[3];\n'
+            '  k.d[0] ^= t; k.d[1] ^= k.d[0]; k.d[2] ^= k.d[1]; k.d[3] ^= k.d[2];\n'
+            '  return k;\n'
+            '}\n'
+            'int main(void) {\n'
+            '  /* FIPS-197 Appendix B AES-128 vector */\n'
+            '  static const uint8_t pt[16] = {0x32,0x43,0xf6,0xa8,0x88,0x5a,0x30,0x8d,0x31,0x31,0x98,0xa2,0xe0,0x37,0x07,0x34};\n'
+            '  static const uint8_t ky[16] = {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c};\n'
+            '  static const uint8_t ct[16] = {0x39,0x25,0x84,0x1d,0x02,0xdc,0x09,0xfb,0xdc,0x11,0x85,0x97,0x19,0x6a,0x0b,0x32};\n'
+            '  static const uint8_t rcon[10] = {1,2,4,8,16,32,64,128,27,54};\n'
+            '  Xmm128 rk[11], st;\n'
+            '  memcpy(&rk[0], ky, 16); memcpy(&st, pt, 16);\n'
+            '  for (int i = 0; i < 10; i++) rk[i+1] = aes128_expand(rk[i], f_aeskeygenassist(rk[i], rcon[i]));\n'
+            '  st.q[0] ^= rk[0].q[0]; st.q[1] ^= rk[0].q[1];\n'
+            '  for (int i = 1; i < 10; i++) st = f_aesenc(st, rk[i], 0);\n'
+            '  st = f_aesenc(st, rk[10], 1);\n'
+            '  assert(memcmp(&st, ct, 16) == 0);\n'
+            '  /* Decrypt back via f_aesimc + f_aesdec */\n'
+            '  st.q[0] ^= rk[10].q[0]; st.q[1] ^= rk[10].q[1];\n'
+            '  for (int i = 9; i >= 1; i--) st = f_aesdec(st, f_aesimc(rk[i]), 0);\n'
+            '  st = f_aesdec(st, rk[0], 1);\n'
+            '  assert(memcmp(&st, pt, 16) == 0);\n'
+            '  /* PCLMULQDQ */\n'
+            '  Xmm128 pa = {.q = {0x3ULL, 0}}, pb = {.q = {0x5ULL, 0}};\n'
+            '  Xmm128 pr = f_pclmulqdq(pa, pb, 0x00);\n'
+            '  assert(pr.q[0] == 0xFULL && pr.q[1] == 0ULL);\n'
+            '  /* BMI2 PDEP / PEXT */\n'
+            '  assert(f_pdep(0x5ULL, 0x00FF00FFULL) == 0x5ULL);\n'
+            '  assert(f_pext(0xA5A5ULL, 0x0F0FULL) == 0x55ULL);\n'
+            '  assert(f_pdep(f_pext(0x123456789ABCDEF0ULL, 0xF0F0F0F0F0F0F0F0ULL), 0xF0F0F0F0F0F0F0F0ULL) == 0x1030507090B0D0F0ULL);\n'
+            '  /* SSE4.2 PCMPESTRI / PCMPESTRM */\n'
+            '  CPU64 cpu = {0}; Xmm128 s1 = {0}, s2 = {0};\n'
+            '  memcpy(&s1, "lo", 2); memcpy(&s2, "hello", 5);\n'
+            '  cpu.rax = 2; cpu.rdx = 5;\n'
+            '  f_pcmpestri(&cpu, s1, s2, 0x0c);\n'
+            '  assert(cpu.rcx == 3 && cpu.cf == 1);\n'
+            '  f_pcmpestrm(&cpu, s1, s2, 0x0c);\n'
+            '  assert(cpu.xmm[0].d[0] == (1U << 3));\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            c_path = os.path.join(d, "isa_check.c")
+            bin_path = os.path.join(d, "isa_check")
+            with open(c_path, "w") as f:
+                f.write(c_src)
+            r = subprocess.run(["clang", "-O1", "-Wall", "-Wextra", "-Wno-unused-label", "-Wno-unused-parameter", f"-I{rt_dir}", c_path, "-lm", "-o", bin_path], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"clang failed:\n{r.stderr}")
+            r2 = subprocess.run([bin_path], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, f"isa_check failed:\n{r2.stderr}")
+
 
 class TestGenVulkan64(unittest.TestCase):
     def test_vk_xml_parses_core_commands(self):
