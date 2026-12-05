@@ -41,11 +41,8 @@ RUNTIME_DIR = os.path.join(REPO_ROOT, "runtime")
 sys.path.insert(0, TOOLS_DIR)
 import audit_pe64  # noqa: E402
 import build64  # noqa: E402
-import elfprep64  # noqa: E402
 import gen_godot_dotnet64  # noqa: E402
-import lift64  # noqa: E402
 import package_macos_app  # noqa: E402
-import peprep64  # noqa: E402
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_MACHINE_ARM64 = 0xAA64
@@ -787,73 +784,6 @@ def write_run_script(work_dir: str, out_bin: str, game_dir: str, dotnet_dir: Opt
     return sh_path
 
 
-def run_remote_mac_build(plan: ExePlan, args: argparse.Namespace) -> int:
-    """Upload the target game directory to a remote macOS host over SSH, build the .dmg, and pull it back."""
-    remote = args.remote_mac
-    remote_dir = f"~/x64-mac-recomp-remote/{plan.slug}"
-    remote_repo = args.remote_repo or "~/x64-mac-recomp"
-    exe_rel = os.path.basename(plan.exe_path)
-    safe_name = re.sub(r"[:/\\]+", "", plan.display_name).strip() or plan.slug
-    local_dmg = os.path.abspath(args.dmg or f"{safe_name}.dmg")
-    remote_dmg = f"{remote_dir}/{safe_name}.dmg"
-
-    print(f"recomp_exe: syncing {plan.game_root} -> {remote}:{remote_dir}/game")
-    subprocess.check_call(["ssh", remote, f"mkdir -p {remote_dir}/game"])
-    if shutil.which("rsync"):
-        subprocess.check_call(["rsync", "-az", "--info=progress2", f"{plan.game_root}/", f"{remote}:{remote_dir}/game/"])
-    else:
-        subprocess.check_call(["scp", "-r", plan.game_root, f"{remote}:{remote_dir}/game"])
-
-    name_flag = f"--name {shlex.quote(plan.display_name)}" if args.name else ""
-    remote_cmd = (
-        f"cd {remote_repo} && python3 tools/recomp_exe.py "
-        f"{remote_dir}/game/{shlex.quote(exe_rel)} -w {remote_dir}/work "
-        f"--dmg {shlex.quote(remote_dmg)} {name_flag}"
-    )
-    print(f"recomp_exe: building .dmg remotely on {remote}...")
-    subprocess.check_call(["ssh", remote, remote_cmd])
-    os.makedirs(os.path.dirname(local_dmg), exist_ok=True)
-    print(f"recomp_exe: downloading {remote}:{remote_dmg} -> {local_dmg}")
-    subprocess.check_call(["scp", f"{remote}:{remote_dmg}", local_dmg])
-    print(f"recomp_exe: remote .dmg ready -> {local_dmg}")
-    return 0
-
-
-def run_prepare_only(plan: ExePlan, pe_paths: List[str], work_dir: str, shards: int, opt: str) -> int:
-    """Cross-platform Stage 1 (works on Windows, Linux, and macOS): prep + lift C + stage game + macOS finish script."""
-    prep_dir = os.path.join(work_dir, "prep")
-    lift_dir = os.path.join(work_dir, "lifted")
-    os.makedirs(prep_dir, exist_ok=True)
-    os.makedirs(lift_dir, exist_ok=True)
-    if plan.is_elf64:
-        elfprep64.prepare_modules(pe_paths, prep_dir)
-    else:
-        peprep64.prepare_pe_modules(pe_paths, prep_dir)
-    lifted = lift64.lift_layout(os.path.join(prep_dir, "layout.json"), lift_dir, shards=shards, strict=False)
-    with open(os.path.join(lift_dir, "shards.json"), "w", encoding="utf-8") as f:
-        json.dump({"manifest": lifted["manifest"], "shards": lifted["shards"]}, f)
-    staged_game = stage_game_dir(plan, work_dir)
-    safe_name = re.sub(r"[:/\\]+", "", plan.display_name).strip() or plan.slug
-    finish_sh = os.path.join(work_dir, "finish_dmg_on_macos.sh")
-    with open(finish_sh, "w", encoding="utf-8") as f:
-        f.write(
-            "#!/usr/bin/env bash\nset -euo pipefail\n"
-            "# Copy this work directory onto any Apple Silicon Mac inside x64-mac-recomp and run:\n"
-            'DIR="$(cd "$(dirname "$0")" && pwd)"\n'
-            f'REPO="${{1:-$(dirname "$(dirname "$DIR")")}}"\n'
-            f'python3 "$REPO/tools/build64.py" --relink -w "$DIR" -o "$DIR/{plan.slug}_recomp" --opt={opt}\n'
-            f'python3 "$REPO/tools/package_macos_app.py" --app "$DIR/{safe_name}.app" '
-            f'--binary "$DIR/{plan.slug}_recomp" --prep-dir "$DIR/prep" '
-            f'--game-root "$DIR/game_stage" --name "{plan.display_name}" --dmg "$DIR/{safe_name}.dmg"\n'
-        )
-    os.chmod(finish_sh, 0o755)
-    print(f"recomp_exe: portable lifted kit ready in {work_dir}")
-    print(f"recomp_exe:   - lifted C shards : {lift_dir} ({len(lifted['shards'])} shards, {lifted['funcs']} funcs)")
-    print(f"recomp_exe:   - staged game     : {staged_game}")
-    print(f"recomp_exe:   - macOS finisher  : {finish_sh}")
-    return 0
-
-
 def run_pipeline(args: argparse.Namespace) -> int:
     plan = analyze_exe(args.exe)
     if args.name:
@@ -893,26 +823,9 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 print(f"  {mnem:16s} {cnt}")
         return 0
 
-    if args.remote_mac:
-        return run_remote_mac_build(plan, args)
-
     work_dir = os.path.abspath(args.work_dir or os.path.join(REPO_ROOT, "build", plan.slug))
     os.makedirs(work_dir, exist_ok=True)
     shards, opt = choose_build_params(pe_paths, args.shards, args.opt)
-
-    if args.prepare_only:
-        return run_prepare_only(plan, pe_paths, work_dir, shards, opt)
-
-    if sys.platform != "darwin":
-        print(
-            "recomp_exe: native Apple Silicon .app/.dmg linking requires macOS frameworks (Metal/Cocoa/hdiutil).\n"
-            "  From Windows/Linux, use one of these Cross-OS options:\n"
-            "    1. Remote Mac over SSH : python3 tools/recomp_exe.py <exe> --remote-mac user@mac-host\n"
-            "    2. Portable lift kit   : python3 tools/recomp_exe.py <exe> --prepare-only\n"
-            "    3. GitHub Actions CI   : gh workflow run build-dmg.yml -f archive_url=<URL>",
-            file=sys.stderr,
-        )
-        return 2
 
     # 1. Prepare Godot .NET (if C# game)
     dotnet_dir, dotnet_root, extra_inc_dir = prepare_godot_dotnet(plan, work_dir)
@@ -991,9 +904,6 @@ def main() -> int:
     ap.add_argument("--strict", action="store_true", help="Fail on any unimplemented x86_64 instruction")
     ap.add_argument("--audit", action="store_true", help="Inspect .exe, Godot/DLL detection, and missing imports without building")
     ap.add_argument("--lift-audit", action="store_true", help="With --audit, also check unimplemented x86_64 instructions")
-    ap.add_argument("--prepare-only", action="store_true", help="Cross-OS (Win/Linux/Mac): prep + lift C shards + stage game + macOS finish script")
-    ap.add_argument("--remote-mac", help="Cross-OS (Win/Linux): SSH target (user@mac-host) to build and fetch the .dmg")
-    ap.add_argument("--remote-repo", help="Path to x64-mac-recomp on --remote-mac (default: ~/x64-mac-recomp)")
     ap.add_argument("--run", action="store_true", help="Launch the recompiled app after building")
     return run_pipeline(ap.parse_args())
 

@@ -83,6 +83,8 @@ def default_scan_roots() -> List[str]:
         os.path.join(home, "Games"),
         os.path.join(home, "Documents"),
         os.path.join(home, "Library", "Application Support", "Steam", "steamapps", "common"),
+        os.path.join(home, ".local", "share", "Steam", "steamapps", "common"),
+        r"C:\Program Files (x86)\Steam\steamapps\common",
     ]
     return [p for p in cands if os.path.isdir(p)]
 
@@ -162,12 +164,6 @@ def parse_user_path(raw: str) -> str:
 
 def ensure_prereqs() -> List[Tuple[str, bool, str]]:
     checks: List[Tuple[str, bool, str]] = []
-    if sys.platform != "darwin":
-        checks.append(("Host OS", True, f"{sys.platform} — Mode 5 Cross-OS enabled (SSH / GitHub Actions / portable kit)"))
-        checks.append(("ssh", bool(shutil.which("ssh")), shutil.which("ssh") or "optional for remote Mac builds"))
-        checks.append(("gh (GitHub CLI)", bool(shutil.which("gh")), shutil.which("gh") or "optional for cloud macOS-15 builds"))
-        return checks
-
     vk_inc = os.path.join(RUNTIME_DIR, "vulkan64_gen.inc")
     if not os.path.isfile(vk_inc):
         gen_vulkan64.generate(gen_vulkan64.DEFAULT_VK_XML, vk_inc)
@@ -190,7 +186,9 @@ def ensure_prereqs() -> List[Tuple[str, bool, str]]:
 
 def print_banner() -> None:
     print()
-    print(fmt(C.BOLD + C.CYAN, "x64-mac-recomp"))
+    print(fmt(C.BOLD + C.CYAN, "============================================================"))
+    print(fmt(C.BOLD + C.CYAN, "                       x64-mac-recomp                       "))
+    print(fmt(C.BOLD + C.CYAN, "============================================================"))
     print()
 
 
@@ -287,73 +285,40 @@ def menu_existing_builds() -> None:
         subprocess.call([entries[int(sel) - 1][1]])
 
 
-def menu_cross_os_dmg() -> None:
+def menu_auto_scan() -> None:
+    home = os.path.expanduser("~")
+    cwd = os.getcwd()
     print()
-    print(fmt(C.BOLD + C.CYAN, "Cross-OS .dmg Builder (Windows / Linux / ELF64)"))
-    print("  1) Cloud build via GitHub Actions (macos-15 Apple Silicon — no Mac required)")
-    print("  2) Remote build over SSH on a Mac (user@mac -> downloads .dmg locally)")
-    print("  3) Prepare portable kit locally (lift x86_64->C + PCK + finish_dmg_on_macos.sh)")
-    print("  4) Recompile a Linux ELF64 binary (.x86_64) into a .dmg (local on macOS)")
+    print(fmt(C.BOLD, "Auto-scan starting point:"))
+    print(f"  1) Current directory ({cwd})")
+    print(f"  2) Home directory ({home}) (Recommended)")
+    print("  3) Custom folder")
     print("  0) Back")
-    sub = ask("Choice", "1")
+    sub = ask("Choice", "2")
     if sub == "0" or not sub:
         return
-
     if sub == "1":
-        url = ask("Direct URL to game .exe or .zip/.tar.gz archive")
-        if not url:
-            return
-        app_name = ask("macOS app name (optional)", "")
-        exe_rel = ask("Relative path to .exe inside archive (blank = auto)", "")
-        cmd = ["gh", "workflow", "run", "build-dmg.yml", "-f", f"archive_url={url}"]
-        if app_name:
-            cmd += ["-f", f"app_name={app_name}"]
-        if exe_rel:
-            cmd += ["-f", f"exe_relpath={exe_rel}"]
-        if shutil.which("gh"):
-            print(fmt(C.CYAN, "-> " + " ".join(shlex.quote(a) for a in cmd)))
-            rc = subprocess.call(cmd, cwd=REPO_ROOT)
-            if rc == 0:
-                print(fmt(C.GREEN, "Workflow triggered! Download the .dmg from GitHub Actions -> Artifacts (macos-dmg)."))
-        else:
-            print(fmt(C.YELLOW, "\nGitHub CLI (gh) is not installed. Run the workflow from GitHub > Actions > 'Build macOS DMG (Cross-OS)'"))
-            print("Or install gh and run:")
-            print("  " + " ".join(shlex.quote(a) for a in cmd))
-        print()
+        roots, depth = [cwd], 4
     elif sub == "2":
-        exe = parse_user_path(ask("Local path to .exe (or Linux x86_64 binary)"))
-        if not exe or not os.path.isfile(exe):
-            print(fmt(C.RED, f"File not found: {exe}\n"))
-            return
-        remote = ask("Remote Mac SSH host (e.g. user@macbook.local)")
-        if not remote:
-            return
-        remote_repo = ask("Path to x64-mac-recomp on remote Mac", "~/x64-mac-recomp")
-        cmd = [
-            sys.executable, os.path.join(TOOLS_DIR, "recomp_exe.py"), exe,
-            "--remote-mac", remote, "--remote-repo", remote_repo,
-        ]
-        print(fmt(C.CYAN, "-> " + " ".join(shlex.quote(a) for a in cmd)))
-        subprocess.call(cmd)
-        print()
+        roots, depth = [home], 4
     elif sub == "3":
-        exe = parse_user_path(ask("Path to .exe (or Linux x86_64 binary)"))
-        if not exe or not os.path.isfile(exe):
-            print(fmt(C.RED, f"File not found: {exe}\n"))
+        p = parse_user_path(ask("Folder path to scan"))
+        if not p or not os.path.exists(p):
+            print(fmt(C.RED, f"Path not found: {p}\n"))
             return
-        cmd = [sys.executable, os.path.join(TOOLS_DIR, "recomp_exe.py"), exe, "--prepare-only"]
-        print(fmt(C.CYAN, "-> " + " ".join(shlex.quote(a) for a in cmd)))
-        subprocess.call(cmd)
-        print()
-    elif sub == "4":
-        elf = parse_user_path(ask("Path to Linux ELF64 binary (e.g. MyGame.x86_64)"))
-        if not elf or not os.path.isfile(elf):
-            print(fmt(C.RED, f"File not found: {elf}\n"))
-            return
-        cmd = [sys.executable, os.path.join(TOOLS_DIR, "recomp_exe.py"), elf]
-        print(fmt(C.CYAN, "-> " + " ".join(shlex.quote(a) for a in cmd)))
-        subprocess.call(cmd)
-        print()
+        roots, depth = [p], 4
+    else:
+        return
+
+    print(fmt(C.CYAN, f"\nScanning {', '.join(roots)}..."))
+    cands = scan_candidates(roots, max_depth=depth)
+    print_candidates(cands)
+    if len(cands) == 1:
+        build_action_for(cands[0])
+    elif len(cands) > 1:
+        sel = ask("Target number to build/audit (0 = back)", "1")
+        if sel.isdigit() and 1 <= int(sel) <= len(cands):
+            build_action_for(cands[int(sel) - 1])
 
 
 def interactive_loop() -> int:
@@ -366,28 +331,19 @@ def interactive_loop() -> int:
 
     while True:
         print(fmt(C.BOLD, "Select an action:"))
-        print(f"  1) {fmt(C.GREEN + C.BOLD, 'Auto-scan this Mac (Recommended)')} — find .exe targets buildable into .dmg")
-        print("  2) Select a specific .exe or folder (drag-and-drop supported)")
+        print(f"  1) {fmt(C.GREEN + C.BOLD, 'Auto-scan (Recommended)')} — find executables buildable into .dmg")
+        print("  2) Select a specific .exe / binary or folder (drag-and-drop supported)")
         print("  3) Run an existing build (build/)")
         print("  4) Run test suite (make check)")
-        print("  5) Build a .dmg from Windows / Linux (Cross-OS: GitHub Actions / SSH Mac / portable kit / ELF64)")
         print("  0) Quit")
-        default_opt = "5" if sys.platform != "darwin" else "1"
-        choice = ask("Choice", default_opt)
+        choice = ask("Choice", "1")
 
         if choice == "0" or choice.lower() in ("q", "quit", "exit"):
             return 0
         elif choice == "1":
-            roots = default_scan_roots()
-            print(fmt(C.CYAN, f"\nScanning ({len(roots)} folders)..."))
-            cands = scan_candidates(roots, max_depth=3)
-            print_candidates(cands)
-            if cands:
-                sel = ask("Target number to build/audit (0 = back)", "1")
-                if sel.isdigit() and 1 <= int(sel) <= len(cands):
-                    build_action_for(cands[int(sel) - 1])
+            menu_auto_scan()
         elif choice == "2":
-            raw = ask("Path to an .exe or folder")
+            raw = ask("Path to an .exe / binary or folder")
             p = parse_user_path(raw)
             if not p or not os.path.exists(p):
                 print(fmt(C.RED, f"Path not found: {p}\n"))
@@ -406,8 +362,6 @@ def interactive_loop() -> int:
         elif choice == "4":
             subprocess.call(["make", "-C", REPO_ROOT, "check"])
             print()
-        elif choice == "5":
-            menu_cross_os_dmg()
         else:
             print(fmt(C.YELLOW, "Invalid choice.\n"))
 
