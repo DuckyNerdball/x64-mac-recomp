@@ -149,7 +149,7 @@ def build_elf64(
             "win32_64.c", "win32_crt_extra.c", "win32_steam.c", "win32_net.c",
             "win32_gdi.c", "win32_audio.c", "win32_godot.c", "win32_ucrt.c", "win32_compat.c", "hostfxr_dotnet64.c",
             "cairo_pango64.c", "v8_jsc64.c",
-            "dxbc_msl.c", "d3d11_metal.m", "main64.c",
+            "dxbc_msl.c", "d3d11_metal.m", "d3d12_metal.m", "main64.c",
         )
     ]
     lifted_sources = [lifted["manifest"]] + lifted["shards"]

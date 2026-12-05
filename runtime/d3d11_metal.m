@@ -250,7 +250,7 @@ typedef struct {
 static uint64_t g_vt_device[48];
 static uint64_t g_vt_context[120];
 static uint64_t g_vt_swapchain[20];
-static uint64_t g_vt_factory[16];
+static uint64_t g_vt_factory[32];
 static uint64_t g_vt_adapter[16];
 static uint64_t g_vt_tex2d[16];
 static uint64_t g_vt_buffer[16];
@@ -2193,6 +2193,11 @@ static void factory_CreateSwapChain(CPU64 *c, void *ud) {
     }
     if (w == 0) w = 1280;
     if (h == 0) h = 720;
+    uint32_t buf_cnt = sc_desc_va ? R32(sc_desc_va + 44) : 2;
+    if (d3d12_try_create_swapchain(c->rdx, hwnd, w, h, fmt, buf_cnt, pp_sc)) {
+        c->rax = S_OK_HR;
+        return;
+    }
     DXGISwapChainObj *sc = (DXGISwapChainObj *)calloc(1, sizeof(DXGISwapChainObj));
     sc->base.lpVtbl = g_vt_swapchain; sc->base.kind = COM_SWAPCHAIN; sc->base.refcount = 1;
     sc->dev = dev; sc->width = w; sc->height = h; sc->hwnd = hwnd;
@@ -2255,6 +2260,30 @@ static void dxgi_GetParentFactory(CPU64 *c, void *ud) {
     c->rax = S_OK_HR;
 }
 
+static void factory_CreateSwapChainForHwnd(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t p_dev = c->rdx, hwnd = c->r8, desc_va = c->r9;
+    uint64_t pp_sc = win64_arg_i(c, 6);
+    if (!p_dev || !pp_sc) { c->rax = E_INVALIDARG_H; return; }
+    /* DXGI_SWAP_CHAIN_DESC1: Width(0), Height(4), Format(8), Stereo(12), SampleDesc(16..23), BufferUsage(24), BufferCount(28) */
+    uint32_t w = desc_va ? R32(desc_va + 0) : 1280;
+    uint32_t h = desc_va ? R32(desc_va + 4) : 720;
+    uint32_t fmt = desc_va ? R32(desc_va + 8) : 28;
+    uint32_t buf_cnt = desc_va ? R32(desc_va + 28) : 2;
+    if (d3d12_try_create_swapchain(p_dev, hwnd, w, h, fmt, buf_cnt, pp_sc)) {
+        c->rax = S_OK_HR;
+        return;
+    }
+    /* Fallback to D3D11 SwapChain */
+    D3D11DeviceObj *dev = (D3D11DeviceObj *)(uintptr_t)p_dev;
+    DXGISwapChainObj *sc = (DXGISwapChainObj *)calloc(1, sizeof(DXGISwapChainObj));
+    sc->base.lpVtbl = g_vt_swapchain; sc->base.kind = COM_SWAPCHAIN; sc->base.refcount = 1;
+    sc->dev = dev; sc->width = w ? w : 1280; sc->height = h ? h : 720; sc->hwnd = hwnd;
+    sc->backbuffer = create_tex2d_internal(dev, sc->width, sc->height, fmt, 0, 1, 0);
+    W64(pp_sc, (uint64_t)(uintptr_t)sc);
+    c->rax = S_OK_HR;
+}
+
 static void factory_EnumAdapters(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t idx = (uint32_t)c->rdx;
@@ -2279,7 +2308,7 @@ static void init_d3d11_vtables(void) {
     for (size_t i = 0; i < 48; i++)  g_vt_device[i] = t_ok;
     for (size_t i = 0; i < 120; i++) g_vt_context[i] = t_void;
     for (size_t i = 0; i < 20; i++)  g_vt_swapchain[i] = t_ok;
-    for (size_t i = 0; i < 16; i++)  g_vt_factory[i] = t_ok;
+    for (size_t i = 0; i < 32; i++)  g_vt_factory[i] = t_ok;
     for (size_t i = 0; i < 16; i++)  g_vt_adapter[i] = t_ok;
     for (size_t i = 0; i < 16; i++)  g_vt_output[i]  = t_ok;
     for (size_t i = 0; i < 16; i++)  g_vt_tex2d[i]   = t_ok;
@@ -2373,6 +2402,8 @@ static void init_d3d11_vtables(void) {
     g_vt_factory[7]   = rt_alloc_dynamic_thunk("IDXGIFactory::EnumAdapters", factory_EnumAdapters, NULL);
     g_vt_factory[10]  = rt_alloc_dynamic_thunk("IDXGIFactory::CreateSwapChain", factory_CreateSwapChain, NULL);
     g_vt_factory[12]  = rt_alloc_dynamic_thunk("IDXGIFactory1::EnumAdapters1", factory_EnumAdapters, NULL);
+    g_vt_factory[15]  = rt_alloc_dynamic_thunk("IDXGIFactory2::CreateSwapChainForHwnd", factory_CreateSwapChainForHwnd, NULL);
+    g_vt_factory[27]  = rt_alloc_dynamic_thunk("IDXGIFactory4::EnumWarpAdapter", factory_EnumAdapters, NULL);
 
     g_vt_ready = 1;
 }
@@ -2502,9 +2533,24 @@ static void w_CreateDXGIFactory(CPU64 *c, void *ud) {
     c->rax = S_OK_HR;
 }
 
+static void w_CreateDXGIFactory2(CPU64 *c, void *ud) {
+    (void)ud;
+    init_d3d11_vtables();
+    uint64_t out_va = c->r8;
+    if (!out_va) { c->rax = E_INVALIDARG_H; return; }
+    DXGIFactoryObj *fac = (DXGIFactoryObj *)calloc(1, sizeof(DXGIFactoryObj));
+    fac->base.lpVtbl = g_vt_factory;
+    fac->base.kind = COM_FACTORY;
+    fac->base.refcount = 1;
+    W64(out_va, (uint64_t)(uintptr_t)fac);
+    c->rax = S_OK_HR;
+}
+
 void rt_register_d3d11_64(void) {
     rt_register_shim("D3D11CreateDevice", w_D3D11CreateDevice, NULL);
     rt_register_shim("D3D11CreateDeviceAndSwapChain", w_D3D11CreateDeviceAndSwapChain, NULL);
     rt_register_shim("CreateDXGIFactory", w_CreateDXGIFactory, NULL);
     rt_register_shim("CreateDXGIFactory1", w_CreateDXGIFactory, NULL);
+    rt_register_shim("CreateDXGIFactory2", w_CreateDXGIFactory2, NULL);
+    rt_register_d3d12_64();
 }

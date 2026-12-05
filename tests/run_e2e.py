@@ -200,6 +200,35 @@ def test_d3d11_smoke64(tmp: str) -> None:
     assert "D3D11_SMOKE64 PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
 
 
+def test_d3d12_smoke64(tmp: str) -> None:
+    lld_link = find_lld_link()
+    k32_lib = make_import_lib(tmp, "kernel32.dll", ["ExitProcess"])
+    ucrt_lib = make_import_lib(tmp, "ucrtbase.dll", ["printf", "puts", "memset", "memcpy"])
+    dxgi_lib = make_import_lib(tmp, "dxgi.dll", ["CreateDXGIFactory2"])
+    d3d12_lib = make_import_lib(tmp, "d3d12.dll", ["D3D12CreateDevice", "D3D12SerializeRootSignature"])
+
+    exe_o = os.path.join(tmp, "d3d12_smoke64.obj")
+    exe_p = os.path.join(tmp, "d3d12_smoke64.exe")
+
+    compile_win64_obj(os.path.join(FIX_DIR, "d3d12_smoke64.c"), exe_o)
+    subprocess.check_call([
+        lld_link, "/entry:main", "/subsystem:console",
+        exe_o, k32_lib, ucrt_lib, dxgi_lib, d3d12_lib, f"/out:{exe_p}",
+    ])
+
+    work = os.path.join(tmp, "build_d3d12_smoke64")
+    out_bin = os.path.join(tmp, "d3d12_smoke64_arm64")
+    build64.build_elf64([exe_p], work, out_bin, shards=4, strict=True)
+
+    env = dict(os.environ, ELF64_HEADLESS="1")
+    res = subprocess.run([out_bin], env=env, capture_output=True, text=True, check=False)
+    print(res.stdout, end="")
+    if res.stderr:
+        print(res.stderr, end="", file=sys.stderr)
+    assert res.returncode == 0, f"d3d12_smoke64 exited with {res.returncode}"
+    assert "D3D12_SMOKE64 PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
+
+
 def test_opengl_smoke64(tmp: str) -> None:
     lld_link = find_lld_link()
     k32_lib = make_import_lib(tmp, "kernel32.dll", ["ExitProcess"])
@@ -249,6 +278,8 @@ def main() -> int:
             test_win_smoke64(tmp)
         if which in ("all", "d3d11"):
             test_d3d11_smoke64(tmp)
+        if which in ("all", "d3d12"):
+            test_d3d12_smoke64(tmp)
         if which in ("all", "opengl"):
             test_opengl_smoke64(tmp)
     print("E2E OK")

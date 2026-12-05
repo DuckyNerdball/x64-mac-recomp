@@ -35,20 +35,22 @@ static uint32_t rd32(const uint8_t *p) {
     return v;
 }
 
-static void parse_sig(const uint8_t *payload, uint32_t sz, DxbcSigElem *arr, int *out_n) {
+static void parse_sig(const uint8_t *payload, uint32_t sz, DxbcSigElem *arr, int *out_n, int v1) {
     *out_n = 0;
     if (sz < 8) return;
     uint32_t count = rd32(payload);
     if (count > 16) count = 16;
+    uint32_t stride = v1 ? 32U : 24U;
+    uint32_t base = v1 ? 4U : 0U; /* ISG1/OSG1 prefix each element with uint32 Stream */
     for (uint32_t i = 0; i < count; i++) {
-        uint32_t off = 8 + i * 24;
-        if (off + 24 > sz) break;
-        uint32_t name_off = rd32(payload + off + 0);
-        arr[i].semantic_index = rd32(payload + off + 4);
-        arr[i].sys_val = rd32(payload + off + 8);
-        arr[i].comp_type = rd32(payload + off + 12);
-        arr[i].reg = rd32(payload + off + 16);
-        arr[i].mask = payload[off + 20];
+        uint32_t off = 8 + i * stride;
+        if (off + stride > sz) break;
+        uint32_t name_off = rd32(payload + off + base + 0);
+        arr[i].semantic_index = rd32(payload + off + base + 4);
+        arr[i].sys_val = rd32(payload + off + base + 8);
+        arr[i].comp_type = rd32(payload + off + base + 12);
+        arr[i].reg = rd32(payload + off + base + 16);
+        arr[i].mask = payload[off + base + 20];
         if (name_off < sz) {
             snprintf(arr[i].semantic, sizeof(arr[i].semantic), "%s", (const char *)(payload + name_off));
         } else {
@@ -236,6 +238,8 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
     uint32_t nchunks = rd32(b + 28);
     const uint8_t *shdr = NULL;
     uint32_t shdr_sz = 0;
+    const uint8_t *dxil = NULL;
+    uint32_t dxil_sz = 0;
 
     for (uint32_t i = 0; i < nchunks; i++) {
         if (32 + (i + 1) * 4 > size) return -1;
@@ -245,13 +249,81 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         if (coff + 8 + csz > size) return -1;
         const uint8_t *payload = b + coff + 8;
         if (memcmp(b + coff, "ISGN", 4) == 0) {
-            parse_sig(payload, csz, out->inputs, &out->num_inputs);
+            parse_sig(payload, csz, out->inputs, &out->num_inputs, 0);
+        } else if (memcmp(b + coff, "ISG1", 4) == 0) {
+            parse_sig(payload, csz, out->inputs, &out->num_inputs, 1);
         } else if (memcmp(b + coff, "OSGN", 4) == 0) {
-            parse_sig(payload, csz, out->outputs, &out->num_outputs);
+            parse_sig(payload, csz, out->outputs, &out->num_outputs, 0);
+        } else if (memcmp(b + coff, "OSG1", 4) == 0) {
+            parse_sig(payload, csz, out->outputs, &out->num_outputs, 1);
         } else if (memcmp(b + coff, "SHDR", 4) == 0 || memcmp(b + coff, "SHEX", 4) == 0) {
             shdr = payload;
             shdr_sz = csz;
+        } else if (memcmp(b + coff, "DXIL", 4) == 0) {
+            dxil = payload;
+            dxil_sz = csz;
         }
+    }
+    if ((!shdr || shdr_sz < 8) && dxil && dxil_sz >= 4) {
+        /* SM6 DXIL container without SHDR/SHEX: synthesize signature-compatible fallback MSL
+         * (d3d12_metal.m prefers Apple Metal Shader Converter when libmetalirconverter.dylib is present). */
+        out->is_dxil = 1;
+        uint32_t prog_ver = rd32(dxil);
+        uint32_t stype = (prog_ver >> 16) & 0xFFFFU;
+        out->is_pixel = (stype == 0) ? 1 : 0;
+        StrBuf sb = {0};
+        sb_appendf(&sb, "#include <metal_stdlib>\nusing namespace metal;\n\n");
+        if (!out->is_pixel) {
+            sb_appendf(&sb, "struct VSIn {\n");
+            for (int i = 0; i < out->num_inputs; i++) {
+                uint32_t r = out->inputs[i].reg & 31U;
+                sb_appendf(&sb, "    float4 v%u [[attribute(%u)]];\n", r, r);
+            }
+            if (out->num_inputs == 0) sb_appendf(&sb, "    float4 v0 [[attribute(0)]];\n");
+            sb_appendf(&sb, "};\nstruct VSOut {\n");
+            int has_pos = 0;
+            for (int i = 0; i < out->num_outputs; i++) {
+                uint32_t r = out->outputs[i].reg & 31U;
+                if (out->outputs[i].sys_val == 1 || strcasecmp(out->outputs[i].semantic, "SV_POSITION") == 0) {
+                    sb_appendf(&sb, "    float4 o%u [[position]];\n", r);
+                    has_pos = 1;
+                } else {
+                    char sattr[48];
+                    fmt_sem_attr(&out->outputs[i], sattr, sizeof(sattr));
+                    sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
+                }
+            }
+            if (!has_pos) sb_appendf(&sb, "    float4 _pos [[position]];\n");
+            sb_appendf(&sb, "};\nvertex VSOut vs_main(VSIn in [[stage_in]]) {\n    VSOut out = {};\n");
+            for (int i = 0; i < out->num_outputs; i++) {
+                uint32_t r = out->outputs[i].reg & 31U;
+                uint32_t src_r = (i < out->num_inputs) ? (out->inputs[i].reg & 31U) : 0;
+                sb_appendf(&sb, "    out.o%u = in.v%u;\n", r, src_r);
+            }
+            if (!has_pos) sb_appendf(&sb, "    out._pos = in.v0;\n");
+            sb_appendf(&sb, "    return out;\n}\n");
+        } else {
+            sb_appendf(&sb, "struct PSIn {\n");
+            for (int i = 0; i < out->num_inputs; i++) {
+                uint32_t r = out->inputs[i].reg & 31U;
+                if (out->inputs[i].sys_val == 1 || strcasecmp(out->inputs[i].semantic, "SV_POSITION") == 0) {
+                    sb_appendf(&sb, "    float4 v%u [[position]];\n", r);
+                } else {
+                    char sattr[48];
+                    fmt_sem_attr(&out->inputs[i], sattr, sizeof(sattr));
+                    sb_appendf(&sb, "    float4 v%u [[user(%s)]];\n", r, sattr);
+                }
+            }
+            sb_appendf(&sb, "};\nfragment float4 fs_main(PSIn in [[stage_in]]) {\n");
+            if (out->num_inputs >= 2)
+                sb_appendf(&sb, "    return in.v%u;\n}\n", out->inputs[1].reg & 31U);
+            else if (out->num_inputs == 1)
+                sb_appendf(&sb, "    return in.v%u;\n}\n", out->inputs[0].reg & 31U);
+            else
+                sb_appendf(&sb, "    return float4(1.0);\n}\n");
+        }
+        out->msl_source = sb.data;
+        return 0;
     }
     if (!shdr || shdr_sz < 8) return -2;
 

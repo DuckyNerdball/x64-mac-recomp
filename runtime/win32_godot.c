@@ -1056,10 +1056,5 @@ void rt_register_win32_godot(void) {
     REG("xinput1_4.dll!#100", w_XInputGetState); REG("xinput1_3.dll!#100", w_XInputGetState);
     REG("XInputSetState", w_XInputSetState); REG("XInputGetCapabilities", w_XInputGetCapabilities);
     REG("XInputEnable", w_gd_ret0); REG("XInputGetBatteryInformation", w_gd_ret0);
-    /* D3D12 graceful fallback so Godot 4.3+ / engines fall back to Vulkan (MoltenVK) or OpenGL */
-    REG("D3D12CreateDevice", w_gd_ret_enoif); REG("D3D12GetDebugInterface", w_gd_ret_enoif);
-    REG("D3D12SerializeRootSignature", w_gd_ret_enoif);
-    REG("D3D12SerializeVersionedRootSignature", w_gd_ret_enoif);
-    REG("D3D12CreateRootSignatureDeserializer", w_gd_ret_enoif);
     #undef REG
 }

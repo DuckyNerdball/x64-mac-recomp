@@ -1,4 +1,4 @@
-.PHONY: all build cli scan check test-unit test-smoke test-vulkan test-win64 test-d3d11 test-opengl test-v8 status regen-vk regen-gl dmg clean
+.PHONY: all build cli scan check test-unit test-smoke test-vulkan test-win64 test-d3d11 test-d3d12 test-opengl test-v8 status regen-vk regen-gl dmg clean
 
 all: build cli
 
@@ -15,7 +15,7 @@ cli: build
 scan: build
 	python3 tools/cli.py --scan
 
-check: build test-unit test-smoke test-vulkan test-win64 test-d3d11 test-opengl test-v8
+check: build test-unit test-smoke test-vulkan test-win64 test-d3d11 test-d3d12 test-opengl test-v8
 
 test-unit:
 	python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -32,6 +32,9 @@ test-win64:
 test-d3d11:
 	python3 tests/run_e2e.py d3d11
 
+test-d3d12:
+	python3 tests/run_e2e.py d3d12
+
 test-opengl:
 	python3 tests/run_e2e.py opengl
 
@@ -42,7 +45,7 @@ test-v8: build
 		runtime/win32_64.c runtime/win32_crt_extra.c runtime/win32_steam.c runtime/win32_net.c \
 		runtime/win32_gdi.c runtime/win32_audio.c runtime/win32_godot.c runtime/win32_ucrt.c runtime/win32_compat.c runtime/hostfxr_dotnet64.c \
 		runtime/cairo_pango64.c runtime/v8_jsc64.c \
-		runtime/dxbc_msl.c runtime/d3d11_metal.m \
+		runtime/dxbc_msl.c runtime/d3d11_metal.m runtime/d3d12_metal.m \
 		-L/opt/homebrew/lib -lSDL2 -Wl,-framework,Cocoa -framework Metal -framework QuartzCore \
 		-framework Foundation -framework CoreGraphics -framework CoreText -framework JavaScriptCore -lm -lpthread -ldl $(LDFLAGS) -o build/test_v8_jsc
 	./build/test_v8_jsc

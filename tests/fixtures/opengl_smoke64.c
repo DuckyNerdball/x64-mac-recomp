@@ -95,7 +95,7 @@ int main(void) {
     float m = fmaxf(sqrtf(81.0f), 4.0f);
 
     if (px[0] < 55 || px[0] > 72 || px[1] < 120 || px[1] > 136 || px[2] < 183 || px[2] > 200 ||
-        !clip_ok || d12r != 0x80004002U || (int)p != 1024 || (int)m != 9) {
+        !clip_ok || d12r != 0 || d12 == 0 || (int)p != 1024 || (int)m != 9) {
         printf("OPENGL_SMOKE64 FAIL px=(%u,%u,%u) clip=%d d12=0x%x p=%d m=%d\n",
                px[0], px[1], px[2], clip_ok, d12r, (int)p, (int)m);
         ExitProcess(3);

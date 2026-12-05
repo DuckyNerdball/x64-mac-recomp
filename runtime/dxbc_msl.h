@@ -15,6 +15,7 @@ typedef struct {
 
 typedef struct {
     int         is_pixel; /* 0 = vertex shader, 1 = pixel shader */
+    int         is_dxil;  /* 1 if container holds SM6 DXIL chunk (no SHDR/SHEX) */
     DxbcSigElem inputs[16];
     int         num_inputs;
     DxbcSigElem outputs[16];
