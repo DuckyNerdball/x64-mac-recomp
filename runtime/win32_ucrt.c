@@ -654,13 +654,16 @@ static void w_PtInRect(CPU64 *c, void *ud) {
     int32_t y = (int32_t)(c->rdx >> 32);
     c->rax = (x >= l && x < r && y >= t && y < b) ? 1 : 0;
 }
+extern void win32_get_hwnd_size(uint64_t hwnd, int *w, int *h);
 static void w_GetWindowPlacement(CPU64 *c, void *ud) {
     (void)ud;
     if (c->rdx) {
+        int w = 1280, h = 720;
+        win32_get_hwnd_size(c->rcx, &w, &h);
         memset((void *)(uintptr_t)c->rdx, 0, 44);
         W32(c->rdx + 0, 44);
         W32(c->rdx + 8, 1 /* SW_SHOWNORMAL */);
-        W32(c->rdx + 36, 1280); W32(c->rdx + 40, 720);
+        W32(c->rdx + 36, (uint32_t)w); W32(c->rdx + 40, (uint32_t)h);
     }
     c->rax = 1;
 }

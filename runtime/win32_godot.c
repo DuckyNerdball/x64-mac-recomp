@@ -736,6 +736,30 @@ static void w_timeGetDevCaps(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 
+extern void win32_clip_cursor(int clipped);
+static void w_ClipCursor(CPU64 *c, void *ud) {
+    (void)ud;
+    win32_clip_cursor(c->rcx != 0);
+    if (getenv("ELF64_IO_LOG")) {
+        if (c->rcx)
+            fprintf(stderr, "[io] ClipCursor(%d,%d,%d,%d)\n",
+                    (int)R32(c->rcx), (int)R32(c->rcx+4), (int)R32(c->rcx+8), (int)R32(c->rcx+12));
+        else
+            fprintf(stderr, "[io] ClipCursor(NULL)\n");
+    }
+    c->rax = 1;
+}
+extern uint32_t win32_get_raw_input_buffer(uint64_t pdata, uint64_t pcb_va, uint32_t hdr_sz);
+static void w_GetRawInputBuffer(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t r = win32_get_raw_input_buffer(c->rcx, c->rdx, (uint32_t)c->r8);
+    if (getenv("ELF64_IO_LOG") && c->rcx && r > 0 && r != (uint32_t)-1) {
+        int32_t lx = (int32_t)R32(c->rcx + 36), ly = (int32_t)R32(c->rcx + 40);
+        fprintf(stderr, "[io] GetRawInputBuffer -> %u first=(%d,%d)\n", r, lx, ly);
+    }
+    c->rax = r;
+}
+
 /* ---- XInput (xinput1_4 / xinput1_3 / xinput9_1_0) -> SDL2 GameController ---- */
 static SDL_GameController *g_xinput_pads[4] = {0};
 static int g_xinput_inited = 0;
@@ -973,7 +997,7 @@ void rt_register_win32_godot(void) {
     REG("GetMessageExtraInfo", w_gd_ret0); REG("GetMessageW", w_gd_ret0);
     REG("AllowSetForegroundWindow", w_gd_ret1); REG("AttachThreadInput", w_gd_ret1);
     REG("CallNextHookEx", w_gd_ret0); REG("SetWindowsHookExA", w_gd_ret0); REG("UnhookWindowsHookEx", w_gd_ret1);
-    REG("ClipCursor", w_gd_ret1); REG("CloseTouchInputHandle", w_gd_ret1);
+    REG("ClipCursor", w_ClipCursor); REG("CloseTouchInputHandle", w_gd_ret1);
     REG("CreateCaret", w_gd_ret1); REG("DestroyCaret", w_gd_ret1); REG("SetCaretPos", w_gd_ret1);
     REG("CreateIconFromResourceEx", w_gd_ret1); REG("LoadIconW", w_gd_ret1);
     REG("CreatePopupMenu", w_gd_ret1); REG("DestroyMenu", w_gd_ret1);
@@ -982,14 +1006,14 @@ void rt_register_win32_godot(void) {
     REG("SetMenuInfo", w_gd_ret1); REG("SetMenuItemInfoW", w_gd_ret1); REG("TrackPopupMenuEx", w_gd_ret0);
     REG("DialogBoxIndirectParamW", w_gd_ret0); REG("DisableProcessWindowsGhosting", w_gd_ret0);
     REG("DrawTextW", w_gd_ret0); REG("GetPointerPenInfo", w_gd_ret0); REG("GetPointerType", w_gd_ret0);
-    REG("GetRawInputBuffer", w_gd_ret0); REG("GetRawInputDeviceInfoA", w_gd_ret0); REG("GetRawInputDeviceList", w_gd_ret0);
+    REG("GetRawInputBuffer", w_GetRawInputBuffer); REG("GetRawInputDeviceInfoA", w_gd_ret0); REG("GetRawInputDeviceList", w_gd_ret0);
     REG("GetTouchInputInfo", w_gd_ret0); REG("RegisterTouchWindow", w_gd_ret1);
     REG("GetUpdateRect", w_gd_ret0); REG("GetWindowTextLengthW", w_gd_ret0); REG("GetWindowTextW", w_gd_ret0);
     REG("OpenClipboard", w_OpenClipboard); REG("CloseClipboard", w_CloseClipboard);
     REG("EmptyClipboard", w_EmptyClipboard); REG("IsClipboardFormatAvailable", w_IsClipboardFormatAvailable);
     REG("GetClipboardData", w_GetClipboardData); REG("SetClipboardData", w_SetClipboardData);
     REG("RegisterClipboardFormatA", w_gd_ret1); REG("RegisterClipboardFormatW", w_gd_ret1);
-    REG("IsProcessDPIAware", w_gd_ret1); REG("IsZoomed", w_gd_ret0); REG("KillTimer", w_gd_ret1);
+    REG("IsProcessDPIAware", w_gd_ret1); REG("IsZoomed", w_gd_ret0);
     REG("LogicalToPhysicalPointForPerMonitorDPI", w_gd_ret1); REG("PhysicalToLogicalPointForPerMonitorDPI", w_gd_ret1);
     REG("MessageBeep", w_gd_ret1); REG("PostThreadMessageW", w_gd_ret1);
     REG("RegisterDeviceNotificationW", w_gd_ret1); REG("UnregisterDeviceNotification", w_gd_ret1);

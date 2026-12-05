@@ -1324,6 +1324,8 @@ static void w_MessageBoxW(CPU64 *c, void *ud) {
 extern void win32_desktop_size(int *w, int *h);
 extern void win32_fit_window_size(SDL_Window *win, int req_w, int req_h);
 extern void win32_post_size(uint64_t hwnd, int w, int h);
+extern void win32_send_size_sync(CPU64 *c, uint64_t hwnd, int w, int h);
+extern void win32_set_raw_mouse_registered(int reg);
 
 static void w_GetSystemMetrics(CPU64 *c, void *ud) {
     (void)ud;
@@ -1564,6 +1566,9 @@ static void w_GetWindowLongPtr(CPU64 *c, void *ud) {
 }
 static void w_SetWindowLongPtr(CPU64 *c, void *ud) {
     (void)ud;
+    if (getenv("ELF64_IO_LOG"))
+        fprintf(stderr, "[io] SetWindowLongPtr hwnd=0x%llx idx=%d val=0x%llx\n",
+                (unsigned long long)c->rcx, (int)c->rdx, (unsigned long long)c->r8);
     if ((int)c->rdx == -4) { c->rax = win32_set_wndproc(c->rcx, c->r8); return; }
     if ((int)c->rdx == -16) { c->rax = win32_set_hwnd_style(c->rcx, (uint32_t)c->r8); return; }
     int s = wnd_slot(c->rcx), idx = wnd_idx((int)c->rdx);
@@ -1587,19 +1592,21 @@ static void w_GetDC(CPU64 *c, void *ud) {
 }
 static void w_SetWindowPos(CPU64 *c, void *ud) {
     (void)ud;
+    int x  = (int)c->r8;
+    int y  = (int)c->r9;
     int cx = (int)win64_arg_i(c, 4);
     int cy = (int)win64_arg_i(c, 5);
     uint32_t flags = (uint32_t)win64_arg_i(c, 6);
     SDL_Window *win = win32_hwnd_to_sdl(c->rcx);
+    if (getenv("ELF64_IO_LOG"))
+        fprintf(stderr, "[io] SetWindowPos hwnd=0x%llx (%d,%d) %dx%d flags=0x%x\n",
+                (unsigned long long)c->rcx, x, y, cx, cy, flags);
     if (win && !(flags & 0x0001U /* SWP_NOSIZE */) && cx > 64 && cy > 64 && cx <= 8192 && cy <= 8192) {
-        if (getenv("ELF64_IO_LOG"))
-            fprintf(stderr, "[io] SetWindowPos hwnd=0x%llx %dx%d flags=0x%x\n",
-                    (unsigned long long)c->rcx, cx, cy, flags);
         win32_set_hwnd_size(c->rcx, cx, cy);
         win32_fit_window_size(win, cx, cy);
         int aw = cx, ah = cy;
         win32_get_hwnd_size(c->rcx, &aw, &ah);
-        win32_post_size(c->rcx, aw, ah);
+        win32_send_size_sync(c, c->rcx, aw, ah);
     }
     if (win && !getenv("ELF64_HEADLESS")) {
         if (flags & 0x0040U /* SWP_SHOWWINDOW */) { SDL_ShowWindow(win); SDL_RaiseWindow(win); }
@@ -1609,17 +1616,19 @@ static void w_SetWindowPos(CPU64 *c, void *ud) {
 }
 static void w_MoveWindow(CPU64 *c, void *ud) {
     (void)ud;
+    int x = (int)c->rdx;
+    int y = (int)c->r8;
     int w = (int)c->r9;
     int h = (int)win64_arg_i(c, 4);
     SDL_Window *win = win32_hwnd_to_sdl(c->rcx);
+    if (getenv("ELF64_IO_LOG"))
+        fprintf(stderr, "[io] MoveWindow hwnd=0x%llx (%d,%d) %dx%d\n", (unsigned long long)c->rcx, x, y, w, h);
     if (win && w > 64 && h > 64 && w <= 8192 && h <= 8192) {
-        if (getenv("ELF64_IO_LOG"))
-            fprintf(stderr, "[io] MoveWindow hwnd=0x%llx %dx%d\n", (unsigned long long)c->rcx, w, h);
         win32_set_hwnd_size(c->rcx, w, h);
         win32_fit_window_size(win, w, h);
         int aw = w, ah = h;
         win32_get_hwnd_size(c->rcx, &aw, &ah);
-        win32_post_size(c->rcx, aw, ah);
+        win32_send_size_sync(c, c->rcx, aw, ah);
     }
     c->rax = 1;
 }
@@ -1765,6 +1774,8 @@ extern uint32_t win32_get_raw_input_data(uint64_t hraw, uint32_t cmd, uint64_t p
 
 static void w_SetCursorPos(CPU64 *c, void *ud) {
     (void)ud;
+    if (getenv("ELF64_IO_LOG"))
+        fprintf(stderr, "[io] SetCursorPos(%d,%d) rel=%d\n", (int)c->rcx, (int)c->rdx, (int)SDL_GetRelativeMouseMode());
     win32_set_mouse_xy((int)c->rcx, (int)c->rdx);
     if (!SDL_GetRelativeMouseMode() && !getenv("ELF64_HEADLESS")) {
         SDL_Window *w = win32_hwnd_to_sdl(win32_primary_hwnd());
@@ -1774,7 +1785,10 @@ static void w_SetCursorPos(CPU64 *c, void *ud) {
 }
 static void w_ShowCursor(CPU64 *c, void *ud) {
     (void)ud;
-    c->rax = (uint64_t)(int64_t)win32_show_cursor((int)c->rcx);
+    int r = win32_show_cursor((int)c->rcx);
+    if (getenv("ELF64_IO_LOG"))
+        fprintf(stderr, "[io] ShowCursor(%d) -> %d rel=%d\n", (int)c->rcx, r, (int)SDL_GetRelativeMouseMode());
+    c->rax = (uint64_t)(int64_t)r;
 }
 static uint64_t g_last_hcursor = 1;
 static void w_SetCursor(CPU64 *c, void *ud) {
@@ -1782,11 +1796,46 @@ static void w_SetCursor(CPU64 *c, void *ud) {
     uint64_t prev = g_last_hcursor;
     g_last_hcursor = c->rcx;
     win32_show_cursor(c->rcx != 0);
+    if (getenv("ELF64_IO_LOG"))
+        fprintf(stderr, "[io] SetCursor(0x%llx) rel=%d\n", (unsigned long long)c->rcx, (int)SDL_GetRelativeMouseMode());
     c->rax = prev;
 }
 static void w_GetRawInputData(CPU64 *c, void *ud) {
     (void)ud;
-    c->rax = win32_get_raw_input_data(c->rcx, (uint32_t)c->rdx, c->r8, c->r9);
+    uint32_t r = win32_get_raw_input_data(c->rcx, (uint32_t)c->rdx, c->r8, c->r9);
+    if (getenv("ELF64_IO_LOG") && c->r8 && r >= 48) {
+        int32_t lx = (int32_t)R32(c->r8 + 36), ly = (int32_t)R32(c->r8 + 40);
+        fprintf(stderr, "[io] GetRawInputData(h=0x%llx) -> %u d=(%d,%d)\n",
+                (unsigned long long)c->rcx, r, lx, ly);
+    }
+    c->rax = r;
+}
+static void w_RegisterRawInputDevices(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t n = (uint32_t)c->rdx;
+    for (uint32_t i = 0; i < n && i < 16 && c->rcx; i++) {
+        uint64_t p = c->rcx + (uint64_t)i * 16;
+        uint16_t page = R16(p), usage = R16(p + 2);
+        uint32_t flags = R32(p + 4);
+        if (page == 0x1 && usage == 0x2)
+            win32_set_raw_mouse_registered((flags & 0x1U /* RIDEV_REMOVE */) == 0);
+        if (getenv("ELF64_IO_LOG"))
+            fprintf(stderr, "[io] RegisterRawInputDevices[%u] page=0x%x usage=0x%x flags=0x%x hwnd=0x%llx\n",
+                    i, page, usage, flags, (unsigned long long)R64(p + 8));
+    }
+    c->rax = 1;
+}
+static void w_SetCapture(CPU64 *c, void *ud) {
+    (void)ud;
+    if (getenv("ELF64_IO_LOG"))
+        fprintf(stderr, "[io] SetCapture(0x%llx)\n", (unsigned long long)c->rcx);
+    c->rax = c->rcx;
+}
+static void w_ReleaseCapture(CPU64 *c, void *ud) {
+    (void)ud;
+    if (getenv("ELF64_IO_LOG"))
+        fprintf(stderr, "[io] ReleaseCapture()\n");
+    c->rax = 1;
 }
 static void w_GetKeyState(CPU64 *c, void *ud) {
     (void)ud;
@@ -2996,7 +3045,7 @@ void rt_register_win32_extra(void) {
     REG("BeginPaint", w_ret_1); REG("EndPaint", w_ret_1); REG("GetDC", w_GetDC); REG("ReleaseDC", w_ret_1);
     REG("InvalidateRect", w_ret_1); REG("IsIconic", w_ret_0); REG("IsWindowVisible", w_ret_1);
     REG("MoveWindow", w_MoveWindow); REG("SetWindowPos", w_SetWindowPos); REG("SetWindowTextA", w_SetWindowTextA);
-    REG("SetForegroundWindow", w_ret_1); REG("ShowCursor", w_ShowCursor); REG("ReleaseCapture", w_ret_1);
+    REG("SetForegroundWindow", w_ret_1); REG("ShowCursor", w_ShowCursor); REG("ReleaseCapture", w_ReleaseCapture);
     REG("LoadCursorA", w_ret_1); REG("LoadIconA", w_ret_1); REG("LoadImageA", w_ret_1);
     REG("UnregisterClassW", w_ret_1);
     REG("GetKeyState", w_GetKeyState);
@@ -3030,9 +3079,9 @@ void rt_register_win32_extra(void) {
     REG("GetForegroundWindow", w_GetForegroundWindow); REG("SetActiveWindow", w_GetForegroundWindow);
     REG("GetParent", w_ret_0); REG("WindowFromPoint", w_GetForegroundWindow);
     REG("IsWindowEnabled", w_ret_1); REG("ValidateRect", w_ret_1); REG("FlashWindow", w_ret_1);
-    REG("SetWindowTextW", w_SetWindowTextW); REG("SetCapture", w_ret_0); REG("SetCursor", w_SetCursor);
-    REG("SetTimer", w_ret_1); REG("GetMessageA", w_ret_0); REG("GetGUIThreadInfo", w_ret_0);
-    REG("SystemParametersInfoA", w_ret_0); REG("RegisterRawInputDevices", w_ret_1); REG("GetRawInputData", w_GetRawInputData);
+    REG("SetWindowTextW", w_SetWindowTextW); REG("SetCapture", w_SetCapture); REG("SetCursor", w_SetCursor);
+    REG("GetMessageA", w_ret_0); REG("GetGUIThreadInfo", w_ret_0);
+    REG("SystemParametersInfoA", w_ret_0); REG("RegisterRawInputDevices", w_RegisterRawInputDevices); REG("GetRawInputData", w_GetRawInputData);
     REG("CopyIcon", w_ret_1); REG("CreateIconIndirect", w_ret_1); REG("DestroyCursor", w_ret_1);
     REG("DestroyIcon", w_ret_1); REG("DrawIconEx", w_ret_1); REG("GetIconInfo", w_ret_0);
     REG("LoadCursorFromFileA", w_ret_1);

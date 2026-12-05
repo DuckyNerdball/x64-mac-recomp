@@ -974,12 +974,28 @@ static uint64_t     g_last_class_wndproc = 0;
 static uint64_t     g_primary_hwnd = 0x1000ULL;
 static uint8_t      g_vk_down[256];
 static int          g_mouse_x = 640, g_mouse_y = 360;
-static WinQueuedMsg g_msg_q[64];
+#define WIN32_MSG_Q_SIZE 512
+#define WIN32_MSG_Q_MASK (WIN32_MSG_Q_SIZE - 1)
+static WinQueuedMsg g_msg_q[WIN32_MSG_Q_SIZE];
 static int          g_msg_head = 0, g_msg_tail = 0;
 static int          g_sendmsg_depth = 0;
-static uint8_t      g_raw_ring[64][48];
+static uint8_t      g_raw_ring[WIN32_MSG_Q_SIZE][48];
 static uint32_t     g_raw_seq = 0;
+static uint8_t      g_raw_buf_q[WIN32_MSG_Q_SIZE][48];
+static int          g_raw_buf_head = 0, g_raw_buf_tail = 0;
+typedef struct {
+    uint64_t hwnd;
+    uint64_t id;
+    uint32_t elapse_ms;
+    uint64_t next_fire_ms;
+    uint64_t cb;
+    int      active;
+} WinTimerObj;
+static WinTimerObj  g_timers[32];
+static uint64_t     g_next_timer_id = 100;
 static int          g_cursor_count = 0;
+static int          g_cursor_clipped = 0;
+static int          g_raw_mouse_reg = 0;
 static int          g_bb_w = 0, g_bb_h = 0;
 static int          g_last_wm_size_w = 0, g_last_wm_size_h = 0;
 
@@ -1009,6 +1025,7 @@ static WinHwndObj *win32_find_hwnd_for_sdl(SDL_Window *win) {
 static int io_log_enabled(void);
 void win32_post_size(uint64_t hwnd, int w, int h);
 void win32_sync_drawable_size(uint64_t hwnd);
+static void win32_sync_drawable_size_ex(uint64_t hwnd, int post_msg);
 
 void win32_fit_window_size(SDL_Window *win, int req_w, int req_h) {
     if (!win || req_w < 64 || req_h < 64 || req_w > 8192 || req_h > 8192) return;
@@ -1026,7 +1043,7 @@ void win32_fit_window_size(SDL_Window *win, int req_w, int req_h) {
         SDL_SetWindowPosition(win, 0, 0);
         if (o) o->borderless_fs = 1;
         for (int i = 0; i < 64; i++) {
-            if (g_hwnds[i] == o) { win32_sync_drawable_size((uint64_t)(0x1000 + i)); break; }
+            if (g_hwnds[i] == o) { win32_sync_drawable_size_ex((uint64_t)(0x1000 + i), 0); break; }
         }
         return;
     }
@@ -1061,11 +1078,11 @@ void win32_fit_window_size(SDL_Window *win, int req_w, int req_h) {
         SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     }
     for (int i = 0; i < 64; i++) {
-        if (g_hwnds[i] == o) { win32_sync_drawable_size((uint64_t)(0x1000 + i)); break; }
+        if (g_hwnds[i] == o) { win32_sync_drawable_size_ex((uint64_t)(0x1000 + i), 0); break; }
     }
 }
 
-void win32_sync_drawable_size(uint64_t hwnd) {
+static void win32_sync_drawable_size_ex(uint64_t hwnd, int post_msg) {
     /* In D3D11 mode, g_bb_w/g_bb_h drives backbuffer size; skip overriding HWND size. */
     if (g_bb_w > 0 && g_bb_h > 0) return;
     if (hwnd < 0x1000 || hwnd >= 0x1000 + 64 || !g_hwnds[hwnd - 0x1000]) return;
@@ -1080,13 +1097,17 @@ void win32_sync_drawable_size(uint64_t hwnd) {
     }
     if (dw <= 0 || dh <= 0) { dw = ww; dh = wh; }
     if (io_log_enabled())
-        fprintf(stderr, "[io] sync_drawable hwnd=0x%llx win=%dx%d drawable=%dx%d\n",
-                (unsigned long long)hwnd, ww, wh, dw, dh);
+        fprintf(stderr, "[io] sync_drawable hwnd=0x%llx win=%dx%d drawable=%dx%d post=%d\n",
+                (unsigned long long)hwnd, ww, wh, dw, dh, post_msg);
     if (dw >= 64 && dh >= 64) {
         o->w = dw;
         o->h = dh;
-        win32_post_size(hwnd, dw, dh);
+        if (post_msg) win32_post_size(hwnd, dw, dh);
     }
+}
+
+void win32_sync_drawable_size(uint64_t hwnd) {
+    win32_sync_drawable_size_ex(hwnd, 1);
 }
 
 SDL_Window *win32_ensure_gl_window(uint64_t hwnd, int major, int minor, int core_profile) {
@@ -1155,8 +1176,9 @@ uint32_t win32_set_hwnd_style(uint64_t hwnd, uint32_t style) {
     o->style = style;
     o->borderless = (style & 0x00C00000U) == 0;
     if (o->sdl && !getenv("ELF64_HEADLESS")) {
-        win32_fit_window_size(o->sdl, o->w, o->h);
-        if (style & 0x10000000U /* WS_VISIBLE */) {
+        SDL_SetWindowBordered(o->sdl, o->borderless ? SDL_FALSE : SDL_TRUE);
+        if ((style & 0x10000000U /* WS_VISIBLE */) &&
+            (SDL_GetWindowFlags(o->sdl) & SDL_WINDOW_HIDDEN)) {
             SDL_ShowWindow(o->sdl);
             SDL_RaiseWindow(o->sdl);
         }
@@ -1170,6 +1192,7 @@ void win32_clear_borderless_fs(uint64_t hwnd) {
 }
 
 uint64_t win32_primary_hwnd(void);
+uint64_t win32_get_wndproc(uint64_t hwnd);
 static void msg_push(uint64_t hwnd, uint32_t wm, uint64_t wp, uint64_t lp);
 
 void win32_post_size(uint64_t hwnd, int w, int h) {
@@ -1178,6 +1201,31 @@ void win32_post_size(uint64_t hwnd, int w, int h) {
     g_last_wm_size_w = w; g_last_wm_size_h = h;
     uint64_t lp = ((uint64_t)(uint16_t)h << 16) | (uint16_t)w;
     msg_push(hwnd ? hwnd : win32_primary_hwnd(), 0x0005 /* WM_SIZE */, 0, lp);
+}
+
+/* Synchronous WM_WINDOWPOSCHANGED + WM_SIZE delivery matching Win32 MoveWindow / SetWindowPos. */
+void win32_send_size_sync(CPU64 *c, uint64_t hwnd, int w, int h) {
+    if (w < 64 || h < 64) return;
+    uint64_t h_use = hwnd ? hwnd : win32_primary_hwnd();
+    if (w == g_last_wm_size_w && h == g_last_wm_size_h) return;
+    g_last_wm_size_w = w; g_last_wm_size_h = h;
+    uint64_t lp = ((uint64_t)(uint16_t)h << 16) | (uint16_t)w;
+    uint64_t fn = win32_get_wndproc(h_use);
+    if (c && fn > 0x10000ULL && g_sendmsg_depth < 16) {
+        struct { uint64_t hwnd, after; int32_t x, y, cx, cy; uint32_t flags, pad; } wpos;
+        memset(&wpos, 0, sizeof(wpos));
+        wpos.hwnd = h_use;
+        wpos.cx = w; wpos.cy = h;
+        if (io_log_enabled())
+            fprintf(stderr, "[io] SendSizeSync hwnd=0x%llx %dx%d fn=0x%llx\n",
+                    (unsigned long long)h_use, w, h, (unsigned long long)fn);
+        g_sendmsg_depth++;
+        rt_invoke_win64(c, fn, h_use, 0x0047 /* WM_WINDOWPOSCHANGED */, 0, (uint64_t)(uintptr_t)&wpos, 0, 0);
+        rt_invoke_win64(c, fn, h_use, 0x0005 /* WM_SIZE */, 0, lp, 0, 0);
+        g_sendmsg_depth--;
+        return;
+    }
+    msg_push(h_use, 0x0005 /* WM_SIZE */, 0, lp);
 }
 
 void win32_set_hwnd_size(uint64_t hwnd, int w, int h) {
@@ -1222,12 +1270,28 @@ static void scale_sdl_mouse(Uint32 win_id, int sx, int sy, int *ox, int *oy) {
 }
 
 void win32_set_mouse_xy(int x, int y) { g_mouse_x = x; g_mouse_y = y; }
+void win32_set_raw_mouse_registered(int reg) { g_raw_mouse_reg = reg ? 1 : 0; }
+
+void win32_clip_cursor(int clipped) {
+    g_cursor_clipped = clipped ? 1 : 0;
+    if (!getenv("ELF64_HEADLESS")) {
+        SDL_Window *w = win32_hwnd_to_sdl(win32_primary_hwnd());
+        if (w) SDL_SetWindowMouseGrab(w, g_cursor_clipped ? SDL_TRUE : SDL_FALSE);
+    }
+}
 
 int win32_show_cursor(int show) {
     g_cursor_count = show ? 0 : -1;
     if (!getenv("ELF64_HEADLESS")) {
         SDL_bool want = g_cursor_count < 0 ? SDL_TRUE : SDL_FALSE;
-        if (SDL_GetRelativeMouseMode() != want) SDL_SetRelativeMouseMode(want);
+        if (SDL_GetRelativeMouseMode() != want) {
+            if (want) {
+                SDL_Window *w = win32_hwnd_to_sdl(win32_primary_hwnd());
+                if (w) SDL_RaiseWindow(w);
+            }
+            SDL_SetRelativeMouseMode(want);
+            SDL_ShowCursor(want ? SDL_DISABLE : SDL_ENABLE);
+        }
     }
     return g_cursor_count;
 }
@@ -1239,14 +1303,16 @@ uint32_t win32_get_raw_input_data(uint64_t hraw, uint32_t cmd, uint64_t pdata, u
     uint32_t cap = R32(pcb_va);
     if (cap < need) { W32(pcb_va, need); return (uint32_t)-1; }
     uint32_t idx = (uint32_t)(hraw - 0x7A0000ULL);
-    if (hraw < 0x7A0000ULL || idx >= 64U) return (uint32_t)-1;
+    if (hraw < 0x7A0000ULL || idx >= (uint32_t)WIN32_MSG_Q_SIZE) return (uint32_t)-1;
     memcpy((void *)(uintptr_t)pdata, g_raw_ring[idx], need);
     W32(pcb_va, need);
     return need;
 }
 
+static void pump_sdl_to_msgq(void);
+
 static uint64_t push_raw_mouse(int dx, int dy, uint16_t btn_flags, uint16_t btn_data) {
-    uint32_t idx = (g_raw_seq++) & 63U;
+    uint32_t idx = (g_raw_seq++) & (uint32_t)WIN32_MSG_Q_MASK;
     uint8_t *p = g_raw_ring[idx];
     memset(p, 0, 48);
     uint32_t dwType = 0, dwSize = 48;
@@ -1259,7 +1325,47 @@ static uint64_t push_raw_mouse(int dx, int dy, uint16_t btn_flags, uint16_t btn_
     int32_t lx = dx, ly = dy;
     memcpy(p + 36, &lx, 4);
     memcpy(p + 40, &ly, 4);
+    int next = (g_raw_buf_tail + 1) & WIN32_MSG_Q_MASK;
+    if (next == g_raw_buf_head) g_raw_buf_head = (g_raw_buf_head + 1) & WIN32_MSG_Q_MASK;
+    memcpy(g_raw_buf_q[g_raw_buf_tail], p, 48);
+    g_raw_buf_tail = next;
     return 0x7A0000ULL + idx;
+}
+
+uint32_t win32_get_raw_input_buffer(uint64_t pdata, uint64_t pcb_va, uint32_t hdr_sz) {
+    (void)hdr_sz;
+    pump_sdl_to_msgq();
+    if (!pcb_va) return (uint32_t)-1;
+    if (!pdata) {
+        W32(pcb_va, (g_raw_buf_head != g_raw_buf_tail) ? 48U : 0U);
+        return 0;
+    }
+    uint32_t cap = R32(pcb_va);
+    if (cap < 48U) {
+        W32(pcb_va, 48U);
+        return (uint32_t)-1;
+    }
+    uint32_t count = 0;
+    uint32_t off = 0;
+    while (g_raw_buf_head != g_raw_buf_tail && off + 48U <= cap) {
+        memcpy((void *)(uintptr_t)(pdata + off), g_raw_buf_q[g_raw_buf_head], 48U);
+        g_raw_buf_head = (g_raw_buf_head + 1) & WIN32_MSG_Q_MASK;
+        off += 48U;
+        count++;
+    }
+    /* Remove matching WM_INPUT entries from msg queue to avoid double delivery. */
+    if (count > 0 && g_msg_head != g_msg_tail) {
+        int r = g_msg_head, w = g_msg_head;
+        while (r != g_msg_tail) {
+            if (g_msg_q[r].wm != 0x00FF) {
+                if (w != r) g_msg_q[w] = g_msg_q[r];
+                w = (w + 1) & WIN32_MSG_Q_MASK;
+            }
+            r = (r + 1) & WIN32_MSG_Q_MASK;
+        }
+        g_msg_tail = w;
+    }
+    return count;
 }
 
 static int io_log_enabled(void) {
@@ -1361,8 +1467,8 @@ static void sdl_key_to_vk_vsc(SDL_Keysym ks, int *out_vk, int *out_vsc, int *out
 }
 
 static void msg_push(uint64_t hwnd, uint32_t wm, uint64_t wp, uint64_t lp) {
-    int next = (g_msg_tail + 1) & 63;
-    if (next == g_msg_head) g_msg_head = (g_msg_head + 1) & 63;
+    int next = (g_msg_tail + 1) & WIN32_MSG_Q_MASK;
+    if (next == g_msg_head) g_msg_head = (g_msg_head + 1) & WIN32_MSG_Q_MASK;
     g_msg_q[g_msg_tail] = (WinQueuedMsg){ hwnd, wm, wp, lp, g_mouse_x, g_mouse_y };
     g_msg_tail = next;
 }
@@ -1471,16 +1577,28 @@ static void w_CreateWindowExW(CPU64 *c, void *ud) {
 static void w_ShowWindow(CPU64 *c, void *ud) {
     (void)ud;
     SDL_Window *w = win32_hwnd_to_sdl(c->rcx);
-    if (w) {
-        if (c->rdx && !getenv("ELF64_HEADLESS")) {
-            SDL_ShowWindow(w);
-            SDL_RaiseWindow(w);
-            g_primary_hwnd = c->rcx;
-            msg_push(c->rcx, 0x001C /* WM_ACTIVATEAPP */, 1, 0);
-            msg_push(c->rcx, 0x0006 /* WM_ACTIVATE */, 1, 0);
-            msg_push(c->rcx, 0x0007 /* WM_SETFOCUS */, 0, 0);
-        } else if (!c->rdx) {
+    int cmd = (int)c->rdx;
+    if (io_log_enabled())
+        fprintf(stderr, "[io] ShowWindow hwnd=0x%llx cmd=%d\n", (unsigned long long)c->rcx, cmd);
+    if (w && !getenv("ELF64_HEADLESS")) {
+        if (cmd == 0) {
             SDL_HideWindow(w);
+        } else {
+            int was_hidden = (SDL_GetWindowFlags(w) & SDL_WINDOW_HIDDEN) != 0;
+            if (cmd == 3 /* SW_MAXIMIZE */) {
+                SDL_MaximizeWindow(w);
+                win32_sync_drawable_size_ex(c->rcx, 0);
+                int aw = 0, ah = 0;
+                win32_get_hwnd_size(c->rcx, &aw, &ah);
+                win32_send_size_sync(c, c->rcx, aw, ah);
+            } else if (was_hidden) {
+                SDL_ShowWindow(w);
+                SDL_RaiseWindow(w);
+                g_primary_hwnd = c->rcx;
+                msg_push(c->rcx, 0x001C /* WM_ACTIVATEAPP */, 1, 0);
+                msg_push(c->rcx, 0x0006 /* WM_ACTIVATE */, 1, 0);
+                msg_push(c->rcx, 0x0007 /* WM_SETFOCUS */, 0, 0);
+            }
         }
     }
     c->rax = 1;
@@ -1515,7 +1633,57 @@ static uint64_t mouse_mk_flags(void) {
     return f;
 }
 
+static uint64_t win32_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+}
+
+static void w_SetTimer(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t hwnd   = c->rcx ? c->rcx : win32_primary_hwnd();
+    uint64_t id     = c->rdx ? c->rdx : (g_next_timer_id++);
+    uint32_t elapse = (uint32_t)c->r8;
+    uint64_t cb     = c->r9;
+    uint64_t now    = win32_now_ms();
+    int slot = -1;
+    for (int i = 0; i < 32; i++) {
+        if (g_timers[i].active && g_timers[i].hwnd == hwnd && g_timers[i].id == id) { slot = i; break; }
+        if (slot < 0 && !g_timers[i].active) slot = i;
+    }
+    if (slot >= 0) {
+        g_timers[slot] = (WinTimerObj){ hwnd, id, elapse, now + elapse, cb, 1 };
+    }
+    if (io_log_enabled())
+        fprintf(stderr, "[io] SetTimer hwnd=0x%llx id=%llu elapse=%u\n",
+                (unsigned long long)hwnd, (unsigned long long)id, elapse);
+    c->rax = id;
+}
+
+static void w_KillTimer(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t hwnd = c->rcx ? c->rcx : win32_primary_hwnd();
+    uint64_t id   = c->rdx;
+    for (int i = 0; i < 32; i++) {
+        if (g_timers[i].active && g_timers[i].hwnd == hwnd && g_timers[i].id == id)
+            g_timers[i].active = 0;
+    }
+    c->rax = 1;
+}
+
+static void pump_timers_to_msgq(void) {
+    uint64_t now = win32_now_ms();
+    for (int i = 0; i < 32; i++) {
+        if (g_timers[i].active && now >= g_timers[i].next_fire_ms) {
+            msg_push(g_timers[i].hwnd, 0x0113 /* WM_TIMER */, g_timers[i].id, g_timers[i].cb);
+            uint32_t step = g_timers[i].elapse_ms > 0 ? g_timers[i].elapse_ms : 10U;
+            g_timers[i].next_fire_ms = now + step;
+        }
+    }
+}
+
 static void pump_sdl_to_msgq(void) {
+    pump_timers_to_msgq();
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_QUIT) {
@@ -1523,18 +1691,23 @@ static void pump_sdl_to_msgq(void) {
             msg_push(win32_primary_hwnd(), 0x0012 /* WM_QUIT */, 0, 0);
         } else if (ev.type == SDL_MOUSEMOTION) {
             uint64_t h = hwnd_for_sdl_id(ev.motion.windowID);
-            if (SDL_GetRelativeMouseMode()) {
+            int rel = SDL_GetRelativeMouseMode() ? 1 : 0;
+            if (rel) {
                 g_mouse_x += ev.motion.xrel;
                 g_mouse_y += ev.motion.yrel;
             } else {
                 scale_sdl_mouse(ev.motion.windowID, ev.motion.x, ev.motion.y, &g_mouse_x, &g_mouse_y);
             }
             if (ev.motion.xrel || ev.motion.yrel) {
+                if (io_log_enabled() && rel)
+                    fprintf(stderr, "[io] sdl_motion rel=1 d=(%d,%d)\n", ev.motion.xrel, ev.motion.yrel);
                 uint64_t hraw = push_raw_mouse(ev.motion.xrel, ev.motion.yrel, 0, 0);
                 msg_push(h, 0x00FF /* WM_INPUT */, 0, hraw);
             }
-            uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
-            msg_push(h, 0x0200 /* WM_MOUSEMOVE */, mouse_mk_flags(), lp);
+            if (!rel || !g_raw_mouse_reg) {
+                uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
+                msg_push(h, 0x0200 /* WM_MOUSEMOVE */, mouse_mk_flags(), lp);
+            }
         } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
             uint64_t h = hwnd_for_sdl_id(ev.button.windowID);
             int dn = (ev.type == SDL_MOUSEBUTTONDOWN);
@@ -1578,12 +1751,18 @@ static void pump_sdl_to_msgq(void) {
         } else if (ev.type == SDL_WINDOWEVENT) {
             uint64_t h = hwnd_for_sdl_id(ev.window.windowID);
             if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+                if (g_cursor_count < 0 && !getenv("ELF64_HEADLESS")) {
+                    SDL_SetRelativeMouseMode(SDL_TRUE);
+                    SDL_ShowCursor(SDL_DISABLE);
+                }
                 msg_push(h, 0x001C /* WM_ACTIVATEAPP */, 1, 0);
                 msg_push(h, 0x0006 /* WM_ACTIVATE */, 1, 0);
                 msg_push(h, 0x0007 /* WM_SETFOCUS */, 0, 0);
             } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
                 SDL_SetRelativeMouseMode(SDL_FALSE);
+                SDL_ShowCursor(SDL_ENABLE);
                 msg_push(h, 0x001C /* WM_ACTIVATEAPP */, 0, 0);
+                msg_push(h, 0x0006 /* WM_ACTIVATE */, 0, 0);
                 msg_push(h, 0x0008 /* WM_KILLFOCUS */, 0, 0);
             } else if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
                        ev.window.event == SDL_WINDOWEVENT_RESIZED) {
@@ -1598,19 +1777,45 @@ static void w_PeekMessageA(CPU64 *c, void *ud) {
     win32_poll_audio_callbacks(c);
     pump_sdl_to_msgq();
     uint64_t msg_va = c->rcx;
+    uint32_t fmin   = (uint32_t)c->r8;
+    uint32_t fmax   = (uint32_t)c->r9;
     uint32_t remove = (uint32_t)win64_arg_i(c, 4);
     if (g_msg_head != g_msg_tail && msg_va) {
-        WinQueuedMsg m = g_msg_q[g_msg_head];
-        if (remove & 1U) g_msg_head = (g_msg_head + 1) & 63;
-        memset((void *)(uintptr_t)msg_va, 0, 48);
-        W64(msg_va + 0, m.hwnd);
-        W32(msg_va + 8, m.wm);
-        W64(msg_va + 16, m.wp);
-        W64(msg_va + 24, m.lp);
-        W32(msg_va + 36, (uint32_t)m.mx);
-        W32(msg_va + 40, (uint32_t)m.my);
-        c->rax = 1;
-        return;
+        int cur = g_msg_head;
+        int found = -1;
+        while (cur != g_msg_tail) {
+            uint32_t wm = g_msg_q[cur].wm;
+            if ((fmin == 0 && fmax == 0) || (wm >= fmin && wm <= fmax)) {
+                found = cur;
+                break;
+            }
+            cur = (cur + 1) & WIN32_MSG_Q_MASK;
+        }
+        if (found >= 0) {
+            WinQueuedMsg m = g_msg_q[found];
+            if (remove & 1U) {
+                if (found == g_msg_head) {
+                    g_msg_head = (g_msg_head + 1) & WIN32_MSG_Q_MASK;
+                } else {
+                    int p = found;
+                    while (p != g_msg_head) {
+                        int prev = (p - 1) & WIN32_MSG_Q_MASK;
+                        g_msg_q[p] = g_msg_q[prev];
+                        p = prev;
+                    }
+                    g_msg_head = (g_msg_head + 1) & WIN32_MSG_Q_MASK;
+                }
+            }
+            memset((void *)(uintptr_t)msg_va, 0, 48);
+            W64(msg_va + 0, m.hwnd);
+            W32(msg_va + 8, m.wm);
+            W64(msg_va + 16, m.wp);
+            W64(msg_va + 24, m.lp);
+            W32(msg_va + 36, (uint32_t)m.mx);
+            W32(msg_va + 40, (uint32_t)m.my);
+            c->rax = 1;
+            return;
+        }
     }
     c->rax = 0;
 }
@@ -1626,8 +1831,8 @@ static void w_DispatchMessageA(CPU64 *c, void *ud) {
     uint64_t fn   = win32_get_wndproc(hwnd);
     if (fn && wm && wm != 0x0012) {
         if (io_log_enabled() && wm != 0x0200 && wm != 0x00FF)
-            fprintf(stderr, "[io] Dispatch hwnd=0x%llx wm=0x%x fn=0x%llx\n",
-                    (unsigned long long)hwnd, wm, (unsigned long long)fn);
+            fprintf(stderr, "[io] Dispatch hwnd=0x%llx wm=0x%x wp=0x%llx lp=0x%llx fn=0x%llx\n",
+                    (unsigned long long)hwnd, wm, (unsigned long long)wp, (unsigned long long)lp, (unsigned long long)fn);
         c->rax = rt_invoke_win64(c, fn, hwnd, (uint64_t)wm, wp, lp, 0, 0);
         return;
     }
@@ -1716,5 +1921,6 @@ void rt_register_win32_64(void) {
     REG("DefWindowProcW", w_DefWindowProcA);
     REG("CallWindowProcA", w_CallWindowProc); REG("CallWindowProcW", w_CallWindowProc);
     REG("SendMessageA", w_SendMessage); REG("SendMessageW", w_SendMessage);
+    REG("SetTimer", w_SetTimer); REG("KillTimer", w_KillTimer);
     #undef REG
 }
