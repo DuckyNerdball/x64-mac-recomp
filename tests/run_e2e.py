@@ -200,6 +200,44 @@ def test_d3d11_smoke64(tmp: str) -> None:
     assert "D3D11_SMOKE64 PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
 
 
+def test_opengl_smoke64(tmp: str) -> None:
+    lld_link = find_lld_link()
+    k32_lib = make_import_lib(tmp, "kernel32.dll", ["ExitProcess"])
+    u32_lib = make_import_lib(tmp, "user32.dll", [
+        "CreateWindowExA", "GetDC", "OpenClipboard", "EmptyClipboard",
+        "SetClipboardData", "GetClipboardData", "CloseClipboard",
+    ])
+    gdi_lib = make_import_lib(tmp, "gdi32.dll", ["ChoosePixelFormat", "SetPixelFormat", "SwapBuffers"])
+    gl_lib = make_import_lib(tmp, "opengl32.dll", [
+        "wglCreateContext", "wglMakeCurrent", "wglDeleteContext", "wglGetProcAddress",
+        "glClearColor", "glClear", "glFinish", "glReadPixels", "glGetString",
+    ])
+    xi_lib = make_import_lib(tmp, "xinput1_4.dll", ["XInputGetState"])
+    d12_lib = make_import_lib(tmp, "d3d12.dll", ["D3D12CreateDevice"])
+    ucrt_lib = make_import_lib(tmp, "ucrtbase.dll", ["pow", "sqrtf", "fmaxf", "printf", "puts"])
+
+    exe_o = os.path.join(tmp, "opengl_smoke64.obj")
+    exe_p = os.path.join(tmp, "opengl_smoke64.exe")
+
+    compile_win64_obj(os.path.join(FIX_DIR, "opengl_smoke64.c"), exe_o)
+    subprocess.check_call([
+        lld_link, "/entry:main", "/subsystem:console",
+        exe_o, k32_lib, u32_lib, gdi_lib, gl_lib, xi_lib, d12_lib, ucrt_lib, f"/out:{exe_p}",
+    ])
+
+    work = os.path.join(tmp, "build_opengl_smoke64")
+    out_bin = os.path.join(tmp, "opengl_smoke64_arm64")
+    build64.build_elf64([exe_p], work, out_bin, shards=4, strict=True)
+
+    env = dict(os.environ, ELF64_HEADLESS="1")
+    res = subprocess.run([out_bin], env=env, capture_output=True, text=True, check=False)
+    print(res.stdout, end="")
+    if res.stderr:
+        print(res.stderr, end="", file=sys.stderr)
+    assert res.returncode == 0, f"opengl_smoke64 exited with {res.returncode}"
+    assert "OPENGL_SMOKE64 PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
+
+
 def main() -> int:
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     with tempfile.TemporaryDirectory(prefix="elf64_recomp_e2e_") as tmp:
@@ -211,6 +249,8 @@ def main() -> int:
             test_win_smoke64(tmp)
         if which in ("all", "d3d11"):
             test_d3d11_smoke64(tmp)
+        if which in ("all", "opengl"):
+            test_opengl_smoke64(tmp)
     print("E2E OK")
     return 0
 
