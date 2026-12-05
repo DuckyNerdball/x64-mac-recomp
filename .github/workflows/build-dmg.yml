@@ -1,0 +1,77 @@
+name: Build macOS DMG (Cross-OS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: "Direct URL to a Windows x64 .exe or .zip/.tar.gz game archive (Godot or Win64)"
+        required: true
+        type: string
+      exe_relpath:
+        description: "Relative path to the .exe (or Linux ELF64) inside the archive (leave empty for auto-detect)"
+        required: false
+        default: ""
+        type: string
+      app_name:
+        description: "Optional macOS display name for the .app and .dmg"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  build-dmg:
+    runs-on: macos-15
+    steps:
+      - name: Checkout x64-mac-recomp
+        uses: actions/checkout@v4
+
+      - name: Install Apple Silicon runtime dependencies
+        run: |
+          brew install sdl2 molten-vk dotnet@9
+          python3 -m pip install --upgrade capstone
+
+      - name: Download & extract target game
+        env:
+          ARCHIVE_URL: ${{ inputs.archive_url }}
+          EXE_RELPATH: ${{ inputs.exe_relpath }}
+        run: |
+          mkdir -p /tmp/target_game
+          curl -fL "$ARCHIVE_URL" -o /tmp/target_download
+          if file /tmp/target_download | grep -qi "Zip archive"; then
+            unzip -q /tmp/target_download -d /tmp/target_game
+          elif file /tmp/target_download | grep -qiE "gzip|tar|xz"; then
+            tar -xf /tmp/target_download -C /tmp/target_game
+          else
+            mv /tmp/target_download /tmp/target_game/game.exe
+          fi
+          if [ -n "$EXE_RELPATH" ]; then
+            TARGET="/tmp/target_game/$EXE_RELPATH"
+          else
+            TARGET=$(python3 -c '
+          import sys; sys.path.insert(0, "tools"); import cli
+          cands = cli.scan_candidates(["/tmp/target_game"], max_depth=4)
+          assert cands, "No compatible x86_64 executable found in archive"
+          print(cands[0].plan.exe_path)
+          ')
+          fi
+          echo "TARGET_EXE=$TARGET" >> "$GITHUB_ENV"
+
+      - name: Recompile and build standalone macOS .dmg
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+        run: |
+          mkdir -p dist
+          export DOTNET_ROOT="/opt/homebrew/opt/dotnet@9/libexec"
+          ARGS=("$TARGET_EXE" --dmg "dist/output.dmg")
+          if [ -n "$APP_NAME" ]; then
+            ARGS+=(--name "$APP_NAME")
+          fi
+          python3 tools/recomp_exe.py "${ARGS[@]}"
+          ls -lh dist/
+
+      - name: Upload macOS .dmg artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+          retention-days: 14

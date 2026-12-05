@@ -1,6 +1,21 @@
-.PHONY: check test-unit test-smoke test-vulkan test-win64 test-d3d11 test-v8 status regen-vk clean
+.PHONY: all build cli scan check test-unit test-smoke test-vulkan test-win64 test-d3d11 test-opengl test-v8 status regen-vk regen-gl dmg clean
 
-check: test-unit test-smoke test-vulkan test-win64 test-d3d11 test-v8
+all: build cli
+
+build:
+	@if [ "$$(uname -s)" = "Darwin" ]; then \
+		test -f runtime/vulkan64_gen.inc || python3 tools/gen_vulkan64.py -o runtime/vulkan64_gen.inc; \
+		test -f runtime/opengl64_gen.inc || python3 tools/gen_opengl64.py -o runtime/opengl64_gen.inc; \
+	fi
+	@echo "x64-mac-recomp ready (Vulkan + OpenGL + D3D11 + Godot 3/4 + Win64/ELF64 runtime)."
+
+cli: build
+	python3 tools/cli.py
+
+scan: build
+	python3 tools/cli.py --scan
+
+check: test-unit test-smoke test-vulkan test-win64 test-d3d11 test-opengl test-v8
 
 test-unit:
 	python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -17,12 +32,16 @@ test-win64:
 test-d3d11:
 	python3 tests/run_e2e.py d3d11
 
+test-opengl:
+	python3 tests/run_e2e.py opengl
+
 test-v8:
 	mkdir -p build
 	clang -O1 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -Wno-unused-variable $(CFLAGS) -Iruntime -I/opt/homebrew/include -I/opt/homebrew/include/SDL2 \
-		tests/test_v8_jsc.c runtime/runtime64.c runtime/libc64.c runtime/sdl2_64.c runtime/vulkan64.c \
+		tests/test_v8_jsc.c runtime/runtime64.c runtime/libc64.c runtime/sdl2_64.c runtime/vulkan64.c runtime/opengl64.c \
 		runtime/win32_64.c runtime/win32_crt_extra.c runtime/win32_steam.c runtime/win32_net.c \
-		runtime/win32_gdi.c runtime/win32_audio.c runtime/cairo_pango64.c runtime/v8_jsc64.c \
+		runtime/win32_gdi.c runtime/win32_audio.c runtime/win32_godot.c runtime/win32_ucrt.c runtime/hostfxr_dotnet64.c \
+		runtime/cairo_pango64.c runtime/v8_jsc64.c \
 		runtime/dxbc_msl.c runtime/d3d11_metal.m \
 		-L/opt/homebrew/lib -lSDL2 -Wl,-framework,Cocoa -framework Metal -framework QuartzCore \
 		-framework Foundation -framework CoreGraphics -framework CoreText -framework JavaScriptCore -lm -lpthread -ldl $(LDFLAGS) -o build/test_v8_jsc
@@ -33,6 +52,13 @@ status:
 
 regen-vk:
 	python3 tools/gen_vulkan64.py -o runtime/vulkan64_gen.inc
+
+regen-gl:
+	python3 tools/gen_opengl64.py -o runtime/opengl64_gen.inc
+
+dmg:
+	@test -n "$(EXE)" || (echo "Usage: make dmg EXE=/path/to/Game.exe [DMG=out.dmg] [APP=/Applications/Game.app]" && exit 1)
+	python3 tools/recomp_exe.py "$(EXE)" $(if $(DMG),--dmg "$(DMG)") $(if $(APP),--app "$(APP)")
 
 clean:
 	rm -rf build

@@ -43,16 +43,28 @@ int main(int argc, char **argv) {
     *slash = '\0';
 
     char game[PATH_MAX], img[PATH_MAX], fw[PATH_MAX], fc[PATH_MAX];
+    char dn_dir[PATH_MAX], dn_rt[PATH_MAX], dyld_fb[PATH_MAX * 2];
     snprintf(game, sizeof(game), "%s/Resources/game", contents);
     snprintf(img,  sizeof(img),  "%s/Resources/img", contents);
     snprintf(fw,   sizeof(fw),   "%s/Frameworks", contents);
     snprintf(fc,   sizeof(fc),   "%s/Resources/fonts.conf", contents);
+    snprintf(dn_dir, sizeof(dn_dir), "%s/Resources/dotnet", contents);
+    snprintf(dn_rt,  sizeof(dn_rt),  "%s/Resources/dotnet_runtime", contents);
 
     setenv("ELF64_WIN_ROOT", game, 1);
     setenv("ELF64_IMG_DIR", img, 1);
     setenv("ELF64_LIB_DIR", fw, 1);
     setenv("FONTCONFIG_FILE", fc, 1);
-    setenv("DYLD_FALLBACK_LIBRARY_PATH", fw, 1);
+    if (access(dn_dir, R_OK) == 0) {
+        setenv("ELF64_DOTNET_DIR", dn_dir, 1);
+        snprintf(dyld_fb, sizeof(dyld_fb), "%s:%s", dn_dir, fw);
+        setenv("DYLD_FALLBACK_LIBRARY_PATH", dyld_fb, 1);
+    } else {
+        setenv("DYLD_FALLBACK_LIBRARY_PATH", fw, 1);
+    }
+    if (access(dn_rt, R_OK) == 0) {
+        setenv("DOTNET_ROOT", dn_rt, 1);
+    }
 
     if (chdir(game) != 0) {
         perror("chdir");
@@ -243,6 +255,9 @@ def package_app(
     default_cfg_rel: str = "",
     skip_rel: Iterable[str] = (),
     default_args: Iterable[str] = (),
+    dotnet_dir: str | None = None,
+    dotnet_runtime: str | None = None,
+    dmg_path: str | None = None,
 ) -> str:
     app_path = os.path.abspath(app_path)
     contents = os.path.join(app_path, "Contents")
@@ -332,9 +347,40 @@ def package_app(
     # Sign bundle metadata before cloning multi-GB game assets so ad-hoc signing completes in <1s.
     subprocess.check_call(["codesign", "--force", "--sign", "-", app_path], stderr=subprocess.DEVNULL)
 
+    n_dotnet = 0
+    if dotnet_dir and os.path.isdir(dotnet_dir):
+        dn_dst = os.path.join(resources, "dotnet")
+        n_dotnet += clone_tree_deref(dotnet_dir, dn_dst, set())
+    if dotnet_runtime and os.path.isdir(dotnet_runtime):
+        rt_dst = os.path.join(resources, "dotnet_runtime")
+        for sub in ("host", os.path.join("shared", "Microsoft.NETCore.App")):
+            sp = os.path.join(dotnet_runtime, sub)
+            if os.path.isdir(sp):
+                n_dotnet += clone_tree_deref(sp, os.path.join(rt_dst, sub), set())
+
     n_game = clone_tree_deref(game_root, game_dir, {os.path.normpath(p) for p in skip_rel})
 
-    print(f"package_macos_app: built {app_path} ({n_img} .img, {n_game} game files, {n_libs} dylibs)")
+    print(
+        f"package_macos_app: built {app_path} "
+        f"({n_img} .img, {n_game} game files, {n_libs} dylibs, {n_dotnet} dotnet files)"
+    )
+
+    if dmg_path:
+        dmg_path = os.path.abspath(dmg_path)
+        os.makedirs(os.path.dirname(dmg_path), exist_ok=True)
+        if os.path.exists(dmg_path):
+            os.unlink(dmg_path)
+        with tempfile.TemporaryDirectory(prefix="elf64_dmg_") as stage:
+            app_name = os.path.basename(app_path)
+            subprocess.check_call(["cp", "-cR", app_path, os.path.join(stage, app_name)])
+            os.symlink("/Applications", os.path.join(stage, "Applications"))
+            subprocess.check_call([
+                "hdiutil", "create", "-volname", name,
+                "-srcfolder", stage, "-ov", "-format", "UDZO",
+                "-imagekey", "zlib-level=6", dmg_path,
+            ])
+        print(f"package_macos_app: built DMG -> {dmg_path} ({os.path.getsize(dmg_path) // (1024 * 1024)} MiB)")
+
     return app_path
 
 
@@ -350,12 +396,16 @@ def main() -> int:
     ap.add_argument("--default-cfg-rel", default="", help="Relative video config path (adds -windowed 1280x720 if absent)")
     ap.add_argument("--skip", action="append", default=[], help="Relative paths inside game-root to omit")
     ap.add_argument("--arg", action="append", default=[], help="Default argument passed to the binary (repeatable)")
+    ap.add_argument("--dotnet-dir", default=None, help="Directory of ARM64 managed assemblies + runtimeconfig")
+    ap.add_argument("--dotnet-runtime", default=None, help="ARM64 DOTNET_ROOT (bundles host/ + shared/Microsoft.NETCore.App)")
+    ap.add_argument("--dmg", default=None, help="Optional output compressed .dmg path")
     args = ap.parse_args()
     package_app(
         args.app, args.binary, args.prep_dir, args.game_root,
         name=args.name, bundle_id=args.bundle_id, icon=args.icon,
         default_cfg_rel=args.default_cfg_rel, skip_rel=args.skip,
-        default_args=args.arg,
+        default_args=args.arg, dotnet_dir=args.dotnet_dir,
+        dotnet_runtime=args.dotnet_runtime, dmg_path=args.dmg,
     )
     return 0
 

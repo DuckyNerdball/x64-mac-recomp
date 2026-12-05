@@ -10,10 +10,14 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
 
 import audit_pe64  # noqa: E402
+import cli as recomp_cli  # noqa: E402
+import gen_opengl64  # noqa: E402
 import gen_status  # noqa: E402
 import gen_vulkan64  # noqa: E402
 import lift64  # noqa: E402
 import peprep64  # noqa: E402
+import recomp_exe  # noqa: E402
+import struct  # noqa: E402
 import subprocess  # noqa: E402
 
 
@@ -176,6 +180,43 @@ class TestLift64(unittest.TestCase):
         self.assertIn("f_add(c, c->rax, 0x1ULL, 64)", code)
         self.assertIn("f_adc(c, c->rdx, 0x0ULL, 64)", code)
 
+    def test_godot4_insns_and_atomics(self):
+        for txt, needle in (
+            ("xchg dword ptr [r10], ecx", "__atomic_exchange_n"),
+            ("mfence", "__atomic_thread_fence"),
+            ("cpuid", "0x00980201"),
+            ("vcvtph2ps xmm0, xmm1", "rt_f16_to_f32"),
+            ("vcvtps2ph xmm0, xmm1, 0x0", "rt_f32_to_f16"),
+            ("shrx eax, ecx, edx", ">>"),
+            ("bzhi rax, rcx, rdx", "SET64"),
+            ("andn eax, ecx, edx", "~"),
+            ("movsldup xmm0, xmm1", "xmm[0]"),
+            ("blendps xmm0, xmm1, 0x5", "xmm[0]"),
+            ("phminposuw xmm0, xmm1", "xmm[0]"),
+            ("fpatan", "atan2"),
+            ("fsincos", "sin("),
+        ):
+            pfx, mnem, ops = lift64.parse_insn_text(txt)
+            ins = lift64.Insn(0x1000, 4, txt, pfx, mnem, ops)
+            unimpl = []
+            code = lift64.lift_insn(ins, {0x1000}, False, unimpl)
+            self.assertEqual(unimpl, [], f"failed on {txt}")
+            self.assertIn(needle, code, f"missing {needle} for {txt}")
+        # Verify stack-local [rsp] ops use RS/WS and known direct calls emit fn_...(c).
+        insns = [
+            lift64.Insn(0x1000, 4, "mov eax, dword ptr [rsp + 0x10]", "", "mov", ["eax", "dword ptr [rsp + 0x10]"]),
+            lift64.Insn(0x1004, 4, "mov dword ptr [rsp + 0x18], eax", "", "mov", ["dword ptr [rsp + 0x18]", "eax"]),
+            lift64.Insn(0x1008, 5, "call 0x2000", "", "call", ["0x2000"]),
+            lift64.Insn(0x100d, 5, "jmp 0x2010", "", "jmp", ["0x2010"]),
+        ]
+        unimpl = []
+        code = lift64.emit_function_c(lift64.LiftedFunc(0x1000, "opt", insns), unimpl, direct_addrs={0x2000, 0x2010})
+        self.assertEqual(unimpl, [])
+        self.assertIn("RS32(", code)
+        self.assertIn("WS32(", code)
+        self.assertIn("fn_2000(c);", code)
+        self.assertIn("fn_2010(c); return;", code)
+
 
 class TestGenVulkan64(unittest.TestCase):
     def test_vk_xml_parses_core_commands(self):
@@ -273,6 +314,100 @@ class TestPackageMacOSApp(unittest.TestCase):
             with open(out_f, "rb") as rf:
                 self.assertEqual(rf.read(), b"DATA")
             self.assertFalse(os.path.exists(os.path.join(dst, "cfg", "video.txt")))
+
+
+class TestGenOpenGL64(unittest.TestCase):
+    def test_generate_opengl_shims(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "gl.inc")
+            n = gen_opengl64.generate(out)
+            self.assertGreaterEqual(n, 800)
+            with open(out) as f:
+                txt = f.read()
+            self.assertIn("sh_glClearColor(", txt)
+            self.assertIn("win64_arg_f(c, 0)", txt)
+            self.assertIn("sh_glReadPixels(", txt)
+            self.assertIn("g_gl_gen_shims[]", txt)
+
+
+class TestRecompExe(unittest.TestCase):
+    @staticmethod
+    def _make_fake_pe64(managed: bool = False, is_dll: bool = False) -> bytes:
+        buf = bytearray(512)
+        buf[0:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, 0x80)
+        buf[0x80:0x84] = b"PE\x00\x00"
+        chars = 0x2000 if is_dll else 0x0002
+        struct.pack_into("<HHIIIHH", buf, 0x84, 0x8664, 0, 0, 0, 0, 240, chars)
+        opt = 0x80 + 24
+        struct.pack_into("<H", buf, opt, 0x20B)
+        struct.pack_into("<I", buf, opt + 56, 0x4000)
+        struct.pack_into("<I", buf, opt + 108, 16)
+        if managed:
+            struct.pack_into("<II", buf, opt + 112 + 14 * 8, 0x2000, 0x48)
+        return bytes(buf)
+
+    def test_embedded_godot_pck_and_staging(self):
+        with tempfile.TemporaryDirectory() as d:
+            exe = os.path.join(d, "My_Game.x86_64.exe")
+            pck_payload = b"GDPC" + b"\x02\x00\x00\x00" + b"GODOT_TEST_PCK_DATA" * 4
+            with open(exe, "wb") as f:
+                f.write(self._make_fake_pe64())
+                f.write(pck_payload)
+                f.write(struct.pack("<Q", len(pck_payload)))
+                f.write(b"GDPC")
+            # Add a host-shimmed DLL (skipped), a managed DLL (skipped), and a native GDExtension DLL (kept).
+            with open(os.path.join(d, "steam_api64.dll"), "wb") as f:
+                f.write(self._make_fake_pe64(is_dll=True))
+            with open(os.path.join(d, "ManagedMod.dll"), "wb") as f:
+                f.write(self._make_fake_pe64(managed=True, is_dll=True))
+            with open(os.path.join(d, "libmyext.windows.dll"), "wb") as f:
+                f.write(self._make_fake_pe64(is_dll=True))
+
+            plan = recomp_exe.analyze_exe(exe)
+            self.assertTrue(plan.is_godot)
+            self.assertEqual(plan.display_name, "My Game")
+            self.assertEqual(plan.embedded_pck_size, len(pck_payload))
+            self.assertTrue(plan.needs_steam_dylib)
+            self.assertEqual([os.path.basename(p) for p in plan.guest_dlls], ["libmyext.windows.dll"])
+
+            work = os.path.join(d, "work")
+            stage = recomp_exe.stage_game_dir(plan, work)
+            extracted = os.path.join(stage, "My_Game.x86_64.pck")
+            self.assertTrue(os.path.isfile(extracted))
+            with open(extracted, "rb") as rf:
+                self.assertEqual(rf.read(), pck_payload)
+            # Placeholder exe is 0 bytes so .dmg does not ship duplicate Windows binary.
+            self.assertEqual(os.path.getsize(os.path.join(stage, "My_Game.x86_64.exe")), 0)
+
+    def test_patch_il_machine_to_arm64(self):
+        with tempfile.TemporaryDirectory() as d:
+            dll = os.path.join(d, "Steamworks.NET.dll")
+            with open(dll, "wb") as f:
+                f.write(self._make_fake_pe64(managed=True, is_dll=True))
+            self.assertTrue(recomp_exe.patch_il_machine_to_arm64(dll))
+            info = recomp_exe.inspect_pe(dll)
+            self.assertEqual(info.machine, recomp_exe.IMAGE_FILE_MACHINE_ARM64)
+
+
+class TestCli(unittest.TestCase):
+    def test_parse_path_and_discover_filters(self):
+        self.assertEqual(
+            recomp_cli.parse_user_path(r"/tmp/My\ Game/Level\ Up.exe"),
+            "/tmp/My Game/Level Up.exe",
+        )
+        self.assertEqual(
+            recomp_cli.parse_user_path("'/tmp/My Game/app.exe'"),
+            "/tmp/My Game/app.exe",
+        )
+        with tempfile.TemporaryDirectory() as d:
+            good = os.path.join(d, "CoolGame.exe")
+            bad1 = os.path.join(d, "unins000.exe")
+            bad2 = os.path.join(d, "SteamSetup.exe")
+            for p in (good, bad1, bad2):
+                open(p, "wb").close()
+            found = recomp_cli.discover_exes([d], max_depth=2)
+            self.assertEqual(found, [good])
 
 
 if __name__ == "__main__":
