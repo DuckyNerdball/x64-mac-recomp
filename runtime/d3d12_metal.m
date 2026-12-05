@@ -11,6 +11,7 @@
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1347,9 +1348,10 @@ typedef void  (*FnIRObjectDestroy)(void *);
 typedef void *(*FnIRCompilerAllocCompileAndLink)(void *, const char *, void *, void **);
 typedef void *(*FnIRMetalLibBinaryCreate)(void);
 typedef void  (*FnIRMetalLibBinaryDestroy)(void *);
-typedef int   (*FnIRObjectGetMetalLibBinary)(void *, int, void *);
+typedef bool  (*FnIRObjectGetMetalLibBinary)(void *, int, void *);
 typedef size_t (*FnIRMetalLibGetBytecodeSize)(void *);
 typedef size_t (*FnIRMetalLibGetBytecode)(void *, uint8_t *);
+typedef void  (*FnIRErrorDestroy)(void *);
 
 static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void *bc, size_t len, int stage) {
     static int probed = 0;
@@ -1364,6 +1366,7 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
     static FnIRObjectGetMetalLibBinary f_gm = NULL;
     static FnIRMetalLibGetBytecodeSize f_gs = NULL;
     static FnIRMetalLibGetBytecode f_gb = NULL;
+    static FnIRErrorDestroy f_ed = NULL;
     if (!probed) {
         probed = 1;
         const char *paths[] = {
@@ -1386,16 +1389,18 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
             f_gm = (FnIRObjectGetMetalLibBinary)dlsym(libh, "IRObjectGetMetalLibBinary");
             f_gs = (FnIRMetalLibGetBytecodeSize)dlsym(libh, "IRMetalLibGetBytecodeSize");
             f_gb = (FnIRMetalLibGetBytecode)dlsym(libh, "IRMetalLibGetBytecode");
+            f_ed = (FnIRErrorDestroy)dlsym(libh, "IRErrorDestroy");
         }
     }
     if (!f_cc || !f_oc || !f_cl || !f_mc || !f_gm || !f_gs || !f_gb) return nil;
-    /* IRShaderStage: 1=Vertex, 2=Fragment, 5=Compute */
-    int ir_stage = (stage == 2) ? 5 : (stage == 1 ? 2 : 1);
+    /* IRShaderStage: 1=Vertex, 2=Fragment, 8=Compute */
+    int ir_stage = (stage == 2) ? 8 : (stage == 1 ? 2 : 1);
     void *comp = f_cc();
     void *dxobj = f_oc((const uint8_t *)bc, len, 0);
     if (!comp || !dxobj) { if (dxobj) f_od(dxobj); if (comp) f_cd(comp); return nil; }
     void *err = NULL;
     void *out_obj = f_cl(comp, NULL, dxobj, &err);
+    if (err && f_ed) f_ed(err);
     id<MTLFunction> fn = nil;
     if (out_obj) {
         void *mlb = f_mc();
