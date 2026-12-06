@@ -533,6 +533,87 @@ int main(void) {
         free(dt.msl_source);
     }
 
+    /* SM6 DXIL control-flow test (CMP2 + conditional BR + PHI across 3 basic blocks) */
+    {
+        uint8_t bc[512]; memset(bc, 0, sizeof(bc));
+        size_t bpos = 0;
+        #define PB(val, nb) do { uint64_t _v=(val); for (unsigned _i=0; _i<(nb); _i++) { if ((_v>>_i)&1U) bc[bpos>>3] |= (uint8_t)(1U<<(bpos&7)); bpos++; } } while(0)
+        #define PVBR(val, w) do { uint64_t _v=(val), _m=(1ULL<<((w)-1))-1ULL; do { uint64_t _c=_v&_m; _v>>=((w)-1); if (_v) _c|=(1ULL<<((w)-1)); PB(_c, w); } while(_v); } while(0)
+        #define PALIGN32() do { while (bpos & 31) bpos++; } while(0)
+        bc[0]='B'; bc[1]='C'; bc[2]=0xC0; bc[3]=0xDE; bpos = 32;
+        PB(1, 2); PVBR(8, 8); PVBR(2, 4); PALIGN32();
+        size_t mod_len_pos = bpos; PB(0, 32);
+        PB(1, 2); PVBR(17, 8); PVBR(2, 4); PALIGN32();
+        size_t tb_len = bpos; PB(0, 32);
+        PB(3, 2); PVBR(7, 6); PVBR(1, 6); PVBR(32, 6); /* type0=i32 */
+        PB(3, 2); PVBR(3, 6); PVBR(0, 6);              /* type1=float */
+        PB(0, 2); PALIGN32();
+        W32((uint64_t)(uintptr_t)(bc + tb_len/8), (uint32_t)((bpos - tb_len - 32)/32));
+        PB(3, 2); PVBR(8, 6); PVBR(0, 6); /* fn0 */
+        PB(3, 2); PVBR(8, 6); PVBR(0, 6); /* fn1 */
+        PB(1, 2); PVBR(11, 8); PVBR(2, 4); PALIGN32();
+        size_t cb_len = bpos; PB(0, 32);
+        PB(3, 2); PVBR(1, 6); PVBR(1, 6); PVBR(0, 6);
+        PB(3, 2); PVBR(4, 6); PVBR(1, 6); PVBR(8, 6);  /* vid2=4 */
+        PB(3, 2); PVBR(4, 6); PVBR(1, 6); PVBR(2, 6);  /* vid3=1 */
+        PB(3, 2); PVBR(4, 6); PVBR(1, 6); PVBR(0, 6);  /* vid4=0 */
+        PB(3, 2); PVBR(4, 6); PVBR(1, 6); PVBR(10, 6); /* vid5=5 */
+        PB(3, 2); PVBR(1, 6); PVBR(1, 6); PVBR(1, 6);
+        PB(3, 2); PVBR(6, 6); PVBR(1, 6); PVBR(0x3F000000U, 6); /* vid6=0.5f */
+        PB(0, 2); PALIGN32();
+        W32((uint64_t)(uintptr_t)(bc + cb_len/8), (uint32_t)((bpos - cb_len - 32)/32));
+        /* FUNCTION_BLOCK: BB0 -> CMP2 + BR(1, 2, cond); BB1 -> fadd + BR(2); BB2 -> PHI(t9/bb1, t7/bb0) + storeOutput + RET */
+        PB(1, 2); PVBR(12, 8); PVBR(2, 4); PALIGN32();
+        size_t fb_len = bpos; PB(0, 32);
+        PB(3, 2); PVBR(1, 6); PVBR(1, 6); PVBR(3, 6); /* DECLAREBLOCKS 3 */
+        /* vid7 = loadInput(4, 1, 0, 0) */
+        PB(3, 2); PVBR(34, 6); PVBR(7, 6); PVBR(0, 6); PVBR(0, 6); PVBR(7, 6); PVBR(5, 6); PVBR(4, 6); PVBR(3, 6); PVBR(3, 6);
+        /* vid8 = CMP2 (cur=8): [rel(vid7=1), rel(vid6=2), pred=2(ogt)] */
+        PB(3, 2); PVBR(28, 6); PVBR(3, 6); PVBR(1, 6); PVBR(2, 6); PVBR(2, 6);
+        /* BR (cur=9): [bb_true=1, bb_false=2, rel(vid8=1)] */
+        PB(3, 2); PVBR(11, 6); PVBR(3, 6); PVBR(1, 6); PVBR(2, 6); PVBR(1, 6);
+        /* BB1: vid9 = fadd (cur=9): [rel(vid7=2), rel(vid6=3), op=0] */
+        PB(3, 2); PVBR(2, 6); PVBR(3, 6); PVBR(2, 6); PVBR(3, 6); PVBR(0, 6);
+        /* BR unconditional to BB2 */
+        PB(3, 2); PVBR(11, 6); PVBR(1, 6); PVBR(2, 6);
+        /* BB2: vid10 = PHI (cur=10): [type=1(float), svbr(rel(vid9)=1 -> 2), bb1=1, svbr(rel(vid7)=3 -> 6), bb0=0] */
+        PB(3, 2); PVBR(16, 6); PVBR(5, 6); PVBR(1, 6); PVBR(2, 6); PVBR(1, 6); PVBR(6, 6); PVBR(0, 6);
+        /* storeOutput (cur=11): [0, 0, rel(fn1=10), rel(op5=6), rel(row0=7), rel(0=7), rel(col0=7), rel(vid10=1)] */
+        PB(3, 2); PVBR(34, 6); PVBR(8, 6); PVBR(0, 6); PVBR(0, 6); PVBR(10, 6); PVBR(6, 6); PVBR(7, 6); PVBR(7, 6); PVBR(7, 6); PVBR(1, 6);
+        /* RET */
+        PB(3, 2); PVBR(10, 6); PVBR(0, 6);
+        PB(0, 2); PALIGN32();
+        W32((uint64_t)(uintptr_t)(bc + fb_len/8), (uint32_t)((bpos - fb_len - 32)/32));
+        PB(0, 2); PALIGN32();
+        W32((uint64_t)(uintptr_t)(bc + mod_len_pos/8), (uint32_t)((bpos - mod_len_pos - 32)/32));
+        #undef PB
+        #undef PVBR
+        #undef PALIGN32
+
+        size_t bc_bytes = bpos / 8;
+        uint8_t dxil_chunk[600]; memset(dxil_chunk, 0, sizeof(dxil_chunk));
+        W32((uint64_t)(uintptr_t)(dxil_chunk + 0), 0x00000060U); /* ps_6_0 */
+        W32((uint64_t)(uintptr_t)(dxil_chunk + 8), 0x4C495844U);
+        W32((uint64_t)(uintptr_t)(dxil_chunk + 16), 16U);
+        W32((uint64_t)(uintptr_t)(dxil_chunk + 20), (uint32_t)bc_bytes);
+        memcpy(dxil_chunk + 24, bc, bc_bytes);
+
+        DxbcTranslated dt; memset(&dt, 0, sizeof(dt));
+        dt.num_inputs = 2;
+        strcpy(dt.inputs[0].semantic, "SV_POSITION"); dt.inputs[0].sys_val = 1; dt.inputs[0].reg = 0;
+        strcpy(dt.inputs[1].semantic, "COLOR"); dt.inputs[1].reg = 1;
+        dt.num_outputs = 1;
+        strcpy(dt.outputs[0].semantic, "SV_TARGET"); dt.outputs[0].reg = 0;
+        assert(dxil_to_msl(dxil_chunk, 24 + bc_bytes, &dt) == 0 && dt.msl_source != NULL);
+        assert(strstr(dt.msl_source, "switch (_bb)") != NULL);
+        assert(strstr(dt.msl_source, "case 0u:") != NULL);
+        assert(strstr(dt.msl_source, "case 1u:") != NULL);
+        assert(strstr(dt.msl_source, "case 2u:") != NULL);
+        assert(strstr(dt.msl_source, "_prev_bb == 1u") != NULL);
+        assert(strstr(dt.msl_source, "o0.x = t_10") != NULL);
+        free(dt.msl_source);
+    }
+
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");
     return 0;
 }

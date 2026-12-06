@@ -110,10 +110,12 @@ typedef struct {
 } BlockFrame;
 
 #define DXIL_MAX_VALS 2048
+#define DXIL_MAX_BBS  64
 typedef enum {
     DV_NONE = 0,
     DV_FLOAT,
     DV_INT,
+    DV_BOOL,
     DV_FUNC,
     DV_FLOAT4,
 } DxilValKind;
@@ -138,8 +140,32 @@ typedef struct {
     uint32_t uav_mask;
     uint32_t cb_mask;
     uint32_t srv_mask;
-    DxilSB   body;
+    int      cur_bb;
+    int      num_bbs;
+    int      has_cfg;
+    DxilSB   decls;
+    DxilSB   bb_body[DXIL_MAX_BBS];
 } DxilMod;
+
+static DxilSB *dxil_cur_sb(DxilMod *m) {
+    int idx = (m->cur_bb >= 0 && m->cur_bb < DXIL_MAX_BBS) ? m->cur_bb : (DXIL_MAX_BBS - 1);
+    if (idx + 1 > m->num_bbs) m->num_bbs = idx + 1;
+    return &m->bb_body[idx];
+}
+
+static void dxil_emit_assign(DxilMod *m, const char *ty, int dst, const char *rhs_fmt, ...) {
+    char rhs[512];
+    va_list ap;
+    va_start(ap, rhs_fmt);
+    vsnprintf(rhs, sizeof(rhs), rhs_fmt, ap);
+    va_end(ap);
+    const char *init = (strcmp(ty, "float") == 0) ? "0.0f" :
+                       (strcmp(ty, "float4") == 0) ? "float4(0.0)" :
+                       (strcmp(ty, "bool") == 0) ? "false" : "0u";
+    dsb_appendf(&m->decls, "    %s t_%d = %s;\n", ty, dst, init);
+    dsb_appendf(dxil_cur_sb(m), "    t_%d = %s;\n", dst, rhs);
+    m->emitted_stmts++;
+}
 
 static void dxil_fmt_sem_attr(const DxbcSigElem *e, char *out, size_t cap) {
     char clean[32];
@@ -243,6 +269,11 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
     }
     if (block_id != 12 /* FUNCTION_BLOCK */) return;
 
+    if (code == 1 /* DECLAREBLOCKS */) {
+        if (nops >= 1 && ops[0] > 1) m->has_cfg = 1;
+        return;
+    }
+
     if (code == 2 /* BINOP */ && nops >= 3 && m->nvals < DXIL_MAX_VALS) {
         int a_id = dxil_rel_id(m, ops[0]);
         int b_id = dxil_rel_id(m, ops[1]);
@@ -270,8 +301,80 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         memset(dv, 0, sizeof(*dv));
         dv->kind = is_fp ? DV_FLOAT : DV_INT;
         snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-        dsb_appendf(&m->body, "    %s t_%d = (%s %s %s);\n", is_fp ? "float" : "uint", dst, sa, op_str, sb);
+        dxil_emit_assign(m, is_fp ? "float" : "uint", dst, "(%s %s %s)", sa, op_str, sb);
+    } else if ((code == 28 || code == 9) /* CMP2 / CMP */ && nops >= 3 && m->nvals < DXIL_MAX_VALS) {
+        int a_id = dxil_rel_id(m, ops[0]);
+        int b_id = dxil_rel_id(m, ops[1]);
+        uint32_t pred = (uint32_t)ops[2];
+        char ba[64], bb[64];
+        const char *sa = dxil_val_expr(m, a_id, ba);
+        const char *sb = dxil_val_expr(m, b_id, bb);
+        int dst = m->nvals++;
+        DxilVal *dv = &m->vals[dst];
+        memset(dv, 0, sizeof(*dv));
+        dv->kind = DV_BOOL;
+        snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
+        const char *cmp = "==";
+        int is_signed = 0;
+        switch (pred) {
+            case 0:  dxil_emit_assign(m, "bool", dst, "false"); return;
+            case 15: dxil_emit_assign(m, "bool", dst, "true");  return;
+            case 1: case 9:  case 32: cmp = "=="; break;
+            case 2: case 10: case 34: cmp = ">";  break;
+            case 3: case 11: case 35: cmp = ">="; break;
+            case 4: case 12: case 36: cmp = "<";  break;
+            case 5: case 13: case 37: cmp = "<="; break;
+            case 6: case 14: case 33: cmp = "!="; break;
+            case 38: cmp = ">";  is_signed = 1; break;
+            case 39: cmp = ">="; is_signed = 1; break;
+            case 40: cmp = "<";  is_signed = 1; break;
+            case 41: cmp = "<="; is_signed = 1; break;
+            default: cmp = "!="; break;
+        }
+        if (is_signed) dxil_emit_assign(m, "bool", dst, "(int(%s) %s int(%s))", sa, cmp, sb);
+        else           dxil_emit_assign(m, "bool", dst, "((%s) %s (%s))", sa, cmp, sb);
+    } else if (code == 16 /* PHI */ && nops >= 3 && m->nvals < DXIL_MAX_VALS) {
+        m->has_cfg = 1;
+        int tid = (int)ops[0];
+        int is_fp = (tid >= 0 && tid < m->ntypes) ? m->type_is_fp[tid] : 0;
+        int cur = m->nvals;
+        int dst = m->nvals++;
+        DxilVal *dv = &m->vals[dst];
+        memset(dv, 0, sizeof(*dv));
+        dv->kind = is_fp ? DV_FLOAT : DV_INT;
+        snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
+        dsb_appendf(&m->decls, "    %s t_%d = %s;\n", is_fp ? "float" : "uint", dst, is_fp ? "0.0f" : "0u");
+        DxilSB *bsb = dxil_cur_sb(m);
+        for (int i = 1; i + 1 < nops; i += 2) {
+            int vid = cur - (int)decode_signed_vbr(ops[i]);
+            uint32_t from_bb = (uint32_t)ops[i + 1];
+            char bv[64];
+            const char *sv = (vid >= 0 && vid < m->nvals) ? dxil_val_expr(m, vid, bv) : (snprintf(bv, sizeof(bv), "t_%d", vid), bv);
+            dsb_appendf(bsb, "    %sif (_prev_bb == %uu) { t_%d = %s; }\n", (i == 1) ? "" : "else ", from_bb, dst, sv);
+        }
         m->emitted_stmts++;
+    } else if (code == 11 /* BR */ && nops >= 1) {
+        m->has_cfg = 1;
+        DxilSB *bsb = dxil_cur_sb(m);
+        if (nops >= 3) {
+            uint32_t t_bb = (uint32_t)ops[0];
+            uint32_t f_bb = (uint32_t)ops[1];
+            int c_id = dxil_rel_id(m, ops[2]);
+            char bc[64];
+            dsb_appendf(bsb, "    _prev_bb = %uu; _bb = (%s) ? %uu : %uu; break;\n",
+                        (uint32_t)m->cur_bb, dxil_val_expr(m, c_id, bc), t_bb, f_bb);
+        } else {
+            uint32_t d_bb = (uint32_t)ops[0];
+            dsb_appendf(bsb, "    _prev_bb = %uu; _bb = %uu; break;\n", (uint32_t)m->cur_bb, d_bb);
+        }
+        m->cur_bb++;
+        m->emitted_stmts++;
+    } else if (code == 10 /* RET */ || code == 15 /* UNREACHABLE */) {
+        if (m->has_cfg) {
+            dsb_appendf(dxil_cur_sb(m), "    _bb = 0xFFFFFFFFu; break;\n");
+            m->cur_bb++;
+            m->emitted_stmts++;
+        }
     } else if (code == 3 /* CAST */ && nops >= 3 && m->nvals < DXIL_MAX_VALS) {
         int a_id = dxil_rel_id(m, ops[0]);
         uint32_t cop = (uint32_t)ops[2];
@@ -284,13 +387,12 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         dv->kind = to_fp ? DV_FLOAT : DV_INT;
         snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
         if (cop == 11 /* BITCAST */) {
-            dsb_appendf(&m->body, "    uint t_%d = as_type<uint>(%s);\n", dst, sa);
+            dxil_emit_assign(m, "uint", dst, "as_type<uint>(%s)", sa);
         } else if (to_fp) {
-            dsb_appendf(&m->body, "    float t_%d = float(%s);\n", dst, sa);
+            dxil_emit_assign(m, "float", dst, "float(%s)", sa);
         } else {
-            dsb_appendf(&m->body, "    uint t_%d = uint(%s);\n", dst, sa);
+            dxil_emit_assign(m, "uint", dst, "uint(%s)", sa);
         }
-        m->emitted_stmts++;
     } else if (code == 26 /* EXTRACTVAL */ && nops >= 2 && m->nvals < DXIL_MAX_VALS) {
         int agg_id = dxil_rel_id(m, ops[0]);
         uint32_t idx = (uint32_t)ops[1];
@@ -311,10 +413,9 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         memset(dv, 0, sizeof(*dv));
         dv->kind = (a_id >= 0 && a_id < m->nvals) ? m->vals[a_id].kind : DV_FLOAT;
         snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-        dsb_appendf(&m->body, "    %s t_%d = (%s) ? (%s) : (%s);\n",
-                    dv->kind == DV_FLOAT ? "float" : "uint", dst,
-                    dxil_val_expr(m, c_id, bc), dxil_val_expr(m, a_id, ba), dxil_val_expr(m, b_id, bb));
-        m->emitted_stmts++;
+        dxil_emit_assign(m, dv->kind == DV_FLOAT ? "float" : "uint", dst,
+                         "(%s) ? (%s) : (%s)",
+                         dxil_val_expr(m, c_id, bc), dxil_val_expr(m, a_id, ba), dxil_val_expr(m, b_id, bb));
     } else if (code == 34 /* CALL */ && nops >= 3) {
         /* LLVM 3.7 CALL: [paramattr, ccinfo, (opt fnty), fnid, arg0, arg1, ...] */
         int arg_start = 3;
@@ -341,8 +442,7 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             memset(dv, 0, sizeof(*dv));
             dv->kind = DV_FLOAT;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-            dsb_appendf(&m->body, "    float t_%d = in.v%u.%c;\n", dst, reg & 31U, ch4[col & 3U]);
-            m->emitted_stmts++;
+            dxil_emit_assign(m, "float", dst, "in.v%u.%c", reg & 31U, ch4[col & 3U]);
         } else if ((dxop == 5 || strncmp(fname, "dx.op.storeOutput", 17) == 0) && nargs >= 5) {
             int id_vid = dxil_rel_id(m, ops[arg_start + 1]);
             int col_vid = dxil_rel_id(m, ops[arg_start + 3]);
@@ -351,7 +451,7 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             uint32_t col = (col_vid >= 0 && col_vid < m->nvals) ? (uint32_t)m->vals[col_vid].ival : 0;
             uint32_t reg = (row < (uint32_t)sig->num_outputs) ? sig->outputs[row].reg : row;
             char bv[64];
-            dsb_appendf(&m->body, "    o%u.%c = %s;\n", reg & 31U, ch4[col & 3U], dxil_val_expr(m, val_vid, bv));
+            dsb_appendf(dxil_cur_sb(m), "    o%u.%c = %s;\n", reg & 31U, ch4[col & 3U], dxil_val_expr(m, val_vid, bv));
             m->emitted_stmts++;
         } else if ((dxop >= 6 && dxop <= 30) && nargs >= 2 && m->nvals < DXIL_MAX_VALS) {
             int a_vid = dxil_rel_id(m, ops[arg_start + 1]);
@@ -373,8 +473,7 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             memset(dv, 0, sizeof(*dv));
             dv->kind = DV_FLOAT;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-            dsb_appendf(&m->body, "    float t_%d = %s(%s);\n", dst, fn, sa);
-            m->emitted_stmts++;
+            dxil_emit_assign(m, "float", dst, "%s(%s)", fn, sa);
         } else if ((dxop == 35 || dxop == 36) && nargs >= 3 && m->nvals < DXIL_MAX_VALS) {
             int a_vid = dxil_rel_id(m, ops[arg_start + 1]), b_vid = dxil_rel_id(m, ops[arg_start + 2]);
             char ba[64], bb[64];
@@ -383,9 +482,8 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             memset(dv, 0, sizeof(*dv));
             dv->kind = DV_FLOAT;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-            dsb_appendf(&m->body, "    float t_%d = %s(%s, %s);\n", dst, dxop == 35 ? "max" : "min",
-                        dxil_val_expr(m, a_vid, ba), dxil_val_expr(m, b_vid, bb));
-            m->emitted_stmts++;
+            dxil_emit_assign(m, "float", dst, "%s(%s, %s)", dxop == 35 ? "max" : "min",
+                             dxil_val_expr(m, a_vid, ba), dxil_val_expr(m, b_vid, bb));
         } else if ((dxop == 46 || dxop == 47) && nargs >= 4 && m->nvals < DXIL_MAX_VALS) {
             int a_vid = dxil_rel_id(m, ops[arg_start + 1]), b_vid = dxil_rel_id(m, ops[arg_start + 2]), c_vid = dxil_rel_id(m, ops[arg_start + 3]);
             char ba[64], bb[64], bc[64];
@@ -394,9 +492,8 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             memset(dv, 0, sizeof(*dv));
             dv->kind = DV_FLOAT;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-            dsb_appendf(&m->body, "    float t_%d = fma(%s, %s, %s);\n", dst,
-                        dxil_val_expr(m, a_vid, ba), dxil_val_expr(m, b_vid, bb), dxil_val_expr(m, c_vid, bc));
-            m->emitted_stmts++;
+            dxil_emit_assign(m, "float", dst, "fma(%s, %s, %s)",
+                             dxil_val_expr(m, a_vid, ba), dxil_val_expr(m, b_vid, bb), dxil_val_expr(m, c_vid, bc));
         } else if ((dxop == 93 || dxop == 94 || dxop == 95 || dxop == 96) && m->nvals < DXIL_MAX_VALS) {
             uint32_t comp = 0;
             if (nargs >= 2) {
@@ -408,12 +505,11 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             memset(dv, 0, sizeof(*dv));
             dv->kind = DV_INT;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-            if (dxop == 96) dsb_appendf(&m->body, "    uint t_%d = _gidx;\n", dst);
-            else dsb_appendf(&m->body, "    uint t_%d = %s.%c;\n", dst,
-                             dxop == 93 ? "_tid" : (dxop == 94 ? "_gid" : "_gtid"), ch4[comp & 3U]);
-            m->emitted_stmts++;
+            if (dxop == 96) dxil_emit_assign(m, "uint", dst, "_gidx");
+            else dxil_emit_assign(m, "uint", dst, "%s.%c",
+                                  dxop == 93 ? "_tid" : (dxop == 94 ? "_gid" : "_gtid"), ch4[comp & 3U]);
         } else if (dxop == 80 /* barrier */) {
-            dsb_appendf(&m->body, "    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            dsb_appendf(dxil_cur_sb(m), "    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
             m->emitted_stmts++;
         } else if ((dxop == 68 || dxop == 139) /* bufferLoad / rawBufferLoad */ && nargs >= 3 && m->nvals < DXIL_MAX_VALS) {
             int idx_vid = dxil_rel_id(m, ops[arg_start + 2]);
@@ -424,15 +520,14 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             memset(dv, 0, sizeof(*dv));
             dv->kind = DV_FLOAT4;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-            dsb_appendf(&m->body, "    float4 t_%d = as_type<float4>(uint4(u0[(%s)], 0u, 0u, 0u));\n",
-                        dst, dxil_val_expr(m, idx_vid, bi));
-            m->emitted_stmts++;
+            dxil_emit_assign(m, "float4", dst, "as_type<float4>(uint4(u0[(%s)], 0u, 0u, 0u))",
+                             dxil_val_expr(m, idx_vid, bi));
         } else if ((dxop == 69 || dxop == 140) /* bufferStore / rawBufferStore */ && nargs >= 5) {
             int idx_vid = dxil_rel_id(m, ops[arg_start + 2]);
             int val_vid = dxil_rel_id(m, ops[arg_start + 4]);
             char bi[64], bv[64];
             m->uav_mask |= 1U;
-            dsb_appendf(&m->body, "    u0[(%s)] = as_type<uint>(%s);\n",
+            dsb_appendf(dxil_cur_sb(m), "    u0[(%s)] = as_type<uint>(%s);\n",
                         dxil_val_expr(m, idx_vid, bi), dxil_val_expr(m, val_vid, bv));
             m->emitted_stmts++;
         } else if (dxop == 59 /* cbufferLoadLegacy */ && nargs >= 3 && m->nvals < DXIL_MAX_VALS) {
@@ -444,8 +539,7 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             memset(dv, 0, sizeof(*dv));
             dv->kind = DV_FLOAT4;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-            dsb_appendf(&m->body, "    float4 t_%d = cb0[(%s)];\n", dst, dxil_val_expr(m, reg_vid, br));
-            m->emitted_stmts++;
+            dxil_emit_assign(m, "float4", dst, "cb0[(%s)]", dxil_val_expr(m, reg_vid, br));
         }
     }
 }
@@ -550,6 +644,24 @@ static void parse_llvm_bitstream(const uint8_t *bc, size_t bc_sz, DxilMod *mod, 
     }
 }
 
+static void dxil_emit_function_body(DxilSB *sb, const DxilMod *mod) {
+    if (mod->decls.data) dsb_appendf(sb, "%s", mod->decls.data);
+    if (!mod->has_cfg || mod->num_bbs <= 1) {
+        if (mod->bb_body[0].data) dsb_appendf(sb, "%s", mod->bb_body[0].data);
+        return;
+    }
+    dsb_appendf(sb, "    uint _bb = 0u, _prev_bb = 0xFFFFFFFFu;\n");
+    dsb_appendf(sb, "    for (uint _iter = 0u; _iter < 65536u && _bb != 0xFFFFFFFFu; _iter++) {\n");
+    dsb_appendf(sb, "        switch (_bb) {\n");
+    int nb = mod->num_bbs > DXIL_MAX_BBS ? DXIL_MAX_BBS : mod->num_bbs;
+    for (int b = 0; b < nb; b++) {
+        dsb_appendf(sb, "        case %uu: {\n", (uint32_t)b);
+        if (mod->bb_body[b].data) dsb_appendf(sb, "%s", mod->bb_body[b].data);
+        dsb_appendf(sb, "            _bb = 0xFFFFFFFFu; break;\n        }\n");
+    }
+    dsb_appendf(sb, "        default: _bb = 0xFFFFFFFFu; break;\n        }\n    }\n");
+}
+
 int dxil_to_msl(const uint8_t *dxil_chunk, size_t dxil_size, DxbcTranslated *out) {
     if (!dxil_chunk || dxil_size < 24) return -2;
     uint32_t prog_ver = d_rd32(dxil_chunk + 0);
@@ -577,7 +689,7 @@ int dxil_to_msl(const uint8_t *dxil_chunk, size_t dxil_size, DxbcTranslated *out
         if (mod->uav_mask & 1U) dsb_appendf(&sb, ", device uint *u0 [[buffer(0)]]");
         if (mod->cb_mask & 1U)  dsb_appendf(&sb, ", constant float4 *cb0 [[buffer(16)]]");
         dsb_appendf(&sb, ") {\n");
-        if (mod->emitted_stmts > 0 && mod->body.data) dsb_appendf(&sb, "%s", mod->body.data);
+        if (mod->emitted_stmts > 0) dxil_emit_function_body(&sb, mod);
         dsb_appendf(&sb, "}\n");
     } else if (!out->is_pixel) {
         dsb_appendf(&sb, "struct VSIn {\n");
@@ -606,8 +718,8 @@ int dxil_to_msl(const uint8_t *dxil_chunk, size_t dxil_size, DxbcTranslated *out
         for (int i = 0; i < out->num_outputs; i++) {
             dsb_appendf(&sb, "    float4 o%u = float4(0.0);\n", out->outputs[i].reg & 31U);
         }
-        if (mod->emitted_stmts > 0 && mod->body.data) {
-            dsb_appendf(&sb, "%s", mod->body.data);
+        if (mod->emitted_stmts > 0) {
+            dxil_emit_function_body(&sb, mod);
         } else {
             for (int i = 0; i < out->num_outputs; i++) {
                 uint32_t r = out->outputs[i].reg & 31U;
@@ -637,8 +749,9 @@ int dxil_to_msl(const uint8_t *dxil_chunk, size_t dxil_size, DxbcTranslated *out
         dsb_appendf(&sb, "};\nfragment float4 fs_main(PSIn in [[stage_in]]");
         if (mod->cb_mask & 1U) dsb_appendf(&sb, ", constant float4 *cb0 [[buffer(16)]]");
         dsb_appendf(&sb, ") {\n    float4 o0 = float4(0.0);\n");
-        if (mod->emitted_stmts > 0 && mod->body.data) {
-            dsb_appendf(&sb, "%s    return o0;\n}\n", mod->body.data);
+        if (mod->emitted_stmts > 0) {
+            dxil_emit_function_body(&sb, mod);
+            dsb_appendf(&sb, "    return o0;\n}\n");
         } else if (out->num_inputs >= 2) {
             dsb_appendf(&sb, "    return in.v%u;\n}\n", out->inputs[1].reg & 31U);
         } else if (out->num_inputs == 1) {
@@ -648,7 +761,8 @@ int dxil_to_msl(const uint8_t *dxil_chunk, size_t dxil_size, DxbcTranslated *out
         }
     }
 
-    free(mod->body.data);
+    free(mod->decls.data);
+    for (int b = 0; b < DXIL_MAX_BBS; b++) free(mod->bb_body[b].data);
     free(mod);
     out->msl_source = sb.data;
     return 0;
