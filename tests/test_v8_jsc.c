@@ -678,6 +678,21 @@ int main(void) {
         call_vt(R64(R64(xa9) + 6 * 8), xa9, (uint64_t)(uintptr_t)&sub, 2, 48000, 0);
         assert(g_cpu.rax == 0 && sub != 0);
         #undef call_vt
+
+        /* msvcp140.dll core C++ runtime shims: _Mtx_*, _Query_perf_*, tolower */
+        uint64_t mtx[10] = {0};
+        call_shim("_Mtx_init_in_situ", (uint64_t)(uintptr_t)mtx, 0x101, 0, 0, 0);
+        assert(g_cpu.rax == 0 && mtx[0] != 0);
+        call_shim("_Mtx_lock", (uint64_t)(uintptr_t)mtx, 0, 0, 0, 0);
+        assert(g_cpu.rax == 0);
+        call_shim("_Mtx_unlock", (uint64_t)(uintptr_t)mtx, 0, 0, 0, 0);
+        assert(g_cpu.rax == 0);
+        call_shim("_Mtx_destroy_in_situ", (uint64_t)(uintptr_t)mtx, 0, 0, 0, 0);
+        assert(mtx[0] == 0);
+        call_shim("_Query_perf_frequency", 0, 0, 0, 0, 0);
+        assert(g_cpu.rax == 1000000000ULL);
+        call_shim("?tolower@?$ctype@D@std@@QEBADD@Z", 0, 'Z', 0, 0, 0);
+        assert(g_cpu.rax == 'z');
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");

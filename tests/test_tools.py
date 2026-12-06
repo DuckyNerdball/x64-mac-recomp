@@ -581,6 +581,37 @@ class TestRecompExe(unittest.TestCase):
             info = recomp_exe.inspect_pe(dll)
             self.assertEqual(info.machine, recomp_exe.IMAGE_FILE_MACHINE_ARM64)
 
+    def test_unity_il2cpp_and_mono_detection(self):
+        with tempfile.TemporaryDirectory() as d:
+            il2 = os.path.join(d, "il2cpp_game")
+            os.makedirs(os.path.join(il2, "SpaceGame_Data", "il2cpp_data"))
+            exe1 = os.path.join(il2, "SpaceGame.exe")
+            with open(exe1, "wb") as f:
+                f.write(self._make_fake_pe64())
+            for dll in ("UnityPlayer.dll", "GameAssembly.dll"):
+                with open(os.path.join(il2, dll), "wb") as f:
+                    f.write(self._make_fake_pe64(is_dll=True))
+            p1 = recomp_exe.analyze_exe(exe1)
+            self.assertTrue(p1.is_unity)
+            self.assertEqual(p1.unity_backend, "IL2CPP")
+            self.assertEqual(os.path.basename(p1.unity_data_dir or ""), "SpaceGame_Data")
+            self.assertEqual(sorted(os.path.basename(x) for x in p1.guest_dlls), ["GameAssembly.dll", "UnityPlayer.dll"])
+
+            mono = os.path.join(d, "mono_game")
+            os.makedirs(os.path.join(mono, "Indie_Data", "Managed"))
+            os.makedirs(os.path.join(mono, "MonoBleedingEdge", "EmbedRuntime"))
+            exe2 = os.path.join(mono, "Indie.exe")
+            with open(exe2, "wb") as f:
+                f.write(self._make_fake_pe64())
+            with open(os.path.join(mono, "UnityPlayer.dll"), "wb") as f:
+                f.write(self._make_fake_pe64(is_dll=True))
+            with open(os.path.join(mono, "MonoBleedingEdge", "EmbedRuntime", "mono-2.0-bdwgc.dll"), "wb") as f:
+                f.write(self._make_fake_pe64(is_dll=True))
+            p2 = recomp_exe.analyze_exe(exe2)
+            self.assertTrue(p2.is_unity)
+            self.assertEqual(p2.unity_backend, "Mono")
+            self.assertIn("mono-2.0-bdwgc.dll", [os.path.basename(x) for x in p2.guest_dlls])
+
 
 class TestCli(unittest.TestCase):
     def test_parse_path_and_discover_filters(self):

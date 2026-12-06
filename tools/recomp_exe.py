@@ -176,6 +176,7 @@ int32_t GetHSteamUser(void) { return 0; }
 class PeInfo:
     path: str
     is_pe64: bool = False
+    is_pe32: bool = False
     is_dll: bool = False
     is_managed_il: bool = False
     machine: int = 0
@@ -190,8 +191,12 @@ class ExePlan:
     display_name: str
     slug: str
     is_elf64: bool = False
+    is_pe32: bool = False
     is_godot: bool = False
     godot_version: str = ""
+    is_unity: bool = False
+    unity_backend: str = ""  # "IL2CPP" or "Mono"
+    unity_data_dir: Optional[str] = None
     embedded_pck_offset: Optional[int] = None
     embedded_pck_size: int = 0
     external_pck: Optional[str] = None
@@ -231,7 +236,9 @@ def inspect_pe(path: str) -> PeInfo:
             if num_rva > 14 and len(pe_hdr) >= 24 + 112 + 15 * 8:
                 clr_rva, clr_sz = struct.unpack_from("<II", pe_hdr, 24 + 112 + 14 * 8)
                 info.is_managed_il = clr_rva != 0 and clr_sz != 0
-        elif magic == 0x10B:  # PE32 (AnyCPU managed DLLs use PE32 + CLR header)
+        elif magic == 0x10B:  # PE32 (native i386 or AnyCPU managed DLL)
+            info.is_pe32 = (machine == 0x014C)
+            info.size_of_image = struct.unpack_from("<I", pe_hdr, 24 + 56)[0]
             num_rva = struct.unpack_from("<I", pe_hdr, 24 + 92)[0]
             if num_rva > 14 and len(pe_hdr) >= 24 + 96 + 15 * 8:
                 clr_rva, clr_sz = struct.unpack_from("<II", pe_hdr, 24 + 96 + 14 * 8)
@@ -288,15 +295,16 @@ def analyze_exe(exe_path: str) -> ExePlan:
     if not os.path.isfile(exe_path):
         raise FileNotFoundError(f"Executable not found: {exe_path}")
     pe = inspect_pe(exe_path)
-    elf64_ok = (not pe.is_pe64) and is_elf64_x86_64(exe_path)
-    if not pe.is_pe64 and not elf64_ok:
+    elf64_ok = (not pe.is_pe64 and not pe.is_pe32) and is_elf64_x86_64(exe_path)
+    pe32_ok = pe.is_pe32 and not pe.is_managed_il
+    if not pe.is_pe64 and not pe32_ok and not elf64_ok:
         if pe.is_managed_il:
             raise ValueError(f"{exe_path}: pure-IL .NET executable (run directly with 'dotnet' instead of x86_64 recompilation)")
-        raise ValueError(f"{exe_path}: expected Windows PE32+ (.exe) or Linux ELF64 x86_64 executable (got machine=0x{pe.machine:x})")
+        raise ValueError(f"{exe_path}: expected Windows PE32+/PE32 (.exe) or Linux ELF64 x86_64 executable (got machine=0x{pe.machine:x})")
 
     game_root = os.path.dirname(exe_path)
     display, slug = clean_display_name(exe_path)
-    plan = ExePlan(exe_path=exe_path, game_root=game_root, display_name=display, slug=slug, is_elf64=elf64_ok)
+    plan = ExePlan(exe_path=exe_path, game_root=game_root, display_name=display, slug=slug, is_elf64=elf64_ok, is_pe32=pe32_ok)
 
     # 1. Embedded PCK check
     pck_off, pck_sz = detect_embedded_pck(exe_path)
@@ -345,12 +353,50 @@ def analyze_exe(exe_path: str) -> ExePlan:
         if m:
             plan.godot_version = m.group(1).decode("ascii", errors="ignore")
 
-    # 5. Discover native x86_64 side-by-side guest DLLs (GDExtensions, game logic DLLs)
+    # 4b. Unity (IL2CPP / Mono) detection: UnityPlayer.dll, GameAssembly.dll, MonoBleedingEdge/, *_Data/
+    unity_player = os.path.join(game_root, "UnityPlayer.dll")
+    game_asm = os.path.join(game_root, "GameAssembly.dll")
+    mono_dir = os.path.join(game_root, "MonoBleedingEdge")
+    cand_data = os.path.join(game_root, f"{stem}_Data")
+    if not os.path.isdir(cand_data):
+        cand_data = ""
+        for entry in sorted(os.listdir(game_root)):
+            full = os.path.join(game_root, entry)
+            if entry.endswith("_Data") and os.path.isdir(full):
+                if (
+                    os.path.isfile(os.path.join(full, "globalgamemanagers"))
+                    or os.path.isfile(os.path.join(full, "data.unity3d"))
+                    or os.path.isdir(os.path.join(full, "il2cpp_data"))
+                    or os.path.isdir(os.path.join(full, "Managed"))
+                ):
+                    cand_data = full
+                    break
+    if os.path.isfile(unity_player) or os.path.isfile(game_asm) or cand_data:
+        plan.is_unity = True
+        if cand_data:
+            plan.unity_data_dir = cand_data
+        if os.path.isfile(game_asm) or (cand_data and os.path.isdir(os.path.join(cand_data, "il2cpp_data"))):
+            plan.unity_backend = "IL2CPP"
+        elif os.path.isdir(mono_dir) or (cand_data and os.path.isdir(os.path.join(cand_data, "Managed"))):
+            plan.unity_backend = "Mono"
+        else:
+            plan.unity_backend = "Native"
+
+    # 5. Discover native x86_64 side-by-side guest DLLs (GDExtensions, UnityPlayer/GameAssembly, game logic DLLs)
     scan_dirs = [game_root]
     for sub in ("bin", os.path.join("bin", "win64"), os.path.join("bin", "x64")):
         sd = os.path.join(game_root, sub)
         if os.path.isdir(sd):
             scan_dirs.append(sd)
+    if plan.is_unity:
+        for sub in (
+            os.path.join("MonoBleedingEdge", "EmbedRuntime"),
+            os.path.join(os.path.basename(plan.unity_data_dir), "Plugins", "x86_64") if plan.unity_data_dir else "",
+        ):
+            if sub:
+                sd = os.path.join(game_root, sub)
+                if os.path.isdir(sd):
+                    scan_dirs.append(sd)
 
     seen_dlls: Set[str] = set()
     for d in scan_dirs:
@@ -790,7 +836,16 @@ def run_pipeline(args: argparse.Namespace) -> int:
         plan.display_name = args.name
         plan.slug = re.sub(r"[^a-zA-Z0-9]+", "_", args.name).strip("_").lower() or plan.slug
 
-    kind = "Godot" if plan.is_godot else ("Linux ELF64" if plan.is_elf64 else "Windows PE64")
+    if plan.is_godot:
+        kind = "Godot"
+    elif plan.is_unity:
+        kind = f"Unity ({plan.unity_backend or 'Native'})"
+    elif plan.is_pe32:
+        kind = "Windows PE32 (x86)"
+    elif plan.is_elf64:
+        kind = "Linux ELF64"
+    else:
+        kind = "Windows PE64"
     if plan.godot_version:
         kind += f" v{plan.godot_version}"
     if plan.dotnet_src_dir:

@@ -698,6 +698,229 @@ static void w_GetTextFaceA(CPU64 *c, void *ud) {
     if (c->r8 && c->rdx >= n) memcpy((void *)(uintptr_t)c->r8, f, n);
     c->rax = (uint64_t)n;
 }
+
+/* ---- MSVC C++ Runtime (msvcp140.dll) core shims ---- */
+typedef struct { pthread_mutex_t mu; int inited; } MsvcpMtx;
+typedef struct { pthread_cond_t  cv; int inited; } MsvcpCnd;
+static pthread_mutex_t g_msvcp_lockit_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_msvcp_cout[256];
+static uint8_t g_msvcp_locimp[128];
+static uint64_t g_msvcp_facet_id = 1;
+
+static void w_msvcp_ret_this(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx; }
+static void w_msvcp_Mtx_init_in_situ(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) {
+        MsvcpMtx *m = (MsvcpMtx *)calloc(1, sizeof(MsvcpMtx));
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        if (c->rdx & 0x100) pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&m->mu, &attr);
+        pthread_mutexattr_destroy(&attr);
+        m->inited = 1;
+        W64(c->rcx, (uint64_t)(uintptr_t)m);
+    }
+    c->rax = 0;
+}
+static void w_msvcp_Mtx_destroy_in_situ(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) {
+        MsvcpMtx *m = (MsvcpMtx *)(uintptr_t)R64(c->rcx);
+        if (m && m->inited) { pthread_mutex_destroy(&m->mu); free(m); W64(c->rcx, 0); }
+    }
+}
+static void w_msvcp_Mtx_lock(CPU64 *c, void *ud) {
+    (void)ud;
+    MsvcpMtx *m = c->rcx ? (MsvcpMtx *)(uintptr_t)R64(c->rcx) : NULL;
+    if (m && m->inited) pthread_mutex_lock(&m->mu);
+    c->rax = 0;
+}
+static void w_msvcp_Mtx_trylock(CPU64 *c, void *ud) {
+    (void)ud;
+    MsvcpMtx *m = c->rcx ? (MsvcpMtx *)(uintptr_t)R64(c->rcx) : NULL;
+    if (m && m->inited) c->rax = (pthread_mutex_trylock(&m->mu) == 0) ? 0 : 3 /* _Thrd_busy */;
+    else c->rax = 0;
+}
+static void w_msvcp_Mtx_unlock(CPU64 *c, void *ud) {
+    (void)ud;
+    MsvcpMtx *m = c->rcx ? (MsvcpMtx *)(uintptr_t)R64(c->rcx) : NULL;
+    if (m && m->inited) pthread_mutex_unlock(&m->mu);
+    c->rax = 0;
+}
+static void w_msvcp_Cnd_init_in_situ(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) {
+        MsvcpCnd *cv = (MsvcpCnd *)calloc(1, sizeof(MsvcpCnd));
+        pthread_cond_init(&cv->cv, NULL);
+        cv->inited = 1;
+        W64(c->rcx, (uint64_t)(uintptr_t)cv);
+    }
+    c->rax = 0;
+}
+static void w_msvcp_Cnd_destroy_in_situ(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) {
+        MsvcpCnd *cv = (MsvcpCnd *)(uintptr_t)R64(c->rcx);
+        if (cv && cv->inited) { pthread_cond_destroy(&cv->cv); free(cv); W64(c->rcx, 0); }
+    }
+}
+static void w_msvcp_Cnd_wait(CPU64 *c, void *ud) {
+    (void)ud;
+    MsvcpCnd *cv = c->rcx ? (MsvcpCnd *)(uintptr_t)R64(c->rcx) : NULL;
+    MsvcpMtx *m  = c->rdx ? (MsvcpMtx *)(uintptr_t)R64(c->rdx) : NULL;
+    if (cv && cv->inited && m && m->inited) pthread_cond_wait(&cv->cv, &m->mu);
+    c->rax = 0;
+}
+static void w_msvcp_Cnd_signal(CPU64 *c, void *ud) {
+    (void)ud;
+    MsvcpCnd *cv = c->rcx ? (MsvcpCnd *)(uintptr_t)R64(c->rcx) : NULL;
+    if (cv && cv->inited) pthread_cond_signal(&cv->cv);
+    c->rax = 0;
+}
+static void w_msvcp_Cnd_broadcast(CPU64 *c, void *ud) {
+    (void)ud;
+    MsvcpCnd *cv = c->rcx ? (MsvcpCnd *)(uintptr_t)R64(c->rcx) : NULL;
+    if (cv && cv->inited) pthread_cond_broadcast(&cv->cv);
+    c->rax = 0;
+}
+static void w_msvcp_Thrd_id(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = (uint32_t)(uintptr_t)pthread_self();
+}
+static void w_msvcp_Thrd_sleep(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) {
+        int64_t sec = (int64_t)R64(c->rcx);
+        int32_t nsec = (int32_t)R32(c->rcx + 8);
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        int64_t ds = sec - (int64_t)now.tv_sec;
+        int64_t dn = (int64_t)nsec - (int64_t)now.tv_nsec;
+        if (dn < 0) { ds--; dn += 1000000000LL; }
+        if (ds > 0 || (ds == 0 && dn > 0)) {
+            struct timespec req = { (time_t)(ds > 10 ? 10 : ds), (long)dn };
+            nanosleep(&req, NULL);
+        }
+    }
+    c->rax = 0;
+}
+static void w_msvcp_Query_perf_counter(CPU64 *c, void *ud) {
+    (void)ud;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    c->rax = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+static void w_msvcp_Query_perf_freq(CPU64 *c, void *ud) { (void)ud; c->rax = 1000000000ULL; }
+static void w_msvcp_Xtime_get_ticks(CPU64 *c, void *ud) {
+    (void)ud;
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    c->rax = (uint64_t)ts.tv_sec * 10000000ULL + (uint64_t)ts.tv_nsec / 100ULL;
+}
+static void w_msvcp_Random_device(CPU64 *c, void *ud) { (void)ud; c->rax = arc4random(); }
+static void w_msvcp_Strcoll(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *a = (const char *)(uintptr_t)c->rcx, *ae = (const char *)(uintptr_t)c->rdx;
+    const char *b = (const char *)(uintptr_t)c->r8,  *be = (const char *)(uintptr_t)c->r9;
+    size_t la = (a && ae >= a) ? (size_t)(ae - a) : 0;
+    size_t lb = (b && be >= b) ? (size_t)(be - b) : 0;
+    size_t m = la < lb ? la : lb;
+    int r = m ? memcmp(a, b, m) : 0;
+    if (r == 0 && la != lb) r = (la < lb) ? -1 : 1;
+    c->rax = (uint64_t)(int64_t)r;
+}
+static void w_msvcp_Strxfrm(CPU64 *c, void *ud) {
+    (void)ud;
+    char *d = (char *)(uintptr_t)c->rcx, *de = (char *)(uintptr_t)c->rdx;
+    const char *s = (const char *)(uintptr_t)c->r8, *se = (const char *)(uintptr_t)c->r9;
+    size_t ls = (s && se >= s) ? (size_t)(se - s) : 0;
+    size_t ld = (d && de >= d) ? (size_t)(de - d) : 0;
+    if (d && s && ls <= ld) memcpy(d, s, ls);
+    c->rax = ls;
+}
+static void w_msvcp_FiopenA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *path = (const char *)(uintptr_t)c->rcx;
+    int mode = (int)c->rdx;
+    const char *m = (mode & 2 /* out */) ? ((mode & 0x20) ? "wb" : "w") : ((mode & 0x20) ? "rb" : "r");
+    if ((mode & 3) == 3) m = (mode & 0x20) ? "r+b" : "r+";
+    FILE *fp = path ? fopen(path, m) : NULL;
+    c->rax = (uint64_t)(uintptr_t)fp;
+}
+static void w_msvcp_Lockit_ctor(CPU64 *c, void *ud) {
+    (void)ud;
+    pthread_mutex_lock(&g_msvcp_lockit_mu);
+    c->rax = c->rcx;
+}
+static void w_msvcp_Lockit_dtor(CPU64 *c, void *ud) {
+    (void)ud;
+    pthread_mutex_unlock(&g_msvcp_lockit_mu);
+}
+static void w_msvcp_Getgloballocale(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = (uint64_t)(uintptr_t)g_msvcp_locimp;
+}
+static void w_msvcp_id_op_size_t(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) {
+        uint64_t v = R64(c->rcx);
+        if (!v) { v = __atomic_fetch_add(&g_msvcp_facet_id, 1, __ATOMIC_RELAXED); W64(c->rcx, v); }
+        c->rax = v;
+    } else c->rax = 1;
+}
+static void w_msvcp_Getcat(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) {
+        static uint8_t dummy_facet[64];
+        W64(c->rcx, (uint64_t)(uintptr_t)dummy_facet);
+    }
+    c->rax = 1;
+}
+static void w_msvcp_tolower_ch(CPU64 *c, void *ud) {
+    (void)ud;
+    uint8_t ch = (uint8_t)c->rdx;
+    c->rax = (ch >= 'A' && ch <= 'Z') ? (uint64_t)(ch + 32) : (uint64_t)ch;
+}
+static void w_msvcp_tolower_rng(CPU64 *c, void *ud) {
+    (void)ud;
+    char *a = (char *)(uintptr_t)c->rdx, *e = (char *)(uintptr_t)c->r8;
+    if (a && e) {
+        for (char *p = a; p < e; p++) {
+            if (*p >= 'A' && *p <= 'Z') *p = (char)(*p + 32);
+        }
+    }
+    c->rax = (uint64_t)(uintptr_t)e;
+}
+static void w_msvcp_widen(CPU64 *c, void *ud) { (void)ud; c->rax = (uint8_t)c->rdx; }
+static void w_msvcp_ostream_int(CPU64 *c, void *ud) { (void)ud; printf("%d", (int32_t)c->rdx); c->rax = c->rcx; }
+static void w_msvcp_ostream_uint(CPU64 *c, void *ud) { (void)ud; printf("%u", (uint32_t)c->rdx); c->rax = c->rcx; }
+static void w_msvcp_ostream_dbl(CPU64 *c, void *ud) { (void)ud; printf("%g", win64_arg_d(c, 1)); c->rax = c->rcx; }
+static void w_msvcp_ostream_put(CPU64 *c, void *ud) { (void)ud; putchar((int)(uint8_t)c->rdx); c->rax = c->rcx; }
+static void w_msvcp_ostream_flush(CPU64 *c, void *ud) { (void)ud; fflush(stdout); c->rax = c->rcx; }
+static void w_msvcp_sputn(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *s = (const char *)(uintptr_t)c->rdx;
+    int64_t n = (int64_t)c->r8;
+    if (s && n > 0) fwrite(s, 1, (size_t)n, stdout);
+    c->rax = (uint64_t)(n > 0 ? n : 0);
+}
+static void w_msvcp_sputc(CPU64 *c, void *ud) {
+    (void)ud;
+    int ch = (int)(uint8_t)c->rdx;
+    putchar(ch);
+    c->rax = (uint64_t)ch;
+}
+static void w_msvcp_Syserror_map(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *msg = strerror((int)c->rcx);
+    c->rax = (uint64_t)(uintptr_t)(msg ? msg : "unknown error");
+}
+static void w_msvcp_throw_fatal(CPU64 *c, void *ud) {
+    const char *tag = (const char *)ud;
+    fprintf(stderr, "elf64-recomp: msvcp140 %s(%s)\n", tag ? tag : "throw",
+            c->rcx > 0x10000ULL ? (const char *)(uintptr_t)c->rcx : "");
+    c->halted = 1;
+    c->exit_code = 1;
+}
+static void w_msvcp_cout_sym(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)g_msvcp_cout; }
 static void w_GetTextFaceW(CPU64 *c, void *ud) {
     (void)ud;
     const char *f = "Segoe UI";
@@ -1256,6 +1479,98 @@ void rt_register_win32_compat(void) {
     REG("MFCreateSourceReaderFromMediaSource", w_c_ret_enotimpl);
     REG("DXVA2CreateDirect3DDeviceManager9", w_c_ret_enotimpl); REG("DXVA2CreateVideoService", w_c_ret_enotimpl);
     REG("Direct3DCreate9Ex", w_c_ret_enotimpl);
+
+    /* MSVC C++ Runtime (msvcp140.dll) */
+    REG("_Mtx_init_in_situ", w_msvcp_Mtx_init_in_situ);
+    REG("_Mtx_destroy_in_situ", w_msvcp_Mtx_destroy_in_situ);
+    REG("_Mtx_lock", w_msvcp_Mtx_lock); REG("_Mtx_trylock", w_msvcp_Mtx_trylock); REG("_Mtx_unlock", w_msvcp_Mtx_unlock);
+    REG("_Cnd_init_in_situ", w_msvcp_Cnd_init_in_situ);
+    REG("_Cnd_destroy_in_situ", w_msvcp_Cnd_destroy_in_situ);
+    REG("_Cnd_wait", w_msvcp_Cnd_wait); REG("_Cnd_signal", w_msvcp_Cnd_signal);
+    REG("_Cnd_broadcast", w_msvcp_Cnd_broadcast); REG("_Cnd_do_broadcast_at_thread_exit", w_c_ret0);
+    REG("_Thrd_id", w_msvcp_Thrd_id); REG("_Thrd_sleep", w_msvcp_Thrd_sleep);
+    REG("_Thrd_detach", w_c_ret0); REG("_Thrd_join", w_c_ret0);
+    REG("_Query_perf_counter", w_msvcp_Query_perf_counter);
+    REG("_Query_perf_frequency", w_msvcp_Query_perf_freq);
+    REG("_Xtime_get_ticks", w_msvcp_Xtime_get_ticks);
+    REG("_Strcoll", w_msvcp_Strcoll); REG("_Strxfrm", w_msvcp_Strxfrm);
+    REG("?_Random_device@std@@YAIXZ", w_msvcp_Random_device);
+    REG("?_Syserror_map@std@@YAPEBDH@Z", w_msvcp_Syserror_map);
+    REG("?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", w_msvcp_FiopenA);
+    REG("?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z", w_c_ret0);
+    REG("??0_Lockit@std@@QEAA@H@Z", w_msvcp_Lockit_ctor);
+    REG("??1_Lockit@std@@QEAA@XZ", w_msvcp_Lockit_dtor);
+    REG("??0_Locinfo@std@@QEAA@PEBD@Z", w_msvcp_ret_this);
+    REG("??1_Locinfo@std@@QEAA@XZ", w_c_ret0);
+    REG("?_Getcoll@_Locinfo@std@@QEBA?AU_Collvec@@XZ", w_c_ret0);
+    REG("?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", w_msvcp_Getgloballocale);
+    REG("?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", w_msvcp_Getgloballocale);
+    REG("??Bid@locale@std@@QEAA_KXZ", w_msvcp_id_op_size_t);
+    REG("??0facet@locale@std@@IEAA@_K@Z", w_msvcp_ret_this);
+    REG("??1facet@locale@std@@MEAA@XZ", w_c_ret0);
+    REG("?_Incref@facet@locale@std@@UEAAXXZ", w_c_ret0);
+    REG("?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", w_c_ret0);
+    REG("?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", w_msvcp_Getcat);
+    REG("?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", w_msvcp_Getcat);
+    REG("?always_noconv@codecvt_base@std@@QEBA_NXZ", w_c_ret1);
+    REG("?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", w_c_ret0);
+    REG("?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", w_c_ret0);
+    REG("?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", w_c_ret0);
+    REG("?tolower@?$ctype@D@std@@QEBADD@Z", w_msvcp_tolower_ch);
+    REG("?tolower@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z", w_msvcp_tolower_rng);
+    REG("?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z", w_msvcp_widen);
+    REG("?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A", w_msvcp_id_op_size_t);
+    REG("?id@?$collate@D@std@@2V0locale@2@A", w_msvcp_id_op_size_t);
+    REG("?id@?$ctype@D@std@@2V0locale@2@A", w_msvcp_id_op_size_t);
+    REG("?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", w_msvcp_cout_sym);
+    REG("??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", w_msvcp_ret_this);
+    REG("??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ", w_c_ret0);
+    REG("??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ", w_msvcp_ret_this);
+    REG("??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ", w_c_ret0);
+    REG("??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", w_msvcp_ret_this);
+    REG("??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", w_c_ret0);
+    REG("??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", w_msvcp_ret_this);
+    REG("??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ", w_c_ret0);
+    REG("??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", w_msvcp_ret_this);
+    REG("??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", w_c_ret0);
+    REG("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z", w_msvcp_ostream_int);
+    REG("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z", w_msvcp_ostream_uint);
+    REG("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z", w_msvcp_ostream_dbl);
+    REG("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", w_msvcp_ret_this);
+    REG("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", w_msvcp_ret_this);
+    REG("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", w_msvcp_ret_this);
+    REG("?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z", w_msvcp_ostream_put);
+    REG("?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", w_msvcp_ostream_flush);
+    REG("?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z", w_c_ret0);
+    REG("?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", w_c_ret0);
+    REG("?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ", w_c_ret0);
+    REG("?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", w_c_ret0);
+    REG("?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", w_c_ret0);
+    REG("?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z", w_c_ret1);
+    REG("?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", w_c_ret0);
+    REG("?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", w_c_ret0);
+    REG("?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ", w_msvcp_ret_this);
+    REG("?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z", w_c_ret0);
+    REG("?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z", w_msvcp_ret_this);
+    REG("?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ", w_c_ret0);
+    REG("?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", w_c_ret_inv);
+    REG("?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", w_c_ret_inv);
+    REG("?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", w_c_ret_inv);
+    REG("?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", w_c_ret_inv);
+    REG("?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", w_msvcp_sputc);
+    REG("?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z", w_msvcp_sputn);
+    REG("?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", w_msvcp_sputn);
+    REG("?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", w_c_ret0);
+    REG("?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", w_c_ret0);
+    REG("?uncaught_exception@std@@YA_NXZ", w_c_ret0);
+    rt_register_shim("?_Xbad_alloc@std@@YAXXZ", w_msvcp_throw_fatal, (void *)"_Xbad_alloc");
+    rt_register_shim("?_Xbad_function_call@std@@YAXXZ", w_msvcp_throw_fatal, (void *)"_Xbad_function_call");
+    rt_register_shim("?_Xinvalid_argument@std@@YAXPEBD@Z", w_msvcp_throw_fatal, (void *)"_Xinvalid_argument");
+    rt_register_shim("?_Xlength_error@std@@YAXPEBD@Z", w_msvcp_throw_fatal, (void *)"_Xlength_error");
+    rt_register_shim("?_Xout_of_range@std@@YAXPEBD@Z", w_msvcp_throw_fatal, (void *)"_Xout_of_range");
+    rt_register_shim("?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", w_msvcp_throw_fatal, (void *)"_Xregex_error");
+    rt_register_shim("?_Throw_C_error@std@@YAXH@Z", w_msvcp_throw_fatal, (void *)"_Throw_C_error");
+    rt_register_shim("?_Throw_Cpp_error@std@@YAXH@Z", w_msvcp_throw_fatal, (void *)"_Throw_Cpp_error");
 
     #undef REG
 }

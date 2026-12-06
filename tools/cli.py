@@ -72,6 +72,10 @@ class ScanCandidate:
             lang = "C#/.NET" if self.plan.dotnet_src_dir else "GDScript"
             pck = "embedded" if self.plan.embedded_pck_offset is not None else "pck"
             return f"Godot{v} ({lang}, {pck})"
+        if self.plan.is_unity:
+            return f"Unity ({self.plan.unity_backend or 'Native'})"
+        if self.plan.is_pe32:
+            return "Windows PE32 (x86)"
         return "Windows PE64"
 
 
@@ -144,8 +148,8 @@ def scan_candidates(roots: List[str], max_depth: int = 3) -> List[ScanCandidate]
             results.append(ScanCandidate(plan=plan, covered=covered, total=total, score=score))
         except Exception:
             continue
-    # Rank Godot games & highest import coverage first.
-    results.sort(key=lambda c: (not c.plan.is_godot, -c.score, c.plan.display_name.lower()))
+    # Rank Godot & Unity games + highest import coverage first.
+    results.sort(key=lambda c: (not (c.plan.is_godot or c.plan.is_unity), -c.score, c.plan.display_name.lower()))
     return results
 
 
