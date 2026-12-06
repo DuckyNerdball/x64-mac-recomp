@@ -1,4 +1,4 @@
-.PHONY: all build cli scan check test-unit test-smoke test-vulkan test-win64 test-win32 test-macho32 test-d3d11 test-d3d12 test-opengl test-v8 status regen-vk regen-gl dmg clean
+.PHONY: all build cli scan gui check test-unit test-smoke test-vulkan test-win64 test-win32 test-macho32 test-d3d11 test-d3d12 test-opengl test-v8 status regen-vk regen-gl dmg clean
 
 all: build cli
 
@@ -14,6 +14,12 @@ cli: build
 
 scan: build
 	python3 tools/cli.py --scan
+
+gui: build
+	mkdir -p build/x64-mac-recomp.app/Contents/MacOS
+	clang -O2 -fobjc-arc -Wall -Wextra -framework Cocoa tools/mac_gui.m -o build/x64-mac-recomp.app/Contents/MacOS/x64-mac-recomp
+	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>x64-mac-recomp</string><key>CFBundleIdentifier</key><string>com.x64macrecomp.gui</string><key>CFBundleName</key><string>x64-mac-recomp</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/></dict></plist>\n' > build/x64-mac-recomp.app/Contents/Info.plist
+	@echo "Built native macOS GUI -> build/x64-mac-recomp.app"
 
 check: build test-unit test-smoke test-vulkan test-win64 test-win32 test-macho32 test-d3d11 test-d3d12 test-opengl test-v8
 

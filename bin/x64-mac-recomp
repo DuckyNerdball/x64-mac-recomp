@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve repo/libexec root cleanly through symlinks (works in-tree and under Homebrew).
+SRC="${BASH_SOURCE[0]}"
+while [ -L "$SRC" ]; do
+    DIR="$(cd -P "$(dirname "$SRC")" && pwd)"
+    SRC="$(readlink "$SRC")"
+    [[ "$SRC" != /* ]] && SRC="$DIR/$SRC"
+done
+ROOT="$(cd -P "$(dirname "$SRC")/.." && pwd)"
+if [ ! -d "$ROOT/tools" ] && [ -d "$ROOT/libexec/tools" ]; then
+    ROOT="$ROOT/libexec"
+fi
+
+if [ $# -eq 0 ]; then
+    exec python3 "$ROOT/tools/cli.py"
+fi
+
+case "$1" in
+    scan|--scan)
+        shift
+        exec python3 "$ROOT/tools/cli.py" --scan "$@"
+        ;;
+    audit)
+        shift
+        exec python3 "$ROOT/tools/audit_pe64.py" "$@"
+        ;;
+    gui)
+        APP="$ROOT/build/x64-mac-recomp.app"
+        if [ ! -d "$APP" ]; then
+            make -C "$ROOT" gui
+        fi
+        exec open "$APP"
+        ;;
+    -h|--help|help)
+        cat <<'EOF'
+x64-mac-recomp — Static x86/x86-64 -> Apple Silicon ARM64 recompiler
+
+Usage:
+  x64-mac-recomp                      Interactive terminal launcher
+  x64-mac-recomp scan                 Auto-scan Mac for compatible .exe games
+  x64-mac-recomp audit <file.exe>     Inspect engine & import coverage
+  x64-mac-recomp gui                  Launch native macOS drag-and-drop app
+  x64-mac-recomp <file.exe> [opts]    Recompile .exe into .app + .dmg
+EOF
+        exit 0
+        ;;
+    *)
+        exec python3 "$ROOT/tools/recomp_exe.py" "$@"
+        ;;
+esac

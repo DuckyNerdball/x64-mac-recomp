@@ -1,6 +1,6 @@
 # x64-mac-recomp
 
-Ahead-of-time static **x86-64 -> C -> ARM64 macOS** recompiler for Apple Silicon — turns 64-bit Windows (`.exe`/`.dll`) and Linux (ELF64/PIE/``.so``) binaries into native ARM64 macOS `.app` / `.dmg` bundles with **no Rosetta, no Wine, no JIT, and no virtualization**.
+Ahead-of-time static **x86 / x86-64 -> C -> ARM64 macOS** recompiler for Apple Silicon — turns Windows (PE32+ x64 & PE32 x86 `.exe`/`.dll`), Linux (ELF64/PIE/``.so``), and legacy 32-bit macOS (Mach-O `i386`) binaries into native ARM64 macOS `.app` / `.dmg` bundles with **no Rosetta, no Wine, no JIT, and no virtualization**.
 
 ## Summary
 
@@ -23,10 +23,11 @@ Ahead-of-time static **x86-64 -> C -> ARM64 macOS** recompiler for Apple Silicon
 
 **x64-mac-recomp** lifts x86-64 machine code directly into portable C, compiles it with Clang `-O2` to native ARM64 Mach-O instructions, and maps OS and GPU calls straight onto macOS frameworks:
 
-- **Direct3D 9, Direct3D 11, Direct3D 12, OpenGL, and Vulkan**: Runs D3D9 games via DXVK -> MoltenVK (with SPIR-V sampler de-aliasing for Apple Metal), D3D11 and D3D12/DXGI games (graphics + compute `Dispatch`) via live DXBC (SM4/SM5/SM5.1) + SM6 DXIL LLVM bitcode -> Apple Metal Shading Language (MSL) translation (plus optional `libmetalirconverter.dylib` bridge), OpenGL 4.1, and 865+ Vulkan commands (generated from Khronos `vk.xml`) via `libMoltenVK.dylib`.
-- **Native macOS OS & Engine Bridges**: Bridges Win32 (`kernel32`/`user32`/`ucrtbase`, raw mouse input, timers, SEH) to SDL2, GDI text rendering to CoreText/CoreGraphics, XAudio2/WinMM to CoreAudio/SDL2, Winsock/DNS, Steamworks to the local native `libsteam_api.dylib`, Godot 3/4 (including embedded `.pck` extraction and `.NET` `hostfxr`), and V8 via JavaScriptCore.
-- **Standalone `.app` & `.dmg` Packaging**: Includes an interactive terminal CLI (`make`) that scans your Mac for compatible Windows `.exe` games, audits import coverage, and builds ad-hoc signed `.app` bundles and drag-to-Applications `.dmg` images with zero Homebrew dependency at runtime.
-- **Broad x86-64 ISA Coverage**: Supports general-purpose 8/16/32/64-bit ops, atomics, string ops, x87 FPU, SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2, AVX/AVX2, FMA3, F16C, AES-NI, SHA-NI, PCLMULQDQ, BMI1/BMI2, ADX, and FSGSBASE.
+- **Direct3D 9, Direct3D 11, Direct3D 12, OpenGL, and Vulkan**: Runs D3D9 games via DXVK -> MoltenVK (with SPIR-V sampler de-aliasing for Apple Metal), D3D11 and D3D12/DXGI games (graphics, compute `Dispatch`, DXR ray tracing `TIER_1_1` + Metal BLAS, and Mesh Shaders `TIER_1`) via live DXBC (SM4/SM5/SM5.1) + SM6 DXIL LLVM bitcode (with `BR`/`CMP2`/`PHI`/loop control flow) -> Apple Metal Shading Language (MSL) translation plus optional Apple Metal Shader Converter (`libmetalirconverter.dylib`) Top-Level Argument Buffer / Root Signature bridge, OpenGL 4.1, and 865+ Vulkan commands (generated from Khronos `vk.xml`) via `libMoltenVK.dylib`.
+- **Native macOS OS, Audio, Input & Engine Bridges**: Bridges Win32 (`kernel32`/`user32`/`ucrtbase`/`msvcp140`, raw mouse input, timers, SEH) to SDL2, GDI text rendering to CoreText/CoreGraphics, XInput (4 controllers + rumble) and DirectInput 8 (`dinput8.dll`) to SDL2 GameController, XAudio2 2.7/2.8/2.9, event-driven WASAPI (`IAudioClient`/`IAudioRenderClient`/`IAudioClock`), and WinMM to CoreAudio/SDL2, Winsock/DNS, Steamworks to the local native `libsteam_api.dylib`, Godot 3/4 (including embedded `.pck` extraction and `.NET` `hostfxr`), Unity (`IL2CPP` & `Mono` detection + `*_Data/` staging), and V8 via JavaScriptCore.
+- **32-bit x86 & 64-bit x86-64 Support**: Recompiles 64-bit Windows PE32+ / Linux ELF64 into a unified 64-bit VA space AND 32-bit Windows PE32 (`i686`) / legacy macOS Mach-O (`i386`, including Universal Fat slices) into a contiguous 4 GiB virtual arena on Apple Silicon.
+- **CLI, Homebrew & Native macOS Drag-and-Drop GUI**: Includes a Homebrew formula (`Formula/x64-mac-recomp.rb`), an interactive terminal CLI (`make` / `x64-mac-recomp`), and a native Cocoa drag-and-drop macOS app (`make gui`) that audits compatibility and builds ad-hoc signed `.app` bundles and drag-to-Applications `.dmg` images with zero Homebrew dependency at runtime.
+- **Optimized Lifter & Broad ISA Coverage**: Supports leaf-function GPR local register promotion (`ARM64 x0..x15`), parallel C shard emission, general-purpose 8/16/32/64-bit ops, atomics, string ops, x87 FPU, SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2, AVX/AVX2, FMA3, F16C, AES-NI, SHA-NI, PCLMULQDQ, BMI1/BMI2, ADX, and FSGSBASE.
 
 ## Demos
 
@@ -64,16 +65,19 @@ macOS on Apple Silicon (M1/M2/M3/M4) with Xcode Command Line Tools and Homebrew 
 
 ```sh
 brew install sdl2 cairo pango molten-vk vulkan-headers lld
+# Or install x64-mac-recomp directly via Homebrew:
+brew install --HEAD https://raw.githubusercontent.com/Zertrox123/x64-mac-recomp/main/Formula/x64-mac-recomp.rb
 ```
 
 ## Quick Start
 
-### Interactive CLI
+### Interactive CLI & Native macOS GUI
 
-Build the runtime generators and launch the interactive terminal interface:
+Build the runtime generators and launch the interactive terminal interface, or build the native macOS drag-and-drop app:
 
 ```sh
-make
+make          # Interactive terminal launcher
+make gui      # Builds native Cocoa drag-and-drop app -> build/x64-mac-recomp.app
 ```
 
 From the `x64-mac-recomp` menu you can:
@@ -160,15 +164,17 @@ make check
 CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=undefined" make check
 ```
 
-`make check` runs the Python unit test suite and seven x86-64 end-to-end test suites:
-- `test-unit`: Lifter (including FIPS-197 AES-128, PCLMULQDQ, BMI2, SSE4.2, AVX/AVX2/FMA3), PE64/ELF64 prep, CLI discovery, packaging, and shim generators.
+`make check` runs the Python unit test suite (23 tests) and nine end-to-end test suites:
+- `test-unit`: Lifter (including FIPS-197 AES-128, PCLMULQDQ, BMI2, SSE4.2, AVX/AVX2/FMA3, leaf GPR promotion), PE64/ELF64 prep, Godot/Unity detection, CLI discovery, packaging, and shim generators.
 - `test-smoke`: Linux ELF64 PIE + `libcalc.so` (128-bit math, switch tables, SSE2, stack canary, callbacks, `stat`, 4 pthreads + `lock inc`).
 - `test-vulkan`: Linux ELF64 -> SDL2 -> MoltenVK on Apple Silicon GPU.
 - `test-win64`: Windows PE32+ `.exe` + `.dll` (`DllMain`, Win64 shadow space, `gs:[0x30]` TEB, heap/virtual memory, `QPC`, `GetProcAddress`, Win32 threads, `CRITICAL_SECTION`, TLS).
+- `test-win32`: Windows 32-bit PE32 (`i686`) `.exe` (`stdcall`/`cdecl`, 32-bit virtual arena heap, `fs:[0x18]` TEB, TLS) -> native ARM64.
+- `test-macho32`: Legacy 32-bit macOS Mach-O (`i386`) executable -> native ARM64.
 - `test-d3d11`: Windows PE32+ Direct3D 11 + DXGI -> Apple Metal GPU (DXBC SM4.0 -> MSL, clear + triangle draw + staging readback).
-- `test-d3d12`: Windows PE32+ Direct3D 12 + DXGI SwapChain3 -> Apple Metal GPU (RootSignature, Graphics PSO with DXBC SM5.0 -> MSL, Compute PSO `cs_5_0` `Dispatch` on Metal compute encoder, ClearRTV, DrawInstanced, CopyTextureRegion readback, Fence sync).
+- `test-d3d12`: Windows PE32+ Direct3D 12 + DXGI SwapChain3 -> Apple Metal GPU (RootSignature, Graphics PSO with DXBC SM5.0 -> MSL, Compute PSO `cs_5_0` `Dispatch`, DXR `TIER_1_1` Metal BLAS build + `CreateStateObject` + `DispatchRays`, Mesh Shaders `TIER_1` `DispatchMesh`, Fence sync).
 - `test-opengl`: Windows PE32+ OpenGL + XInput + math runtime verification.
-- `test-v8`: V8 -> JavaScriptCore, DXBC + SM6 DXIL LLVM bitcode, XAudio2, SEH, DNS, and Win32 compat runtime tests.
+- `test-v8`: V8 -> JavaScriptCore, DXBC + SM6 DXIL (including `BR`/`CMP2`/`PHI` control flow), DirectInput8 COM, event-driven WASAPI + `IAudioClock`, XAudio2.9, `msvcp140.dll`, SEH, DNS, and Win32 compat runtime tests.
 
 ## Legal & Disclaimer
 
