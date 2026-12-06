@@ -1,4 +1,4 @@
-#include "runtime64.h"
+#include "win32_common.h"
 #include "win64_abi.h"
 #include <SDL.h>
 
@@ -28,31 +28,74 @@
 #include <unistd.h>
 #include <wctype.h>
 
-/* ---- Local UTF-16 helpers + Windows->POSIX path normalization ---- */
+/* ---- Shared UTF-16LE <-> UTF-8 codec + Windows->POSIX path normalization ---- */
 size_t win32_w16_to_u8(const uint16_t *src, char *dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    if (!src) { dst[0] = '\0'; return 0; }
     size_t out = 0;
-    if (!src) { if (cap) dst[0] = '\0'; return 0; }
-    while (*src && out + 4 < cap) {
+    while (*src) {
         uint32_t cp = *src++;
-        if (cp < 0x80) dst[out++] = (char)cp;
-        else if (cp < 0x800) {
-            dst[out++] = (char)(0xC0 | (cp >> 6));
-            dst[out++] = (char)(0x80 | (cp & 0x3F));
+        if (cp >= 0xD800U && cp <= 0xDBFFU && src[0] >= 0xDC00U && src[0] <= 0xDFFFU) {
+            cp = 0x10000U + (((cp - 0xD800U) << 10) | ((uint32_t)(*src++) - 0xDC00U));
+        }
+        if (cp < 0x80U) {
+            if (out + 1 >= cap) break;
+            dst[out++] = (char)cp;
+        } else if (cp < 0x800U) {
+            if (out + 2 >= cap) break;
+            dst[out++] = (char)(0xC0U | (cp >> 6));
+            dst[out++] = (char)(0x80U | (cp & 0x3FU));
+        } else if (cp < 0x10000U) {
+            if (out + 3 >= cap) break;
+            dst[out++] = (char)(0xE0U | (cp >> 12));
+            dst[out++] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+            dst[out++] = (char)(0x80U | (cp & 0x3FU));
         } else {
-            dst[out++] = (char)(0xE0 | (cp >> 12));
-            dst[out++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            dst[out++] = (char)(0x80 | (cp & 0x3F));
+            if (out + 4 >= cap) break;
+            dst[out++] = (char)(0xF0U | (cp >> 18));
+            dst[out++] = (char)(0x80U | ((cp >> 12) & 0x3FU));
+            dst[out++] = (char)(0x80U | ((cp >> 6) & 0x3FU));
+            dst[out++] = (char)(0x80U | (cp & 0x3FU));
         }
     }
-    if (cap) dst[out] = '\0';
+    dst[out] = '\0';
     return out;
 }
 
 size_t win32_u8_to_w16(const char *src, uint16_t *dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    if (!src) { dst[0] = 0; return 0; }
+    const uint8_t *s = (const uint8_t *)src;
     size_t out = 0;
-    if (!src) { if (cap) dst[0] = 0; return 0; }
-    while (*src && out + 1 < cap) dst[out++] = (uint8_t)*src++;
-    if (cap) dst[out] = 0;
+    while (*s && out + 1 < cap) {
+        uint8_t b0 = *s++;
+        uint32_t cp;
+        if (b0 < 0x80U) {
+            cp = b0;
+        } else if ((b0 & 0xE0U) == 0xC0U && (s[0] & 0xC0U) == 0x80U) {
+            cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(s[0] & 0x3FU);
+            s += 1;
+        } else if ((b0 & 0xF0U) == 0xE0U && (s[0] & 0xC0U) == 0x80U && (s[1] & 0xC0U) == 0x80U) {
+            cp = ((uint32_t)(b0 & 0x0FU) << 12) | ((uint32_t)(s[0] & 0x3FU) << 6) | (uint32_t)(s[1] & 0x3FU);
+            s += 2;
+        } else if ((b0 & 0xF8U) == 0xF0U && (s[0] & 0xC0U) == 0x80U &&
+                   (s[1] & 0xC0U) == 0x80U && (s[2] & 0xC0U) == 0x80U) {
+            cp = ((uint32_t)(b0 & 0x07U) << 18) | ((uint32_t)(s[0] & 0x3FU) << 12) |
+                 ((uint32_t)(s[1] & 0x3FU) << 6) | (uint32_t)(s[2] & 0x3FU);
+            s += 3;
+        } else {
+            cp = b0;
+        }
+        if (cp <= 0xFFFFU) {
+            dst[out++] = (uint16_t)cp;
+        } else if (cp <= 0x10FFFFU) {
+            if (out + 2 >= cap) break;
+            cp -= 0x10000U;
+            dst[out++] = (uint16_t)(0xD800U + (cp >> 10));
+            dst[out++] = (uint16_t)(0xDC00U + (cp & 0x3FFU));
+        }
+    }
+    dst[out] = 0;
     return out;
 }
 
@@ -421,7 +464,6 @@ static const char *win32_getenv_or_synth(const char *name, char *buf, size_t cap
     }
     return NULL;
 }
-extern void win32_set_last_error(uint32_t err);
 static void w_GetEnvironmentVariableA(CPU64 *c, void *ud) {
     (void)ud;
     char sbuf[1024];
@@ -545,275 +587,6 @@ static void w_GetNumaProcessorNode(CPU64 *c, void *ud)     { (void)ud; if (c->rd
 static void w_GetNumaNodeProcessorMask(CPU64 *c, void *ud) { (void)ud; if (c->rdx) W64(c->rdx, 0xFFULL); c->rax = 1; }
 static void w_SwitchToThread(CPU64 *c, void *ud) { (void)ud; sched_yield(); c->rax = 1; }
 static void w_SleepEx(CPU64 *c, void *ud) { (void)ud; usleep((useconds_t)c->rcx * 1000U); c->rax = 0; }
-static void w_SetUnhandledExceptionFilter(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
-static void w_UnhandledExceptionFilter(CPU64 *c, void *ud)    { (void)ud; c->rax = 0; }
-static void w_RtlCaptureStackBackTrace(CPU64 *c, void *ud)    { (void)ud; c->rax = 0; }
-/* ---- Win64 .pdata / SEH / Vectored Exception Handlers ---- */
-static const RTModuleSpec *seh_find_module(uint64_t pc) {
-    for (size_t i = 0; i < g_rt_module_count; i++) {
-        uint64_t lo = g_rt_modules[i].map_addr;
-        uint64_t hi = lo + g_rt_modules[i].mem_size;
-        if (pc >= lo && pc < hi) return &g_rt_modules[i];
-    }
-    return NULL;
-}
-
-static uint64_t seh_lookup_pdata(uint64_t pc, uint64_t *out_base) {
-    const RTModuleSpec *m = seh_find_module(pc);
-    if (!m || m->mem_size < 0x100) {
-        if (out_base) *out_base = 0;
-        return 0;
-    }
-    uint64_t base = m->map_addr;
-    if (out_base) *out_base = base;
-    if (R16(base) != 0x5A4DU) return 0; /* "MZ" */
-    uint32_t pe = R32(base + 0x3C);
-    if ((uint64_t)pe + 0x108 > m->mem_size) return 0;
-    if (R32(base + pe) != 0x00004550U || R16(base + pe + 24) != 0x020BU) return 0;
-    /* PE32+ OptionalHeader DataDirectory[3] = Exception Table (.pdata) */
-    uint32_t pdata_rva = R32(base + pe + 24 + 112 + 3 * 8);
-    uint32_t pdata_sz  = R32(base + pe + 24 + 112 + 3 * 8 + 4);
-    if (!pdata_rva || pdata_sz < 12 || (uint64_t)pdata_rva + pdata_sz > m->mem_size) return 0;
-    uint32_t rva = (uint32_t)(pc - base);
-    size_t lo = 0, hi = pdata_sz / 12;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        uint64_t ent = base + pdata_rva + mid * 12ULL;
-        uint32_t beg = R32(ent + 0);
-        uint32_t end = R32(ent + 4);
-        if (rva < beg) hi = mid;
-        else if (rva >= end) lo = mid + 1;
-        else return ent;
-    }
-    return 0;
-}
-
-static void seh_capture_context(const CPU64 *c, uint64_t ctx_va) {
-    if (!ctx_va) return;
-    memset((void *)(uintptr_t)ctx_va, 0, 1232);
-    W32(ctx_va + 0x30, 0x0010001FU); /* CONTEXT_AMD64 | CONTEXT_FULL */
-    W32(ctx_va + 0x34, c->mxcsr);
-    uint32_t ef = 0x202U | (c->cf & 1U) | ((c->pf & 1U) << 2) | ((c->af & 1U) << 4)
-                | ((c->zf & 1U) << 6) | ((c->sf & 1U) << 7) | ((c->df & 1U) << 10) | ((c->of & 1U) << 11);
-    W32(ctx_va + 0x44, ef);
-    W64(ctx_va + 0x78, c->rax); W64(ctx_va + 0x80, c->rcx);
-    W64(ctx_va + 0x88, c->rdx); W64(ctx_va + 0x90, c->rbx);
-    W64(ctx_va + 0x98, c->rsp + 8ULL); W64(ctx_va + 0xA0, c->rbp);
-    W64(ctx_va + 0xA8, c->rsi); W64(ctx_va + 0xB0, c->rdi);
-    W64(ctx_va + 0xB8, c->r8);  W64(ctx_va + 0xC0, c->r9);
-    W64(ctx_va + 0xC8, c->r10); W64(ctx_va + 0xD0, c->r11);
-    W64(ctx_va + 0xD8, c->r12); W64(ctx_va + 0xE0, c->r13);
-    W64(ctx_va + 0xE8, c->r14); W64(ctx_va + 0xF0, c->r15);
-    W64(ctx_va + 0xF8, c->rsp ? R64(c->rsp) : c->rip);
-    for (int i = 0; i < 16; i++) W128(ctx_va + 0x1A0ULL + (uint64_t)i * 16ULL, c->xmm[i]);
-}
-
-static void w_RtlLookupFunctionEntry(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t base = 0;
-    uint64_t ent = seh_lookup_pdata(c->rcx, &base);
-    if (c->rdx) W64(c->rdx, base);
-    c->rax = ent;
-}
-
-static void w_RtlCaptureContext(CPU64 *c, void *ud) {
-    (void)ud;
-    seh_capture_context(c, c->rcx);
-}
-
-static void w_RtlPcToFileHeader(CPU64 *c, void *ud) {
-    (void)ud;
-    const RTModuleSpec *m = seh_find_module(c->rcx);
-    uint64_t base = m ? m->map_addr : 0;
-    if (c->rdx) W64(c->rdx, base);
-    c->rax = base;
-}
-
-static void seh_apply_context(CPU64 *c, uint64_t ctx_va) {
-    if (!ctx_va) return;
-    c->mxcsr = R32(ctx_va + 0x34);
-    uint32_t ef = R32(ctx_va + 0x44);
-    c->cf = (uint8_t)(ef & 1U); c->pf = (uint8_t)((ef >> 2) & 1U); c->af = (uint8_t)((ef >> 4) & 1U);
-    c->zf = (uint8_t)((ef >> 6) & 1U); c->sf = (uint8_t)((ef >> 7) & 1U);
-    c->df = (uint8_t)((ef >> 10) & 1U); c->of = (uint8_t)((ef >> 11) & 1U);
-    c->rax = R64(ctx_va + 0x78); c->rcx = R64(ctx_va + 0x80);
-    c->rdx = R64(ctx_va + 0x88); c->rbx = R64(ctx_va + 0x90);
-    c->rsp = R64(ctx_va + 0x98); c->rbp = R64(ctx_va + 0xA0);
-    c->rsi = R64(ctx_va + 0xA8); c->rdi = R64(ctx_va + 0xB0);
-    c->r8  = R64(ctx_va + 0xB8); c->r9  = R64(ctx_va + 0xC0);
-    c->r10 = R64(ctx_va + 0xC8); c->r11 = R64(ctx_va + 0xD0);
-    c->r12 = R64(ctx_va + 0xD8); c->r13 = R64(ctx_va + 0xE0);
-    c->r14 = R64(ctx_va + 0xE8); c->r15 = R64(ctx_va + 0xF0);
-    c->rip = R64(ctx_va + 0xF8);
-    for (int i = 0; i < 16; i++) c->xmm[i] = R128(ctx_va + 0x1A0ULL + (uint64_t)i * 16ULL);
-}
-
-static uint64_t seh_root_fn_addr(uint64_t image_base, uint64_t fn_entry) {
-    for (int hop = 0; hop < 8 && fn_entry; hop++) {
-        uint32_t uw_rva = R32(fn_entry + 8);
-        if (uw_rva & 1U) { fn_entry = image_base + (uw_rva & ~1U); continue; }
-        uint64_t uw = image_base + uw_rva;
-        uint8_t flags = R8(uw + 0) >> 3;
-        if (flags & 4U) {
-            uint8_t ncodes = R8(uw + 2);
-            uint32_t aligned = (ncodes + 1U) & ~1U;
-            fn_entry = uw + 4ULL + (uint64_t)aligned * 2ULL;
-            continue;
-        }
-        return image_base + (uint64_t)R32(fn_entry + 0);
-    }
-    return fn_entry ? (image_base + (uint64_t)R32(fn_entry + 0)) : 0ULL;
-}
-
-static uint64_t seh_virtual_unwind_step(
-    uint32_t handler_type, uint64_t image_base, uint64_t control_pc,
-    uint64_t fn_entry, uint64_t ctx_va, uint64_t *out_hdata, uint64_t *out_est_frame
-) {
-    if (!ctx_va || !fn_entry || !image_base) return 0;
-    uint64_t rsp = R64(ctx_va + 0x98);
-    uint64_t est = 0;
-    int est_set = 0;
-    uint64_t handler_va = 0;
-    uint64_t hdata_va = 0;
-    uint64_t cur_fn = fn_entry;
-    uint64_t cur_pc = control_pc;
-
-    for (int hop = 0; hop < 8 && cur_fn; hop++) {
-        uint32_t beg_rva = R32(cur_fn + 0);
-        uint32_t uw_rva  = R32(cur_fn + 8);
-        if (uw_rva & 1U) { /* runtime function indirect */
-            cur_fn = image_base + (uw_rva & ~1U);
-            beg_rva = R32(cur_fn + 0);
-            uw_rva  = R32(cur_fn + 8);
-        }
-        uint64_t uw = image_base + uw_rva;
-        uint8_t flags = R8(uw + 0) >> 3;
-        uint8_t ncodes = R8(uw + 2);
-        uint8_t fpreg_off = R8(uw + 3);
-        uint8_t fpreg = fpreg_off & 0x0FU;
-        uint8_t fpoff = fpreg_off >> 4;
-        if (!est_set) {
-            est = fpreg ? (R64(ctx_va + 0x78ULL + (uint64_t)fpreg * 8ULL) - (uint64_t)fpoff * 16ULL) : rsp;
-            est_set = 1;
-        }
-        uint32_t prolog_off = (hop == 0 && cur_pc >= image_base + beg_rva)
-                              ? (uint32_t)(cur_pc - (image_base + beg_rva)) : 0xFFFFU;
-        for (uint32_t i = 0; i < ncodes; ) {
-            uint8_t coff = R8(uw + 4 + i * 2ULL);
-            uint8_t op_info = R8(uw + 4 + i * 2ULL + 1);
-            uint8_t op = op_info & 0x0FU;
-            uint8_t info = op_info >> 4;
-            uint32_t step = 1;
-            if (op == 1) step = (info == 0) ? 2 : 3;
-            else if (op == 4 || op == 8) step = 2;
-            else if (op == 5 || op == 9) step = 3;
-            if (coff <= prolog_off) {
-                if (op == 0) {
-                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp));
-                    rsp += 8;
-                } else if (op == 1) {
-                    uint64_t sz = (info == 0) ? ((uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 8ULL)
-                                              : (uint64_t)R32(uw + 4 + (i + 1) * 2ULL);
-                    rsp += sz;
-                } else if (op == 2) {
-                    rsp += ((uint64_t)info + 1ULL) * 8ULL;
-                } else if (op == 3 && fpreg) {
-                    rsp = R64(ctx_va + 0x78ULL + (uint64_t)fpreg * 8ULL) - (uint64_t)fpoff * 16ULL;
-                } else if (op == 4) {
-                    uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 8ULL;
-                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
-                } else if (op == 5) {
-                    uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
-                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
-                } else if (op == 8) {
-                    uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 16ULL;
-                    W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
-                } else if (op == 9) {
-                    uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
-                    W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
-                } else if (op == 10) {
-                    rsp += info ? 48ULL : 40ULL;
-                }
-            }
-            i += step;
-        }
-        uint32_t aligned_codes = (ncodes + 1U) & ~1U;
-        uint64_t tail = uw + 4ULL + (uint64_t)aligned_codes * 2ULL;
-        if (flags & 4U /* UNW_FLAG_CHAININFO */) {
-            cur_fn = tail;
-            continue;
-        }
-        if ((flags & handler_type) && (flags & 0x3U)) {
-            uint32_t hrva = R32(tail);
-            if (hrva) handler_va = image_base + hrva;
-            hdata_va = tail + 4ULL;
-        }
-        break;
-    }
-    uint64_t ret_ip = R64(rsp);
-    W64(ctx_va + 0xF8, ret_ip);
-    W64(ctx_va + 0x98, rsp + 8ULL);
-    if (out_est_frame) *out_est_frame = est;
-    if (out_hdata)     *out_hdata = hdata_va;
-    return handler_va;
-}
-
-static void w_RtlVirtualUnwind(CPU64 *c, void *ud) {
-    (void)ud;
-    uint32_t handler_type = (uint32_t)c->rcx;
-    uint64_t image_base   = c->rdx;
-    uint64_t control_pc   = c->r8;
-    uint64_t fn_entry     = c->r9;
-    uint64_t ctx_va       = win64_arg_i(c, 4);
-    uint64_t p_hdata      = win64_arg_i(c, 5);
-    uint64_t p_est_frame  = win64_arg_i(c, 6);
-    uint64_t hdata = 0, est = 0;
-    uint64_t h = seh_virtual_unwind_step(handler_type, image_base, control_pc, fn_entry, ctx_va, &hdata, &est);
-    if (p_hdata)     W64(p_hdata, hdata);
-    if (p_est_frame) W64(p_est_frame, est);
-    c->rax = h;
-}
-
-#define MAX_VEH 32
-static uint64_t g_veh_list[MAX_VEH];
-static int      g_veh_count = 0;
-static pthread_mutex_t g_veh_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static void w_AddVectoredExceptionHandler(CPU64 *c, void *ud) {
-    (void)ud;
-    uint32_t first = (uint32_t)c->rcx;
-    uint64_t fn = c->rdx;
-    if (!fn) { c->rax = 0; return; }
-    pthread_mutex_lock(&g_veh_mu);
-    if (g_veh_count < MAX_VEH) {
-        if (first && g_veh_count > 0) {
-            memmove(&g_veh_list[1], &g_veh_list[0], (size_t)g_veh_count * sizeof(uint64_t));
-            g_veh_list[0] = fn;
-        } else {
-            g_veh_list[g_veh_count] = fn;
-        }
-        g_veh_count++;
-    }
-    pthread_mutex_unlock(&g_veh_mu);
-    c->rax = fn;
-}
-
-static void w_RemoveVectoredExceptionHandler(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t h = c->rcx;
-    int removed = 0;
-    pthread_mutex_lock(&g_veh_mu);
-    for (int i = 0; i < g_veh_count; i++) {
-        if (g_veh_list[i] == h) {
-            memmove(&g_veh_list[i], &g_veh_list[i + 1], (size_t)(g_veh_count - 1 - i) * sizeof(uint64_t));
-            g_veh_count--;
-            removed = 1;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_veh_mu);
-    c->rax = (uint64_t)removed;
-}
 static void w_TerminateProcess(CPU64 *c, void *ud) {
     (void)ud;
     if (getenv("ELF64_TRACE")) {
@@ -956,9 +729,9 @@ static uint64_t open_win_file(const char *path, uint32_t access, uint32_t disp) 
     if (getenv("ELF64_TRACE")) {
         fprintf(stderr, "[fs] open('%s', flags=0x%x) -> fd=%d\n", px, flags, fd);
     }
-    if (fd < 0) { win32_set_last_error((errno == EACCES) ? 5U : 2U); return (uint64_t)-1LL; }
+    if (fd < 0) { win32_set_last_error((errno == EACCES) ? 5U : 2U); return WIN32_INVALID_HANDLE; }
     win32_set_last_error(0);
-    return 0x20000ULL + (uint64_t)fd;
+    return win32_fd_to_handle(fd);
 }
 /* ---- File Mapping (CreateFileMappingA/W, MapViewOfFile, UnmapViewOfFile) ---- */
 typedef struct {
@@ -973,15 +746,15 @@ typedef struct {
     size_t len;
 } WinMapView;
 
-#define MAX_WIN_MAPS  128
+#define MAX_WIN_MAPS  WIN32_HANDLE_MAP_MAX
 #define MAX_WIN_VIEWS 256
 static WinFileMap g_win_maps[MAX_WIN_MAPS];
 static WinMapView g_win_views[MAX_WIN_VIEWS];
 static pthread_mutex_t g_win_map_mu = PTHREAD_MUTEX_INITIALIZER;
 
 int win32_close_file_mapping(uint64_t h) {
-    if (h < 0x50000ULL || h >= 0x50000ULL + MAX_WIN_MAPS) return 0;
-    uint64_t idx = h - 0x50000ULL;
+    if (h < WIN32_HANDLE_MAP_BASE || h >= WIN32_HANDLE_MAP_BASE + MAX_WIN_MAPS) return 0;
+    uint64_t idx = h - WIN32_HANDLE_MAP_BASE;
     pthread_mutex_lock(&g_win_map_mu);
     if (g_win_maps[idx].used) {
         if (g_win_maps[idx].fd >= 0) close(g_win_maps[idx].fd);
@@ -1000,9 +773,9 @@ static void w_CreateFileMappingCommon(CPU64 *c, void *ud) {
     uint32_t max_lo = (uint32_t)win64_arg_i(c, 4);
     uint64_t max_sz = ((uint64_t)max_hi << 32) | (uint64_t)max_lo;
     int fd = -1;
-    if (hfile != (uint64_t)-1LL) {
-        if (hfile < 0x20000ULL || hfile >= 0x30000ULL) { c->rax = 0; return; }
-        int orig_fd = (int)(hfile - 0x20000ULL);
+    if (hfile != WIN32_INVALID_HANDLE) {
+        int orig_fd = win32_handle_to_fd(hfile);
+        if (orig_fd < 0) { c->rax = 0; return; }
         struct stat st;
         if (fstat(orig_fd, &st) != 0) { c->rax = 0; return; }
         if (max_sz == 0) max_sz = (size_t)st.st_size;
@@ -1013,13 +786,13 @@ static void w_CreateFileMappingCommon(CPU64 *c, void *ud) {
     }
     pthread_mutex_lock(&g_win_map_mu);
     uint64_t out_h = 0;
-    for (int i = 0; i < MAX_WIN_MAPS; i++) {
+    for (uint32_t i = 0; i < MAX_WIN_MAPS; i++) {
         if (!g_win_maps[i].used) {
             g_win_maps[i].used = 1;
             g_win_maps[i].fd = fd;
             g_win_maps[i].max_sz = (size_t)max_sz;
             g_win_maps[i].prot = fl_prot;
-            out_h = 0x50000ULL + (uint64_t)i;
+            out_h = WIN32_HANDLE_MAP_BASE + (uint64_t)i;
             break;
         }
     }
@@ -1034,8 +807,8 @@ static void w_MapViewOfFile(CPU64 *c, void *ud) {
     uint32_t access = (uint32_t)c->rdx;
     uint64_t off = ((uint64_t)(uint32_t)c->r8 << 32) | (uint64_t)(uint32_t)c->r9;
     size_t nbytes = (size_t)win64_arg_i(c, 4);
-    if (hmap < 0x50000ULL || hmap >= 0x50000ULL + MAX_WIN_MAPS) { c->rax = 0; return; }
-    uint64_t idx = hmap - 0x50000ULL;
+    if (hmap < WIN32_HANDLE_MAP_BASE || hmap >= WIN32_HANDLE_MAP_BASE + MAX_WIN_MAPS) { c->rax = 0; return; }
+    uint64_t idx = hmap - WIN32_HANDLE_MAP_BASE;
     pthread_mutex_lock(&g_win_map_mu);
     if (!g_win_maps[idx].used) { pthread_mutex_unlock(&g_win_map_mu); c->rax = 0; return; }
     int fd = g_win_maps[idx].fd;
@@ -1088,7 +861,7 @@ static void w_CreateFileW(CPU64 *c, void *ud) {
 }
 static void w_ReadFile(CPU64 *c, void *ud) {
     (void)ud;
-    int fd = (c->rcx == 1) ? STDIN_FILENO : ((c->rcx >= 0x20000ULL && c->rcx < 0x30000ULL) ? (int)(c->rcx - 0x20000ULL) : -1);
+    int fd = (c->rcx == 1) ? STDIN_FILENO : win32_handle_to_fd(c->rcx);
     if (fd < 0) { c->rax = 0; return; }
     uint64_t ov = win64_arg_i(c, 4);
     ssize_t n;
@@ -1113,17 +886,18 @@ static void w_GetOverlappedResult(CPU64 *c, void *ud) {
 }
 static void w_GetFileSizeEx(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx < 0x20000ULL || c->rcx >= 0x30000ULL) { c->rax = 0; return; }
+    int fd = win32_handle_to_fd(c->rcx);
     struct stat st;
-    if (fstat((int)(c->rcx - 0x20000ULL), &st) != 0) { c->rax = 0; return; }
+    if (fd < 0 || fstat(fd, &st) != 0) { c->rax = 0; return; }
     if (c->rdx) W64(c->rdx, (uint64_t)st.st_size);
     c->rax = 1;
 }
 static void w_SetFilePointerEx(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx < 0x20000ULL || c->rcx >= 0x30000ULL) { c->rax = 0; return; }
+    int fd = win32_handle_to_fd(c->rcx);
+    if (fd < 0) { c->rax = 0; return; }
     int whence = (c->r9 == 1) ? SEEK_CUR : ((c->r9 == 2) ? SEEK_END : SEEK_SET);
-    off_t r = lseek((int)(c->rcx - 0x20000ULL), (off_t)c->rdx, whence);
+    off_t r = lseek(fd, (off_t)c->rdx, whence);
     if (r < 0) { c->rax = 0; return; }
     if (c->r8) W64(c->r8, (uint64_t)r);
     c->rax = 1;
@@ -1153,7 +927,7 @@ typedef struct {
     char  pattern[256];
 } WinFindObj;
 
-static WinFindObj *g_finds[64];
+static WinFindObj *g_finds[WIN32_HANDLE_FIND_MAX];
 
 static int match_wildcard(const char *pat, const char *str) {
     while (*pat) {
@@ -1226,79 +1000,80 @@ static uint64_t start_find(const char *win_spec, uint64_t data_va, int is_wide) 
         closedir(d); free(fo);
         return (uint64_t)-1LL;
     }
-    for (int i = 0; i < 64; i++) {
-        if (!g_finds[i]) { g_finds[i] = fo; return 0x40000ULL + (uint64_t)i; }
+    for (uint32_t i = 0; i < WIN32_HANDLE_FIND_MAX; i++) {
+        if (!g_finds[i]) { g_finds[i] = fo; return WIN32_HANDLE_FIND_BASE + (uint64_t)i; }
     }
     closedir(d); free(fo);
-    return (uint64_t)-1LL;
+    return WIN32_INVALID_HANDLE;
 }
 
-static void w_FindFirstFileA(CPU64 *c, void *ud)   { (void)ud; c->rax = c->rcx ? start_find((const char *)(uintptr_t)c->rcx, c->rdx, 0) : (uint64_t)-1LL; }
-static void w_FindFirstFileExA(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx ? start_find((const char *)(uintptr_t)c->rcx, c->r8, 0) : (uint64_t)-1LL; }
+static void w_FindFirstFileA(CPU64 *c, void *ud)   { (void)ud; c->rax = c->rcx ? start_find((const char *)(uintptr_t)c->rcx, c->rdx, 0) : WIN32_INVALID_HANDLE; }
+static void w_FindFirstFileExA(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx ? start_find((const char *)(uintptr_t)c->rcx, c->r8, 0) : WIN32_INVALID_HANDLE; }
 static void w_FindFirstFileW(CPU64 *c, void *ud) {
     (void)ud;
-    if (!c->rcx) { c->rax = (uint64_t)-1LL; return; }
+    if (!c->rcx) { c->rax = WIN32_INVALID_HANDLE; return; }
     char u8[1024]; w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     c->rax = start_find(u8, c->rdx, 1);
 }
 static void w_FindFirstFileExW(CPU64 *c, void *ud) {
     (void)ud;
-    if (!c->rcx) { c->rax = (uint64_t)-1LL; return; }
+    if (!c->rcx) { c->rax = WIN32_INVALID_HANDLE; return; }
     char u8[1024]; w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     c->rax = start_find(u8, c->r8, 1);
 }
 static void w_FindNextFileA(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx < 0x40000ULL || c->rcx >= 0x40000ULL + 64) { c->rax = 0; return; }
-    WinFindObj *fo = g_finds[c->rcx - 0x40000ULL];
+    if (c->rcx < WIN32_HANDLE_FIND_BASE || c->rcx >= WIN32_HANDLE_FIND_BASE + WIN32_HANDLE_FIND_MAX) { c->rax = 0; return; }
+    WinFindObj *fo = g_finds[c->rcx - WIN32_HANDLE_FIND_BASE];
     c->rax = fo ? (uint64_t)fill_find_next(fo, c->rdx, 0) : 0;
 }
 static void w_FindNextFileW(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx < 0x40000ULL || c->rcx >= 0x40000ULL + 64) { c->rax = 0; return; }
-    WinFindObj *fo = g_finds[c->rcx - 0x40000ULL];
+    if (c->rcx < WIN32_HANDLE_FIND_BASE || c->rcx >= WIN32_HANDLE_FIND_BASE + WIN32_HANDLE_FIND_MAX) { c->rax = 0; return; }
+    WinFindObj *fo = g_finds[c->rcx - WIN32_HANDLE_FIND_BASE];
     c->rax = fo ? (uint64_t)fill_find_next(fo, c->rdx, 1) : 0;
 }
 static void w_FindClose(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx >= 0x40000ULL && c->rcx < 0x40000ULL + 64) {
-        WinFindObj *fo = g_finds[c->rcx - 0x40000ULL];
-        if (fo) { closedir(fo->dir); free(fo); g_finds[c->rcx - 0x40000ULL] = NULL; }
+    if (c->rcx >= WIN32_HANDLE_FIND_BASE && c->rcx < WIN32_HANDLE_FIND_BASE + WIN32_HANDLE_FIND_MAX) {
+        WinFindObj *fo = g_finds[c->rcx - WIN32_HANDLE_FIND_BASE];
+        if (fo) { closedir(fo->dir); free(fo); g_finds[c->rcx - WIN32_HANDLE_FIND_BASE] = NULL; }
     }
     c->rax = 1;
 }
 
 static void w_GetFileSize(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx < 0x20000ULL || c->rcx >= 0x30000ULL) { c->rax = 0xFFFFFFFFU; return; }
+    int fd = win32_handle_to_fd(c->rcx);
     struct stat st;
-    if (fstat((int)(c->rcx - 0x20000ULL), &st) != 0) { c->rax = 0xFFFFFFFFU; return; }
+    if (fd < 0 || fstat(fd, &st) != 0) { c->rax = 0xFFFFFFFFU; return; }
     if (c->rdx) W32(c->rdx, (uint32_t)((uint64_t)st.st_size >> 32));
     c->rax = (uint32_t)st.st_size;
 }
 static void w_SetFilePointer(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx < 0x20000ULL || c->rcx >= 0x30000ULL) { c->rax = 0xFFFFFFFFU; return; }
+    int fd = win32_handle_to_fd(c->rcx);
+    if (fd < 0) { c->rax = 0xFFFFFFFFU; return; }
     int64_t dist = (int32_t)c->rdx;
     if (c->r8) dist = ((int64_t)(int32_t)R32(c->r8) << 32) | (uint32_t)c->rdx;
     int whence = (c->r9 == 1) ? SEEK_CUR : ((c->r9 == 2) ? SEEK_END : SEEK_SET);
-    off_t r = lseek((int)(c->rcx - 0x20000ULL), (off_t)dist, whence);
+    off_t r = lseek(fd, (off_t)dist, whence);
     if (r < 0) { c->rax = 0xFFFFFFFFU; return; }
     if (c->r8) W32(c->r8, (uint32_t)((uint64_t)r >> 32));
     c->rax = (uint32_t)r;
 }
 static void w_SetEndOfFile(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx < 0x20000ULL || c->rcx >= 0x30000ULL) { c->rax = 0; return; }
-    int fd = (int)(c->rcx - 0x20000ULL);
+    int fd = win32_handle_to_fd(c->rcx);
+    if (fd < 0) { c->rax = 0; return; }
     off_t pos = lseek(fd, 0, SEEK_CUR);
     c->rax = (pos >= 0 && ftruncate(fd, pos) == 0) ? 1 : 0;
 }
 static void w_GetFileInformationByHandle(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx < 0x20000ULL || c->rcx >= 0x30000ULL || !c->rdx) { c->rax = 0; return; }
+    int fd = win32_handle_to_fd(c->rcx);
     struct stat st;
-    if (fstat((int)(c->rcx - 0x20000ULL), &st) != 0) { c->rax = 0; return; }
+    if (fd < 0 || !c->rdx || fstat(fd, &st) != 0) { c->rax = 0; return; }
     memset((void *)(uintptr_t)c->rdx, 0, 52);
     W32(c->rdx + 0, S_ISDIR(st.st_mode) ? 0x10U : 0x80U);
     W32(c->rdx + 32, (uint32_t)((uint64_t)st.st_size >> 32));
@@ -1328,97 +1103,6 @@ static void w_CryptGenRandom(CPU64 *c, void *ud) {
     c->rax = 1;
 }
 static void w_CryptReleaseContext(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
-static _Thread_local uint8_t g_seh_raise_ctx[8][1232];
-static _Thread_local int     g_seh_raise_depth = 0;
-
-static void w_RaiseException(CPU64 *c, void *ud) {
-    (void)ud;
-    uint32_t code = (uint32_t)c->rcx;
-    uint32_t flags = (uint32_t)c->rdx;
-    uint32_t nargs = (uint32_t)c->r8;
-    uint64_t args_va = c->r9;
-    /* MS_VC_EXCEPTION (SetThreadName) is informational — ignore silently. */
-    if (code == 0x406D1388U) return;
-    if (nargs > 15) nargs = 15;
-    uint8_t exc_rec[152];
-    uint8_t ctx_buf[1232];
-    memset(exc_rec, 0, sizeof(exc_rec));
-    W32((uint64_t)(uintptr_t)exc_rec + 0, code);
-    W32((uint64_t)(uintptr_t)exc_rec + 4, flags);
-    W64((uint64_t)(uintptr_t)exc_rec + 16, c->rsp ? R64(c->rsp) : c->rip);
-    W32((uint64_t)(uintptr_t)exc_rec + 24, nargs);
-    if (args_va && nargs) {
-        memcpy(exc_rec + 32, (const void *)(uintptr_t)args_va, (size_t)nargs * 8);
-    }
-    seh_capture_context(c, (uint64_t)(uintptr_t)ctx_buf);
-    uint64_t exc_ptrs[2] = { (uint64_t)(uintptr_t)exc_rec, (uint64_t)(uintptr_t)ctx_buf };
-
-    uint64_t vehs[MAX_VEH];
-    int nveh = 0;
-    pthread_mutex_lock(&g_veh_mu);
-    nveh = g_veh_count;
-    for (int i = 0; i < nveh; i++) vehs[i] = g_veh_list[i];
-    pthread_mutex_unlock(&g_veh_mu);
-    for (int i = 0; i < nveh; i++) {
-        int32_t disp = (int32_t)rt_invoke_win64(c, vehs[i], (uint64_t)(uintptr_t)exc_ptrs, 0, 0, 0, 0, 0);
-        if (disp == -1 /* EXCEPTION_CONTINUE_EXECUTION */) return;
-    }
-
-    /* Phase 1 Windows x64 .pdata SEH / Itanium C++ exception dispatch.
-     * Save original guest CONTEXT so RtlUnwindEx called from inside a Phase 1
-     * personality handler unwinds the real guest stack rather than rt_invoke_win64. */
-    int saved_depth = g_seh_raise_depth;
-    if (g_seh_raise_depth < 8) {
-        memcpy(g_seh_raise_ctx[g_seh_raise_depth], ctx_buf, 1232);
-        g_seh_raise_depth++;
-    }
-    uint8_t walk_ctx[1232], next_ctx[1232];
-    memcpy(walk_ctx, ctx_buf, sizeof(walk_ctx));
-    uint64_t hist_tbl[26] = {0};
-    for (int depth = 0; depth < 64; depth++) {
-        uint64_t cur_rip = R64((uint64_t)(uintptr_t)walk_ctx + 0xF8);
-        if (cur_rip < 0x10000ULL) break;
-        uint64_t img_base = 0;
-        uint64_t lookup_pc = cur_rip;
-        uint64_t rf = seh_lookup_pdata(lookup_pc, &img_base);
-        if (!rf) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
-        if (!rf) {
-            /* Leaf function: pop return address */
-            uint64_t sp = R64((uint64_t)(uintptr_t)walk_ctx + 0x98);
-            if (sp < 0x10000ULL) break;
-            W64((uint64_t)(uintptr_t)walk_ctx + 0xF8, R64(sp));
-            W64((uint64_t)(uintptr_t)walk_ctx + 0x98, sp + 8ULL);
-            continue;
-        }
-        memcpy(next_ctx, walk_ctx, sizeof(next_ctx));
-        uint64_t hdata = 0, est_frame = 0;
-        uint64_t handler = seh_virtual_unwind_step(
-            1U /* UNW_FLAG_EHANDLER */, img_base, lookup_pc, rf,
-            (uint64_t)(uintptr_t)next_ctx, &hdata, &est_frame
-        );
-        if (handler && rt_is_lifted_code(handler)) {
-            uint64_t disp_ctx[10] = {
-                lookup_pc, img_base, rf, est_frame, 0,
-                (uint64_t)(uintptr_t)walk_ctx, handler, hdata,
-                (uint64_t)(uintptr_t)hist_tbl, 0
-            };
-            uint64_t d = rt_invoke_win64(
-                c, handler,
-                (uint64_t)(uintptr_t)exc_rec, est_frame,
-                (uint64_t)(uintptr_t)walk_ctx, (uint64_t)(uintptr_t)disp_ctx,
-                0, 0
-            );
-            if ((uint32_t)d == 0U /* ExceptionContinueExecution */) {
-                g_seh_raise_depth = saved_depth;
-                seh_apply_context(c, (uint64_t)(uintptr_t)walk_ctx);
-                return;
-            }
-        }
-        memcpy(walk_ctx, next_ctx, sizeof(walk_ctx));
-    }
-    g_seh_raise_depth = saved_depth;
-    fprintf(stderr, "elf64-recomp: unhandled guest RaiseException code=0x%x flags=0x%x\n", code, flags);
-}
 
 static void w_GetConsoleMode(CPU64 *c, void *ud) { (void)ud; if (c->rdx) W32(c->rdx, 7); c->rax = 1; }
 static void w_GetConsoleScreenBufferInfo(CPU64 *c, void *ud) {
@@ -1593,7 +1277,7 @@ static void w_BCryptGenRandom(CPU64 *c, void *ud) {
     if (c->rdx && c->r8) arc4random_buf((void *)(uintptr_t)c->rdx, (size_t)(uint32_t)c->r8);
     c->rax = 0; /* STATUS_SUCCESS */
 }
-static void w_CreateMutexA(CPU64 *c, void *ud)     { (void)ud; c->rax = 0x30001ULL; }
+static void w_CreateMutexA(CPU64 *c, void *ud)     { (void)ud; c->rax = WIN32_HANDLE_MUTEX_DUMMY; }
 static void w_ret_0(CPU64 *c, void *ud)  { (void)ud; c->rax = 0; }
 static void w_ret_1(CPU64 *c, void *ud)  { (void)ud; c->rax = 1; }
 static void w_ret_err2(CPU64 *c, void *ud){ (void)ud; c->rax = 2; /* ERROR_FILE_NOT_FOUND */ }
@@ -1640,7 +1324,7 @@ static void w_GetDiskFreeSpaceExA(CPU64 *c, void *ud) {
 }
 static void w_GetFileTime(CPU64 *c, void *ud) {
     (void)ud;
-    int fd = (c->rcx >= 0x20000ULL && c->rcx < 0x30000ULL) ? (int)(c->rcx - 0x20000ULL) : -1;
+    int fd = win32_handle_to_fd(c->rcx);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) != 0) { c->rax = 0; return; }
     uint64_t ft = ((uint64_t)st.st_mtime + 11644473600ULL) * 10000000ULL;
@@ -1730,8 +1414,8 @@ static void w_CreatePipe(CPU64 *c, void *ud) {
     (void)ud;
     int fds[2];
     if (pipe(fds) != 0) { c->rax = 0; return; }
-    if (c->rcx) W64(c->rcx, 0x20000ULL + (uint64_t)fds[0]);
-    if (c->rdx) W64(c->rdx, 0x20000ULL + (uint64_t)fds[1]);
+    if (c->rcx) W64(c->rcx, win32_fd_to_handle(fds[0]));
+    if (c->rdx) W64(c->rdx, win32_fd_to_handle(fds[1]));
     c->rax = 1;
 }
 static void w_GetTempFileNameW(CPU64 *c, void *ud) {
@@ -1980,179 +1664,6 @@ static void w_GetLogicalDriveStringsA(CPU64 *c, void *ud) {
     c->rax = 4;
 }
 
-static _Thread_local uint64_t g_seh_target_ctx_va = 0;
-
-static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
-                          uint64_t exc_rec, uint64_t retval,
-                          uint64_t orig_ctx_va, uint64_t hist_va) {
-    if (exc_rec && R32(exc_rec) == 0x80000026U /* STATUS_LONGJUMP */) {
-        uint64_t jmpbuf_va = R64(exc_rec + 0x20);
-        rt_longjmp_unwind(c, jmpbuf_va, retval);
-    }
-
-    uint8_t local_exc[152], uw_ctx[1232], next_ctx[1232];
-    if (!exc_rec) {
-        memset(local_exc, 0, sizeof(local_exc));
-        W32((uint64_t)(uintptr_t)local_exc, 0xC0000027U /* STATUS_UNWIND */);
-        exc_rec = (uint64_t)(uintptr_t)local_exc;
-    }
-    uint32_t orig_flags = R32(exc_rec + 4);
-    /* Nested target-jump from an EXCEPTION_TARGET_UNWIND personality handler
-     * (e.g. LLVM libunwind _GCC_specific_handler installing Rax/Rdx/landing-pad
-     * into the Call #1 target CONTEXT and calling RtlUnwindEx with a scratch ctx). */
-    if ((orig_flags & 0x20U /* EXCEPTION_TARGET_UNWIND */) && target_ip && g_seh_target_ctx_va) {
-        uint64_t tctx = g_seh_target_ctx_va;
-        g_seh_target_ctx_va = 0;
-        if (g_seh_raise_depth > 0) g_seh_raise_depth--;
-        seh_apply_context(c, tctx);
-        if (retval) c->rax = retval;
-        if (R32(exc_rec) == 0x21474343U /* STATUS_GCC_UNWIND */) {
-            c->rdx = R64(exc_rec + 0x38); /* Itanium EH type selector */
-        }
-        uint64_t tf_base = 0;
-        uint64_t tf_rf = seh_lookup_pdata(target_ip, &tf_base);
-        if (tf_rf) {
-            rt_seh_resume(c, seh_root_fn_addr(tf_base, tf_rf), target_frame, target_ip);
-        }
-        return;
-    }
-    W32(exc_rec + 4, orig_flags | 0x2U /* EXCEPTION_UNWINDING */);
-
-    uint64_t ctx_va = orig_ctx_va ? orig_ctx_va : (uint64_t)(uintptr_t)uw_ctx;
-    int popped_raise = 0;
-    if (g_seh_raise_depth > 0) {
-        memcpy((void *)(uintptr_t)ctx_va, g_seh_raise_ctx[g_seh_raise_depth - 1], 1232);
-        popped_raise = 1;
-    } else {
-        seh_capture_context(c, ctx_va);
-    }
-
-    for (int depth = 0; depth < 64; depth++) {
-        uint64_t cur_rip = R64(ctx_va + 0xF8);
-        if (cur_rip < 0x10000ULL) break;
-        uint64_t img_base = 0;
-        uint64_t lookup_pc = cur_rip;
-        uint64_t rf = seh_lookup_pdata(lookup_pc, &img_base);
-        if (!rf) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
-        if (!rf) {
-            uint64_t sp = R64(ctx_va + 0x98);
-            if (sp < 0x10000ULL) break;
-            W64(ctx_va + 0xF8, R64(sp));
-            W64(ctx_va + 0x98, sp + 8ULL);
-            continue;
-        }
-        memcpy(next_ctx, (const void *)(uintptr_t)ctx_va, sizeof(next_ctx));
-        uint64_t hdata = 0, est_frame = 0;
-        uint64_t handler = seh_virtual_unwind_step(
-            2U /* UNW_FLAG_UHANDLER */, img_base, lookup_pc, rf,
-            (uint64_t)(uintptr_t)next_ctx, &hdata, &est_frame
-        );
-        int is_target = (target_frame && est_frame == target_frame) ||
-                        (!target_frame && target_ip &&
-                         target_ip >= img_base + R32(rf) && target_ip < img_base + R32(rf + 4));
-        if (is_target) {
-            W32(exc_rec + 4, orig_flags | 0x22U /* EXCEPTION_UNWINDING | EXCEPTION_TARGET_UNWIND */);
-            W64(ctx_va + 0x78, retval);
-            if (handler && rt_is_lifted_code(handler)) {
-                uint64_t disp_ctx[10] = {
-                    lookup_pc, img_base, rf, est_frame, target_ip,
-                    ctx_va, handler, hdata, hist_va, 0
-                };
-                uint64_t prev_tctx = g_seh_target_ctx_va;
-                g_seh_target_ctx_va = ctx_va;
-                rt_invoke_win64(c, handler, exc_rec, est_frame, ctx_va, (uint64_t)(uintptr_t)disp_ctx, 0, 0);
-                g_seh_target_ctx_va = prev_tctx;
-            }
-            if (popped_raise && g_seh_raise_depth > 0) g_seh_raise_depth--;
-            seh_apply_context(c, ctx_va);
-            if (target_ip) {
-                uint64_t tf_base = 0;
-                uint64_t tf_rf = seh_lookup_pdata(target_ip, &tf_base);
-                uint64_t fn_addr = tf_rf ? seh_root_fn_addr(tf_base, tf_rf) : seh_root_fn_addr(img_base, rf);
-                rt_seh_resume(c, fn_addr, target_frame, target_ip);
-            }
-            c->rax = retval;
-            return;
-        }
-        if (handler && rt_is_lifted_code(handler)) {
-            uint64_t disp_ctx[10] = {
-                lookup_pc, img_base, rf, est_frame, target_ip,
-                ctx_va, handler, hdata, hist_va, 0
-            };
-            rt_invoke_win64(c, handler, exc_rec, est_frame, ctx_va, (uint64_t)(uintptr_t)disp_ctx, 0, 0);
-        }
-        memcpy((void *)(uintptr_t)ctx_va, next_ctx, sizeof(next_ctx));
-    }
-    /* Fallback if target_frame wasn't matched during walk but target_ip is a known landing pad */
-    if (popped_raise && g_seh_raise_depth > 0) g_seh_raise_depth--;
-    if (target_ip) {
-        uint64_t tf_base = 0;
-        uint64_t tf_rf = seh_lookup_pdata(target_ip, &tf_base);
-        if (tf_rf) {
-            seh_apply_context(c, ctx_va);
-            c->rax = retval;
-            rt_seh_resume(c, seh_root_fn_addr(tf_base, tf_rf), target_frame, target_ip);
-        }
-    }
-    c->rax = 0;
-}
-
-static void w_RtlUnwindEx(CPU64 *c, void *ud) {
-    (void)ud;
-    seh_unwind_ex(c, c->rcx, c->rdx, c->r8, c->r9, win64_arg_i(c, 4), win64_arg_i(c, 5));
-}
-
-static void w___C_specific_handler(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t er = c->rcx, est = c->rdx, ctx = c->r8, dc = c->r9;
-    if (!er || !dc) { c->rax = 1; return; }
-    uint64_t ctrl_pc   = R64(dc + 0x00);
-    uint64_t img_base  = R64(dc + 0x08);
-    uint64_t target_ip = R64(dc + 0x20);
-    uint64_t scope_va  = R64(dc + 0x38);
-    uint64_t hist_va   = R64(dc + 0x40);
-    if (!scope_va || !img_base) { c->rax = 1; return; }
-    uint32_t count = R32(scope_va);
-    if (count > 4096) { c->rax = 1; return; }
-    uint32_t rel_pc = (uint32_t)(ctrl_pc - img_base);
-    uint32_t rel_tgt = target_ip ? (uint32_t)(target_ip - img_base) : 0;
-    uint32_t flags = R32(er + 4);
-    uint32_t start_idx = R32(dc + 0x48);
-    if (!(flags & 0x66U)) {
-        for (uint32_t i = start_idx; i < count; i++) {
-            uint64_t rec = scope_va + 4ULL + (uint64_t)i * 16ULL;
-            uint32_t beg = R32(rec + 0), end = R32(rec + 4);
-            uint32_t hdl = R32(rec + 8), jmp = R32(rec + 12);
-            if (rel_pc >= beg && rel_pc < end && jmp) {
-                int32_t disp = 1;
-                if (hdl != 1 && hdl != 0) {
-                    uint64_t ep[2] = { er, ctx };
-                    disp = (int32_t)rt_invoke_win64(c, img_base + hdl, (uint64_t)(uintptr_t)ep, est, 0, 0, 0, 0);
-                }
-                if (disp < 0) { c->rax = 0; return; }
-                if (disp > 0) {
-                    seh_unwind_ex(c, est, img_base + jmp, er, (uint64_t)R32(er), ctx, hist_va);
-                    c->rax = 1;
-                    return;
-                }
-            }
-        }
-    } else {
-        for (uint32_t i = start_idx; i < count; i++) {
-            uint64_t rec = scope_va + 4ULL + (uint64_t)i * 16ULL;
-            uint32_t beg = R32(rec + 0), end = R32(rec + 4);
-            uint32_t hdl = R32(rec + 8), jmp = R32(rec + 12);
-            if (rel_pc >= beg && rel_pc < end) {
-                if ((flags & 0x20U) && rel_tgt >= beg && rel_tgt < end) break;
-                if (jmp == 0 && hdl != 0) {
-                    W32(dc + 0x48, i + 1);
-                    rt_invoke_win64(c, img_base + hdl, 1ULL, est, 0, 0, 0, 0);
-                }
-            }
-        }
-    }
-    c->rax = 1; /* ExceptionContinueSearch */
-}
 static void w_longjmp(CPU64 *c, void *ud) {
     (void)ud;
     rt_longjmp_unwind(c, c->rcx, c->rdx);
@@ -2445,11 +1956,6 @@ static void w_fdopen(CPU64 *c, void *ud) {
     (void)ud;
     c->rax = (uint64_t)(uintptr_t)fdopen((int)c->rcx, c->rdx ? (const char *)(uintptr_t)c->rdx : "r");
 }
-static void w_fileno(CPU64 *c, void *ud) {
-    (void)ud;
-    FILE *f = win_file_ptr(c->rcx);
-    c->rax = f ? (uint64_t)(uint32_t)fileno(f) : (uint64_t)-1LL;
-}
 static void w_filelengthi64(CPU64 *c, void *ud) {
     (void)ud;
     struct stat st;
@@ -2567,28 +2073,6 @@ static void w_wfopen(CPU64 *c, void *ud) {
     cmode[j] = '\0';
     c->rax = (uint64_t)(uintptr_t)fopen(px, cmode);
 }
-static void w_atof(CPU64 *c, void *ud) {
-    (void)ud;
-    c->xmm[0].df[0] = c->rcx ? atof((const char *)(uintptr_t)c->rcx) : 0.0;
-}
-static void w_ferror(CPU64 *c, void *ud) {
-    (void)ud;
-    FILE *f = win_file_ptr(c->rcx);
-    c->rax = f ? (uint64_t)(uint32_t)ferror(f) : 0;
-}
-static void w_fgetpos(CPU64 *c, void *ud) {
-    (void)ud;
-    FILE *f = win_file_ptr(c->rcx);
-    if (!f || !c->rdx) { c->rax = (uint64_t)-1LL; return; }
-    W64(c->rdx, (uint64_t)ftello(f));
-    c->rax = 0;
-}
-static void w_fsetpos(CPU64 *c, void *ud) {
-    (void)ud;
-    FILE *f = win_file_ptr(c->rcx);
-    if (!f || !c->rdx) { c->rax = (uint64_t)-1LL; return; }
-    c->rax = (uint64_t)(int64_t)fseeko(f, (off_t)R64(c->rdx), SEEK_SET);
-}
 static void w_fputc(CPU64 *c, void *ud) {
     (void)ud;
     FILE *f = win_file_ptr(c->rdx);
@@ -2617,12 +2101,6 @@ static void w_vfprintf(CPU64 *c, void *ud) {
     const char *fmt = (const char *)(uintptr_t)c->rdx;
     if (!f || !fmt) { c->rax = 0; return; }
     c->rax = (uint64_t)(int64_t)fputs(fmt, f);
-}
-static void w_remove(CPU64 *c, void *ud) {
-    (void)ud;
-    char px[1024];
-    win_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
-    c->rax = (uint64_t)(int64_t)remove(px);
 }
 static void w_setlocale(CPU64 *c, void *ud) {
     (void)ud;
@@ -3101,20 +2579,6 @@ static void w_strncpy(CPU64 *c, void *ud) {
     if (c->rcx && c->rdx) strncpy((char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx, (size_t)c->r8);
     c->rax = c->rcx;
 }
-static void w_strtol(CPU64 *c, void *ud) {
-    (void)ud;
-    char *endp = NULL;
-    long v = c->rcx ? strtol((const char *)(uintptr_t)c->rcx, &endp, (int)c->r8) : 0;
-    if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)endp);
-    c->rax = (uint64_t)(int64_t)(int32_t)v;
-}
-static void w_strtoul(CPU64 *c, void *ud) {
-    (void)ud;
-    char *endp = NULL;
-    unsigned long v = c->rcx ? strtoul((const char *)(uintptr_t)c->rcx, &endp, (int)c->r8) : 0;
-    if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)endp);
-    c->rax = (uint64_t)(uint32_t)v;
-}
 
 /* ---- Source Engine vstdlib.dll Coroutine_* host-thread implementation ----
  * vstdlib.dll implements cooperative coroutines via raw guest stack copying and
@@ -3357,12 +2821,6 @@ void rt_register_win32_extra(void) {
     REG("GetNumaNodeProcessorMask", w_GetNumaNodeProcessorMask);
     REG("SwitchToThread", w_SwitchToThread); REG("SleepEx", w_SleepEx);
     REG("SetErrorMode", w_ret_0); REG("SetConsoleCtrlHandler", w_ret_1);
-    REG("SetUnhandledExceptionFilter", w_SetUnhandledExceptionFilter);
-    REG("UnhandledExceptionFilter", w_UnhandledExceptionFilter);
-    REG("RtlCaptureStackBackTrace", w_RtlCaptureStackBackTrace);
-    REG("RtlLookupFunctionEntry", w_RtlLookupFunctionEntry);
-    REG("RtlCaptureContext", w_RtlCaptureContext); REG("RtlPcToFileHeader", w_RtlPcToFileHeader);
-    REG("RtlUnwind", w_RtlUnwindEx); REG("RtlUnwindEx", w_RtlUnwindEx); REG("RtlVirtualUnwind", w_RtlVirtualUnwind);
     REG("TerminateProcess", w_TerminateProcess); REG("ExitThread", w_ExitThread);
     REG("FreeLibraryAndExitThread", w_ExitThread);
     /* Filesystem / Console */
@@ -3404,7 +2862,6 @@ void rt_register_win32_extra(void) {
     REG("ConnectNamedPipe", w_ret_0); REG("CreateNamedPipeA", w_ret_inv);
     REG("DeviceIoControl", w_ret_0); REG("GetOverlappedResult", w_GetOverlappedResult);
     REG("PeekNamedPipe", w_ret_0); REG("InterlockedPushEntrySList", w_ret_0);
-    REG("RaiseException", w_RaiseException);
     REG("CryptAcquireContextA", w_CryptAcquireContextA); REG("CryptAcquireContextW", w_CryptAcquireContextA);
     REG("CryptGenRandom", w_CryptGenRandom); REG("CryptReleaseContext", w_CryptReleaseContext);
     REG("SHGetFileInfoW", w_ret_0);
@@ -3561,21 +3018,19 @@ void rt_register_win32_extra(void) {
     REG("_amsg_exit", w_TerminateProcess); REG("_assert", w_ret_0);
     REG("_endthreadex", w_ExitThread); REG("_errno", w_errno_ptr);
     REG("_fdopen", w_fdopen); REG("_filelengthi64", w_filelengthi64);
-    REG("_fileno", w_fileno); REG("_fstat64", w_fstat64);
+    REG("_fstat64", w_fstat64);
     REG("_gmtime64", w_gmtime64); REG("_initterm", w_initterm);
     REG("_lock", w_ret_0); REG("_unlock", w_ret_0);
     REG("_lseeki64", w_lseeki64); REG("_read", w_crt_read); REG("_write", w_crt_write);
     REG("_setjmp", w_ret_0); REG("longjmp", w_longjmp);
     REG("_strdup", w_strdup); REG("_ultoa", w_ultoa);
     REG("_wcsicmp", w_wcsicmp); REG("_wfopen", w_wfopen);
-    REG("atof", w_atof); REG("ferror", w_ferror);
-    REG("fgetpos", w_fgetpos); REG("fsetpos", w_fsetpos);
     REG("fputc", w_fputc); REG("putc", w_fputc); REG("putwc", w_fputc);
     REG("getc", w_getc); REG("getwc", w_getc);
-    REG("ungetc", w_ungetc); REG("ungetwc", w_ungetc);
+    REG("ungetwc", w_ungetc);
     REG("iswctype", w_iswctype); REG("towlower", w_towlower); REG("towupper", w_towupper);
     REG("localeconv", w_localeconv); REG("setlocale", w_setlocale);
-    REG("remove", w_remove); REG("setvbuf", w_setvbuf); REG("signal", w_ret_0);
+    REG("setvbuf", w_setvbuf); REG("signal", w_ret_0);
     REG("strcoll", w_strcoll); REG("strerror", w_strerror);
     REG("strftime", w_strftime); REG("strxfrm", w_strxfrm);
     REG("vfprintf", w_vfprintf);
@@ -3588,11 +3043,8 @@ void rt_register_win32_extra(void) {
     REG("getenv", w_getenv); REG("memchr", w_memchr);
     REG("strchr", w_strchr); REG("strrchr", w_strrchr); REG("strstr", w_strstr);
     REG("strcpy", w_lstrcpyA); REG("strcat", w_lstrcatA); REG("strncpy", w_strncpy);
-    REG("strtol", w_strtol); REG("strtoul", w_strtoul);
     REG("SDL_GetError", w_SDL_GetError); REG("SDL_InitSubSystem", w_ret_0); REG("SDL_PollEvent", w_ret_0);
-    /* Kernel32 TF2 */
-    REG("AddVectoredExceptionHandler", w_AddVectoredExceptionHandler); REG("RemoveVectoredExceptionHandler", w_RemoveVectoredExceptionHandler);
-    REG("__C_specific_handler", w___C_specific_handler);
+    /* Kernel32 TF2 (VEH / __C_specific_handler registered by win32_seh.c) */
     REG("CopyFileA", w_CopyFileA); REG("CopyFileExA", w_CopyFileA);
     REG("MoveFileA", w_MoveFileExA); REG("MoveFileExA", w_MoveFileExA); REG("ReplaceFileA", w_MoveFileExA);
     REG("SetCurrentDirectoryA", w_SetCurrentDirectoryA);
@@ -3776,6 +3228,7 @@ void rt_register_win32_extra(void) {
     REG("vstdlib.dll!Coroutine_DebugBreak", w_ret_0);
     REG("vstdlib.dll!Coroutine_DebugAssert", w_ret_0);
     #undef REG
+    rt_register_win32_seh();
     rt_register_win32_steam();
     rt_register_win32_net();
     rt_register_win32_gdi();

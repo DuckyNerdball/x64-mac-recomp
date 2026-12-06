@@ -1540,13 +1540,12 @@ void rt_register_win32_compat(void) {
     REG("RoInitialize", w_c_ret0);
     REG("WindowsCreateString", w_WindowsCreateString); REG("WindowsDeleteString", w_WindowsDeleteString);
 
-    /* WinMM */
+    /* WinMM (waveInGetNumDevs / midiOutGetNumDevs / midiOutGetDevCapsW registered by win32_audio.c) */
     REG("timeGetTime", w_timeGetTime);
-    REG("waveInGetNumDevs", w_c_ret0); REG("waveOutGetNumDevs", w_c_ret0);
+    REG("waveOutGetNumDevs", w_c_ret0);
     REG("waveOutPause", w_c_ret0); REG("waveOutRestart", w_c_ret0);
     REG("midiInAddBuffer", w_c_ret_err2); REG("midiInGetDevCapsW", w_c_ret_err2);
     REG("midiInPrepareHeader", w_c_ret0); REG("midiInReset", w_c_ret0); REG("midiInUnprepareHeader", w_c_ret0);
-    REG("midiOutGetNumDevs", w_c_ret0); REG("midiOutGetDevCapsW", w_c_ret_err2);
     REG("midiOutOpen", w_c_ret_err2); REG("midiOutClose", w_c_ret0);
     REG("midiOutPrepareHeader", w_c_ret0); REG("midiOutUnprepareHeader", w_c_ret0);
     REG("midiOutShortMsg", w_c_ret0); REG("midiOutLongMsg", w_c_ret0); REG("midiOutReset", w_c_ret0);

@@ -1,4 +1,4 @@
-#include "runtime64.h"
+#include "win32_common.h"
 #include "win64_abi.h"
 
 #include <SDL.h>
@@ -16,38 +16,14 @@
 
 static _Thread_local uint32_t g_last_error = 0;
 
-/* ---- UTF-16 <-> UTF-8 helpers ---- */
-static size_t utf16_to_utf8(const uint16_t *src, char *dst, size_t cap) {
-    size_t out = 0;
-    if (!src) { if (cap) dst[0] = '\0'; return 0; }
-    while (*src && out + 4 < cap) {
-        uint32_t cp = *src++;
-        if (cp < 0x80) dst[out++] = (char)cp;
-        else if (cp < 0x800) {
-            dst[out++] = (char)(0xC0 | (cp >> 6));
-            dst[out++] = (char)(0x80 | (cp & 0x3F));
-        } else {
-            dst[out++] = (char)(0xE0 | (cp >> 12));
-            dst[out++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            dst[out++] = (char)(0x80 | (cp & 0x3F));
-        }
-    }
-    if (cap) dst[out] = '\0';
-    return out;
-}
-
-static size_t utf8_to_utf16(const char *src, uint16_t *dst, size_t cap) {
-    size_t out = 0;
-    if (!src) { if (cap) dst[0] = 0; return 0; }
-    while (*src && out + 1 < cap) {
-        dst[out++] = (uint8_t)*src++;
-    }
-    if (cap) dst[out] = 0;
-    return out;
-}
+uint32_t win32_get_last_error(void) { return g_last_error; }
 
 /* ---- Win64 variadic printf engine (unified slot indexing) ---- */
 static int win64_vsnprintf(char *out, size_t cap, const char *fmt, const CPU64 *c, int first_slot) {
+    if (!fmt) {
+        if (out && cap) out[0] = '\0';
+        return 0;
+    }
     int slot = first_slot;
     size_t pos = 0;
     const char *p = fmt;
@@ -241,7 +217,7 @@ static int           g_win_tls_used[MAX_WIN_TLS];
 static pthread_mutex_t g_win_tls_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* ---- Kernel32 shims ---- */
-static void w_GetProcessHeap(CPU64 *c, void *ud) { (void)ud; c->rax = 0x10001ULL; }
+static void w_GetProcessHeap(CPU64 *c, void *ud) { (void)ud; c->rax = WIN32_HANDLE_HEAP_DEFAULT; }
 static void w_HeapAlloc(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t flags = (uint32_t)c->rdx;
@@ -418,7 +394,7 @@ static void w_GetModuleHandleA(CPU64 *c, void *ud) {
 static void w_GetModuleHandleW(CPU64 *c, void *ud) {
     (void)ud;
     char buf[260];
-    utf16_to_utf8((const uint16_t *)(uintptr_t)c->rcx, buf, sizeof(buf));
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, buf, sizeof(buf));
     uint64_t base = rt_find_module_base(c->rcx ? buf : NULL);
     if (!base && c->rcx && strstr(buf, "d3d9")) base = rt_find_module_base("dxvk_d3d9.dll");
     if (c->rcx && strstr(buf, "shaderapidx9") && rt_find_module_base("shaderapivk.dll"))
@@ -512,7 +488,7 @@ static void w_GetModuleFileNameW(CPU64 *c, void *ud) {
     (void)ud;
     char path[1024];
     format_win_module_path(c->rcx, path, sizeof(path));
-    c->rax = utf8_to_utf16(path, (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
+    c->rax = win32_u8_to_w16(path, (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
 }
 
 static void w_QueryPerformanceFrequency(CPU64 *c, void *ud) {
@@ -676,7 +652,7 @@ static void w_ReleaseSemaphore(CPU64 *c, void *ud) {
 }
 
 static int wh_is_signaled_locked(uint64_t h) {
-    if (h >= 0x30000ULL && h < 0x40000ULL) return 1; /* mutex */
+    if (h >= WIN32_HANDLE_MUTEX_BASE && h < WIN32_HANDLE_MUTEX_LIMIT) return 1; /* mutex */
     WinHandleObj *ho = wh_get(h);
     if (!ho) return 1;
     if (ho->kind == WH_EVENT) return ho->ev_signaled;
@@ -781,12 +757,11 @@ static void w_GetExitCodeThread(CPU64 *c, void *ud) {
     W32(c->rdx, code);
     c->rax = 1;
 }
-extern int win32_close_file_mapping(uint64_t h);
 static void w_CloseHandle(CPU64 *c, void *ud) {
     (void)ud;
     if (win32_close_file_mapping(c->rcx)) { c->rax = 1; return; }
-    if (c->rcx >= 0x20000ULL && c->rcx < 0x30000ULL) {
-        int fd = (int)(c->rcx - 0x20000ULL);
+    int fd = win32_handle_to_fd(c->rcx);
+    if (fd >= 0) {
         if (fd > 2) close(fd);
         c->rax = 1;
         return;
@@ -855,8 +830,10 @@ static void w_WriteFile(CPU64 *c, void *ud) {
     int fd = -1;
     if (c->rcx == 2) fd = STDOUT_FILENO;
     else if (c->rcx == 3) fd = STDERR_FILENO;
-    else if (c->rcx >= 0x20000ULL && c->rcx < 0x30000ULL) fd = (int)(c->rcx - 0x20000ULL);
-    else { WinHandleObj *ho = wh_get(c->rcx); if (ho && ho->kind == WH_FILE) fd = ho->fd; }
+    else if ((fd = win32_handle_to_fd(c->rcx)) < 0) {
+        WinHandleObj *ho = wh_get(c->rcx);
+        if (ho && ho->kind == WH_FILE) fd = ho->fd;
+    }
     if (fd < 0) { c->rax = 0; return; }
     uint64_t ov = win64_arg_i(c, 4);
     ssize_t n;
@@ -876,16 +853,44 @@ static void w_OutputDebugStringA(CPU64 *c, void *ud) {
 }
 static void w_MultiByteToWideChar(CPU64 *c, void *ud) {
     (void)ud;
+    uint32_t cp = (uint32_t)c->rcx;
     const uint8_t *src = (const uint8_t *)(uintptr_t)c->r8;
     int slen = (int)(int32_t)c->r9;
     uint16_t *dst = (uint16_t *)(uintptr_t)win64_arg_i(c, 4);
     int dst_cap = (int)(int32_t)win64_arg_i(c, 5);
     if (!src) { c->rax = 0; return; }
     size_t nbytes = (slen < 0) ? (strlen((const char *)src) + 1) : (size_t)slen;
-    if (dst_cap == 0 || !dst) { c->rax = nbytes; return; }
-    size_t n = nbytes < (size_t)dst_cap ? nbytes : (size_t)dst_cap;
-    for (size_t i = 0; i < n; i++) dst[i] = src[i];
-    c->rax = n;
+    size_t out = 0;
+    size_t i = 0;
+    while (i < nbytes) {
+        uint32_t uc = src[i++];
+        if (cp == 65001U && uc >= 0x80U) {
+            if ((uc & 0xE0U) == 0xC0U && i < nbytes && (src[i] & 0xC0U) == 0x80U) {
+                uc = ((uc & 0x1FU) << 6) | (src[i++] & 0x3FU);
+            } else if ((uc & 0xF0U) == 0xE0U && i + 1 < nbytes &&
+                       (src[i] & 0xC0U) == 0x80U && (src[i + 1] & 0xC0U) == 0x80U) {
+                uc = ((uc & 0x0FU) << 12) | ((src[i] & 0x3FU) << 6) | (src[i + 1] & 0x3FU);
+                i += 2;
+            } else if ((uc & 0xF8U) == 0xF0U && i + 2 < nbytes &&
+                       (src[i] & 0xC0U) == 0x80U && (src[i + 1] & 0xC0U) == 0x80U && (src[i + 2] & 0xC0U) == 0x80U) {
+                uc = ((uc & 0x07U) << 18) | ((src[i] & 0x3FU) << 12) | ((src[i + 1] & 0x3FU) << 6) | (src[i + 2] & 0x3FU);
+                i += 3;
+            }
+        }
+        if (uc <= 0xFFFFU) {
+            if (dst && dst_cap > 0 && out < (size_t)dst_cap) dst[out] = (uint16_t)uc;
+            out++;
+        } else {
+            uint32_t v = uc - 0x10000U;
+            if (dst && dst_cap > 0 && out + 1 < (size_t)dst_cap) {
+                dst[out] = (uint16_t)(0xD800U + (v >> 10));
+                dst[out + 1] = (uint16_t)(0xDC00U + (v & 0x3FFU));
+            }
+            out += 2;
+        }
+    }
+    if (dst && dst_cap > 0 && out > (size_t)dst_cap) out = (size_t)dst_cap;
+    c->rax = out;
 }
 static void w_WideCharToMultiByte(CPU64 *c, void *ud) {
     (void)ud;
@@ -901,10 +906,36 @@ static void w_WideCharToMultiByte(CPU64 *c, void *ud) {
     } else {
         nchars = (size_t)slen;
     }
-    if (dst_cap == 0 || !dst) { c->rax = nchars; return; }
-    size_t n = nchars < (size_t)dst_cap ? nchars : (size_t)dst_cap;
-    for (size_t i = 0; i < n; i++) dst[i] = (src[i] < 128) ? (char)src[i] : '?';
-    c->rax = n;
+    size_t out = 0;
+    for (size_t i = 0; i < nchars; i++) {
+        uint32_t uc = src[i];
+        if (uc >= 0xD800U && uc <= 0xDBFFU && i + 1 < nchars &&
+            src[i + 1] >= 0xDC00U && src[i + 1] <= 0xDFFFU) {
+            uc = 0x10000U + (((uc - 0xD800U) << 10) | (src[++i] - 0xDC00U));
+        }
+        char tmp[4];
+        size_t nb = 0;
+        if (uc < 0x80U) { tmp[0] = (char)uc; nb = 1; }
+        else if (uc < 0x800U) { tmp[0] = (char)(0xC0U | (uc >> 6)); tmp[1] = (char)(0x80U | (uc & 0x3FU)); nb = 2; }
+        else if (uc < 0x10000U) {
+            tmp[0] = (char)(0xE0U | (uc >> 12));
+            tmp[1] = (char)(0x80U | ((uc >> 6) & 0x3FU));
+            tmp[2] = (char)(0x80U | (uc & 0x3FU));
+            nb = 3;
+        } else {
+            tmp[0] = (char)(0xF0U | (uc >> 18));
+            tmp[1] = (char)(0x80U | ((uc >> 12) & 0x3FU));
+            tmp[2] = (char)(0x80U | ((uc >> 6) & 0x3FU));
+            tmp[3] = (char)(0x80U | (uc & 0x3FU));
+            nb = 4;
+        }
+        if (dst && dst_cap > 0) {
+            if (out + nb > (size_t)dst_cap) break;
+            memcpy(dst + out, tmp, nb);
+        }
+        out += nb;
+    }
+    c->rax = out;
 }
 static void w_ExitProcess(CPU64 *c, void *ud) {
     (void)ud;
@@ -917,15 +948,34 @@ static void w_malloc(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintpt
 static void w_calloc(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)calloc((size_t)c->rcx, (size_t)c->rdx); }
 static void w_realloc(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)realloc((void *)(uintptr_t)c->rcx, (size_t)c->rdx); }
 static void w_free(CPU64 *c, void *ud)    { (void)ud; free((void *)(uintptr_t)c->rcx); }
-static void w_memcpy(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)memcpy((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, (size_t)c->r8); }
-static void w_memmove(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)memmove((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, (size_t)c->r8); }
-static void w_memset(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)memset((void *)(uintptr_t)c->rcx, (int)c->rdx, (size_t)c->r8); }
-static void w_memcmp(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(int64_t)memcmp((const void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, (size_t)c->r8); }
-static void w_strlen(CPU64 *c, void *ud)  { (void)ud; c->rax = strlen((const char *)(uintptr_t)c->rcx); }
-static void w_strcmp(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(int64_t)strcmp((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx); }
-static void w_strncmp(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)strncmp((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx, (size_t)c->r8); }
-static void w_stricmp(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)strcasecmp((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx); }
-static void w_puts(CPU64 *c, void *ud)    { (void)ud; c->rax = (uint64_t)(int64_t)puts((const char *)(uintptr_t)c->rcx); }
+static void w_memcpy(CPU64 *c, void *ud) {
+    (void)ud;
+    size_t n = (size_t)c->r8;
+    if (n && c->rcx && c->rdx) memcpy((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, n);
+    c->rax = c->rcx;
+}
+static void w_memmove(CPU64 *c, void *ud) {
+    (void)ud;
+    size_t n = (size_t)c->r8;
+    if (n && c->rcx && c->rdx) memmove((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, n);
+    c->rax = c->rcx;
+}
+static void w_memset(CPU64 *c, void *ud) {
+    (void)ud;
+    size_t n = (size_t)c->r8;
+    if (n && c->rcx) memset((void *)(uintptr_t)c->rcx, (int)c->rdx, n);
+    c->rax = c->rcx;
+}
+static void w_memcmp(CPU64 *c, void *ud) {
+    (void)ud;
+    size_t n = (size_t)c->r8;
+    c->rax = (n && c->rcx && c->rdx) ? (uint64_t)(int64_t)memcmp((const void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, n) : 0;
+}
+static void w_strlen(CPU64 *c, void *ud)  { (void)ud; c->rax = c->rcx ? strlen((const char *)(uintptr_t)c->rcx) : 0; }
+static void w_strcmp(CPU64 *c, void *ud)  { (void)ud; c->rax = (c->rcx && c->rdx) ? (uint64_t)(int64_t)strcmp((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx) : 0; }
+static void w_strncmp(CPU64 *c, void *ud) { (void)ud; c->rax = (c->rcx && c->rdx && c->r8) ? (uint64_t)(int64_t)strncmp((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx, (size_t)c->r8) : 0; }
+static void w_stricmp(CPU64 *c, void *ud) { (void)ud; c->rax = (c->rcx && c->rdx) ? (uint64_t)(int64_t)strcasecmp((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx) : 0; }
+static void w_puts(CPU64 *c, void *ud)    { (void)ud; c->rax = (uint64_t)(int64_t)puts(c->rcx ? (const char *)(uintptr_t)c->rcx : ""); }
 static void w_printf(CPU64 *c, void *ud) {
     (void)ud;
     char buf[4096];
@@ -1499,7 +1549,7 @@ static void register_class_common(CPU64 *c, int wide) {
         uint64_t cn_va = R64(c->rcx + 64);
         char cname[64] = {0};
         if (cn_va > 0xFFFFULL) {
-            if (wide) utf16_to_utf8((const uint16_t *)(uintptr_t)cn_va, cname, sizeof(cname));
+            if (wide) win32_w16_to_u8((const uint16_t *)(uintptr_t)cn_va, cname, sizeof(cname));
             else      snprintf(cname, sizeof(cname), "%s", (const char *)(uintptr_t)cn_va);
         }
         if (wp) {
@@ -1581,8 +1631,8 @@ static void w_CreateWindowExA(CPU64 *c, void *ud) {
 static void w_CreateWindowExW(CPU64 *c, void *ud) {
     (void)ud;
     char cls[64] = {0}, title[256] = {0};
-    if (c->rdx > 0xFFFFULL) utf16_to_utf8((const uint16_t *)(uintptr_t)c->rdx, cls, sizeof(cls));
-    if (c->r8) utf16_to_utf8((const uint16_t *)(uintptr_t)c->r8, title, sizeof(title));
+    if (c->rdx > 0xFFFFULL) win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, cls, sizeof(cls));
+    if (c->r8) win32_w16_to_u8((const uint16_t *)(uintptr_t)c->r8, title, sizeof(title));
     create_window_common(c, cls, title);
 }
 static void w_ShowWindow(CPU64 *c, void *ud) {
@@ -1873,68 +1923,99 @@ static void w_SendMessage(CPU64 *c, void *ud) {
 }
 static void w_DefWindowProcA(CPU64 *c, void *ud)   { (void)ud; c->rax = 0; }
 
-void rt_register_win32_64(void) {
-    #define REG(name, fn) rt_register_shim(name, fn, NULL)
-    /* Kernel32 */
-    REG("GetProcessHeap", w_GetProcessHeap); REG("HeapAlloc", w_HeapAlloc);
-    REG("HeapReAlloc", w_HeapReAlloc); REG("HeapFree", w_HeapFree);
-    REG("VirtualAlloc", w_VirtualAlloc); REG("VirtualFree", w_VirtualFree); REG("VirtualProtect", w_VirtualProtect);
-    REG("GetLastError", w_GetLastError); REG("SetLastError", w_SetLastError);
-    REG("GetModuleHandleA", w_GetModuleHandleA); REG("GetModuleHandleW", w_GetModuleHandleW);
-    REG("LoadLibraryA", w_LoadLibraryA); REG("LoadLibraryW", w_LoadLibraryW);
-    REG("LoadLibraryExA", w_LoadLibraryA); REG("LoadLibraryExW", w_LoadLibraryW);
-    REG("FreeLibrary", w_FreeLibrary); REG("GetProcAddress", w_GetProcAddress);
-    REG("GetModuleFileNameA", w_GetModuleFileNameA); REG("GetModuleFileNameW", w_GetModuleFileNameW);
-    REG("QueryPerformanceFrequency", w_QueryPerformanceFrequency);
-    REG("QueryPerformanceCounter", w_QueryPerformanceCounter);
-    REG("GetTickCount", w_GetTickCount); REG("GetTickCount64", w_GetTickCount64);
-    REG("Sleep", w_Sleep); REG("GetCurrentThreadId", w_GetCurrentThreadId);
-    REG("GetCurrentProcessId", w_GetCurrentProcessId); REG("GetSystemInfo", w_GetSystemInfo);
-    REG("GetNativeSystemInfo", w_GetSystemInfo);
-    REG("InitializeCriticalSection", w_InitializeCriticalSection);
-    REG("InitializeCriticalSectionAndSpinCount", w_InitializeCriticalSectionAndSpinCount);
-    REG("EnterCriticalSection", w_EnterCriticalSection);
-    REG("TryEnterCriticalSection", w_TryEnterCriticalSection);
-    REG("LeaveCriticalSection", w_LeaveCriticalSection);
-    REG("DeleteCriticalSection", w_DeleteCriticalSection);
-    REG("CreateThread", w_CreateThread); REG("_beginthreadex", w_CreateThread);
-    REG("CreateEventA", w_CreateEventA); REG("CreateEventW", w_CreateEventA);
-    REG("CreateEventExA", w_CreateEventExA); REG("CreateEventExW", w_CreateEventExA);
-    REG("SetEvent", w_SetEvent); REG("ResetEvent", w_ResetEvent);
-    REG("CreateSemaphoreA", w_CreateSemaphoreA); REG("CreateSemaphoreW", w_CreateSemaphoreA);
-    REG("CreateSemaphoreExA", w_CreateSemaphoreA); REG("CreateSemaphoreExW", w_CreateSemaphoreA);
-    REG("ReleaseSemaphore", w_ReleaseSemaphore);
-    REG("WaitForSingleObject", w_WaitForSingleObject);
-    REG("WaitForSingleObjectEx", w_WaitForSingleObject);
-    REG("WaitForMultipleObjects", w_WaitForMultipleObjects);
-    REG("WaitForMultipleObjectsEx", w_WaitForMultipleObjects);
-    REG("GetExitCodeThread", w_GetExitCodeThread);
-    REG("CloseHandle", w_CloseHandle);
-    REG("TlsAlloc", w_TlsAlloc); REG("TlsGetValue", w_TlsGetValue);
-    REG("TlsSetValue", w_TlsSetValue); REG("TlsFree", w_TlsFree);
-    REG("GetStdHandle", w_GetStdHandle); REG("WriteFile", w_WriteFile);
-    REG("OutputDebugStringA", w_OutputDebugStringA);
-    REG("MultiByteToWideChar", w_MultiByteToWideChar); REG("WideCharToMultiByte", w_WideCharToMultiByte);
-    REG("ExitProcess", w_ExitProcess);
+static const Win32ShimEntry k_win32_64_shims[] = {
+    /* Kernel32: memory, errors, modules, timing, sync, threads, TLS, console, UTF */
+    { "GetProcessHeap",                       w_GetProcessHeap },
+    { "HeapAlloc",                            w_HeapAlloc },
+    { "HeapReAlloc",                          w_HeapReAlloc },
+    { "HeapFree",                             w_HeapFree },
+    { "VirtualAlloc",                         w_VirtualAlloc },
+    { "VirtualFree",                          w_VirtualFree },
+    { "VirtualProtect",                       w_VirtualProtect },
+    { "GetLastError",                         w_GetLastError },
+    { "SetLastError",                         w_SetLastError },
+    { "GetModuleHandleA",                     w_GetModuleHandleA },
+    { "GetModuleHandleW",                     w_GetModuleHandleW },
+    { "LoadLibraryA",                         w_LoadLibraryA },
+    { "LoadLibraryW",                         w_LoadLibraryW },
+    { "LoadLibraryExA",                       w_LoadLibraryA },
+    { "LoadLibraryExW",                       w_LoadLibraryW },
+    { "FreeLibrary",                          w_FreeLibrary },
+    { "GetProcAddress",                       w_GetProcAddress },
+    { "GetModuleFileNameA",                   w_GetModuleFileNameA },
+    { "GetModuleFileNameW",                   w_GetModuleFileNameW },
+    { "QueryPerformanceFrequency",            w_QueryPerformanceFrequency },
+    { "QueryPerformanceCounter",              w_QueryPerformanceCounter },
+    { "GetTickCount",                         w_GetTickCount },
+    { "GetTickCount64",                       w_GetTickCount64 },
+    { "Sleep",                                w_Sleep },
+    { "GetCurrentThreadId",                   w_GetCurrentThreadId },
+    { "GetCurrentProcessId",                  w_GetCurrentProcessId },
+    { "GetSystemInfo",                        w_GetSystemInfo },
+    { "GetNativeSystemInfo",                  w_GetSystemInfo },
+    { "InitializeCriticalSection",            w_InitializeCriticalSection },
+    { "InitializeCriticalSectionAndSpinCount",w_InitializeCriticalSectionAndSpinCount },
+    { "EnterCriticalSection",                 w_EnterCriticalSection },
+    { "TryEnterCriticalSection",              w_TryEnterCriticalSection },
+    { "LeaveCriticalSection",                 w_LeaveCriticalSection },
+    { "DeleteCriticalSection",                w_DeleteCriticalSection },
+    { "CreateThread",                         w_CreateThread },
+    { "_beginthreadex",                       w_CreateThread },
+    { "CreateEventA",                         w_CreateEventA },
+    { "CreateEventW",                         w_CreateEventA },
+    { "CreateEventExA",                       w_CreateEventExA },
+    { "CreateEventExW",                       w_CreateEventExA },
+    { "SetEvent",                             w_SetEvent },
+    { "ResetEvent",                           w_ResetEvent },
+    { "CreateSemaphoreA",                     w_CreateSemaphoreA },
+    { "CreateSemaphoreW",                     w_CreateSemaphoreA },
+    { "CreateSemaphoreExA",                   w_CreateSemaphoreA },
+    { "CreateSemaphoreExW",                   w_CreateSemaphoreA },
+    { "ReleaseSemaphore",                     w_ReleaseSemaphore },
+    { "WaitForSingleObject",                  w_WaitForSingleObject },
+    { "WaitForSingleObjectEx",                w_WaitForSingleObject },
+    { "WaitForMultipleObjects",               w_WaitForMultipleObjects },
+    { "WaitForMultipleObjectsEx",             w_WaitForMultipleObjects },
+    { "GetExitCodeThread",                    w_GetExitCodeThread },
+    { "CloseHandle",                          w_CloseHandle },
+    { "TlsAlloc",                             w_TlsAlloc },
+    { "TlsGetValue",                          w_TlsGetValue },
+    { "TlsSetValue",                          w_TlsSetValue },
+    { "TlsFree",                              w_TlsFree },
+    { "GetStdHandle",                         w_GetStdHandle },
+    { "WriteFile",                            w_WriteFile },
+    { "OutputDebugStringA",                   w_OutputDebugStringA },
+    { "MultiByteToWideChar",                  w_MultiByteToWideChar },
+    { "WideCharToMultiByte",                  w_WideCharToMultiByte },
+    { "ExitProcess",                          w_ExitProcess },
 
     /* UCRT / MSVCRT */
-    REG("malloc", w_malloc); REG("calloc", w_calloc); REG("realloc", w_realloc); REG("free", w_free);
-    REG("memcpy", w_memcpy); REG("memmove", w_memmove); REG("memset", w_memset); REG("memcmp", w_memcmp);
-    REG("strlen", w_strlen); REG("strcmp", w_strcmp); REG("strncmp", w_strncmp); REG("_stricmp", w_stricmp);
-    REG("puts", w_puts); REG("printf", w_printf); REG("snprintf", w_snprintf); REG("_snprintf", w_snprintf);
-    REG("qsort", w_qsort); REG("exit", w_ExitProcess); REG("_exit", w_ExitProcess);
+    { "malloc",    w_malloc },    { "calloc",   w_calloc },
+    { "realloc",   w_realloc },   { "free",     w_free },
+    { "memcpy",    w_memcpy },    { "memmove",  w_memmove },
+    { "memset",    w_memset },    { "memcmp",   w_memcmp },
+    { "strlen",    w_strlen },    { "strcmp",   w_strcmp },
+    { "strncmp",   w_strncmp },   { "_stricmp", w_stricmp },
+    { "puts",      w_puts },      { "printf",   w_printf },
+    { "snprintf",  w_snprintf },  { "_snprintf",w_snprintf },
+    { "qsort",     w_qsort },     { "exit",     w_ExitProcess },
+    { "_exit",     w_ExitProcess },
 
-    /* User32 */
-    REG("RegisterClassA", w_RegisterClassA); REG("RegisterClassW", w_RegisterClassW);
-    REG("RegisterClassExA", w_RegisterClassA); REG("RegisterClassExW", w_RegisterClassW);
-    REG("CreateWindowExA", w_CreateWindowExA); REG("CreateWindowExW", w_CreateWindowExW);
-    REG("ShowWindow", w_ShowWindow); REG("DestroyWindow", w_DestroyWindow);
-    REG("GetClientRect", w_GetClientRect); REG("PeekMessageA", w_PeekMessageA); REG("PeekMessageW", w_PeekMessageA);
-    REG("TranslateMessage", w_TranslateMessage); REG("DispatchMessageA", w_DispatchMessageA);
-    REG("DispatchMessageW", w_DispatchMessageA); REG("DefWindowProcA", w_DefWindowProcA);
-    REG("DefWindowProcW", w_DefWindowProcA);
-    REG("CallWindowProcA", w_CallWindowProc); REG("CallWindowProcW", w_CallWindowProc);
-    REG("SendMessageA", w_SendMessage); REG("SendMessageW", w_SendMessage);
-    REG("SetTimer", w_SetTimer); REG("KillTimer", w_KillTimer);
-    #undef REG
+    /* User32 windowing & message pump (SDL2-backed) */
+    { "RegisterClassA",    w_RegisterClassA },   { "RegisterClassW",   w_RegisterClassW },
+    { "RegisterClassExA",  w_RegisterClassA },   { "RegisterClassExW", w_RegisterClassW },
+    { "CreateWindowExA",   w_CreateWindowExA },  { "CreateWindowExW",  w_CreateWindowExW },
+    { "ShowWindow",        w_ShowWindow },       { "DestroyWindow",    w_DestroyWindow },
+    { "GetClientRect",     w_GetClientRect },
+    { "PeekMessageA",      w_PeekMessageA },     { "PeekMessageW",     w_PeekMessageA },
+    { "TranslateMessage",  w_TranslateMessage },
+    { "DispatchMessageA",  w_DispatchMessageA }, { "DispatchMessageW", w_DispatchMessageA },
+    { "DefWindowProcA",    w_DefWindowProcA },   { "DefWindowProcW",   w_DefWindowProcA },
+    { "CallWindowProcA",   w_CallWindowProc },   { "CallWindowProcW",  w_CallWindowProc },
+    { "SendMessageA",      w_SendMessage },      { "SendMessageW",     w_SendMessage },
+    { "SetTimer",          w_SetTimer },         { "KillTimer",        w_KillTimer },
+};
+
+void rt_register_win32_64(void) {
+    win32_register_table(k_win32_64_shims, sizeof(k_win32_64_shims) / sizeof(k_win32_64_shims[0]));
 }

@@ -1,5 +1,6 @@
 /* Standalone UBSan-clean test for the MSVC x64 V8 -> JavaScriptCore bridge. */
 #include "runtime64.h"
+#include "win32_common.h"
 #include "win64_abi.h"
 #include "dxbc_msl.h"
 
@@ -739,6 +740,43 @@ int main(void) {
 
         call_shim("InitSecurityInterfaceA", 0, 0, 0, 0, 0);
         assert(g_cpu.rax != 0 && R64(g_cpu.rax + 8) != 0);
+
+        /* UTF-8 <-> UTF-16LE codec (2/3/4-byte + surrogate pair) and NULL-guarded CRT shims */
+        const char *u8_sample = "Caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\x9A\x80"; /* "Café € 🚀" */
+        uint16_t wbuf[32] = {0};
+        char rbuf[64] = {0};
+        size_t wlen = win32_u8_to_w16(u8_sample, wbuf, 32);
+        assert(wlen == 9 && wbuf[3] == 0x00E9U && wbuf[5] == 0x20ACU &&
+               wbuf[7] == 0xD83DU && wbuf[8] == 0xDE80U);
+        size_t ulen = win32_w16_to_u8(wbuf, rbuf, sizeof(rbuf));
+        assert(ulen == strlen(u8_sample) && strcmp(rbuf, u8_sample) == 0);
+
+        uint16_t mbw_out[32] = {0};
+        char wmb_out[64] = {0};
+        uint64_t u_stk[16] = {0};
+        void *u_ud = NULL;
+        RTShimFn fn_m2w = rt_find_shim("MultiByteToWideChar", &u_ud);
+        RTShimFn fn_w2m = rt_find_shim("WideCharToMultiByte", &u_ud);
+        assert(fn_m2w != NULL && fn_w2m != NULL);
+        sp_sv = g_cpu.rsp;
+        u_stk[5] = 0; u_stk[6] = 0;
+        g_cpu.rsp = (uint64_t)(uintptr_t)u_stk;
+        g_cpu.rcx = 65001; g_cpu.rdx = 0; g_cpu.r8 = (uint64_t)(uintptr_t)u8_sample; g_cpu.r9 = (uint64_t)-1LL;
+        fn_m2w(&g_cpu, NULL);
+        assert(g_cpu.rax == 10); /* 9 UTF-16 code units + NUL */
+        u_stk[5] = (uint64_t)(uintptr_t)mbw_out; u_stk[6] = 32;
+        fn_m2w(&g_cpu, NULL);
+        assert(g_cpu.rax == 10 && memcmp(mbw_out, wbuf, 10 * sizeof(uint16_t)) == 0);
+        u_stk[5] = (uint64_t)(uintptr_t)wmb_out; u_stk[6] = sizeof(wmb_out);
+        g_cpu.rcx = 65001; g_cpu.rdx = 0; g_cpu.r8 = (uint64_t)(uintptr_t)mbw_out; g_cpu.r9 = (uint64_t)-1LL;
+        fn_w2m(&g_cpu, NULL);
+        g_cpu.rsp = sp_sv;
+        assert(g_cpu.rax == strlen(u8_sample) + 1 && strcmp(wmb_out, u8_sample) == 0);
+
+        call_shim("memcpy", 0, 0, 0, 0, 0);
+        assert(g_cpu.rax == 0);
+        call_shim("strlen", 0, 0, 0, 0, 0);
+        assert(g_cpu.rax == 0);
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");

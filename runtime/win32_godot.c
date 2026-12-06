@@ -93,7 +93,6 @@ static void w_isalnum(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)isalnu
 static void w_isalpha(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)isalpha((int)(unsigned char)c->rcx); }
 static void w_isdigit(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)isdigit((int)(unsigned char)c->rcx); }
 static void w_isspace(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)isspace((int)(unsigned char)c->rcx); }
-static void w_iswspace(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)iswspace((wint_t)(uint16_t)c->rcx); }
 static void w_isxdigit(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)isxdigit((int)(unsigned char)c->rcx); }
 static void w_tolower(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)tolower((int)(unsigned char)c->rcx); }
 static void w_toupper(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)toupper((int)(unsigned char)c->rcx); }
@@ -1193,7 +1192,7 @@ void rt_register_win32_godot(void) {
     REG("tan", w_math_tan); REG("tanh", w_math_tanh); REG("log10", w_math_log10);
     REG("_hypot", w_math_hypot); REG("_nextafter", w_math_nextafter);
     REG("isalnum", w_isalnum); REG("isalpha", w_isalpha); REG("isdigit", w_isdigit);
-    REG("isspace", w_isspace); REG("iswspace", w_iswspace); REG("isxdigit", w_isxdigit);
+    REG("isspace", w_isspace); REG("isxdigit", w_isxdigit);
     REG("tolower", w_tolower); REG("toupper", w_toupper);
     REG("atoi", w_atoi); REG("_strtoi64", w_strtoi64); REG("_strtoui64", w_strtoui64);
     REG("wcstol", w_wcstol); REG("wcscpy", w_wcscpy); REG("wcscpy_s", w_wcscpy_s);
