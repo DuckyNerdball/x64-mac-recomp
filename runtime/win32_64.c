@@ -622,6 +622,14 @@ static void w_CreateEventA(CPU64 *c, void *ud) {
     ho->ev_signaled = (int)(c->r8 != 0);
     c->rax = wh_alloc(ho);
 }
+static void w_CreateEventExA(CPU64 *c, void *ud) {
+    (void)ud;
+    WinHandleObj *ho = (WinHandleObj *)calloc(1, sizeof(WinHandleObj));
+    ho->kind = WH_EVENT;
+    ho->ev_manual = (int)((c->r8 & 1ULL) != 0);
+    ho->ev_signaled = (int)((c->r8 & 2ULL) != 0);
+    c->rax = wh_alloc(ho);
+}
 static void w_SetEvent(CPU64 *c, void *ud) {
     (void)ud;
     pthread_mutex_lock(&g_wh_mu);
@@ -1888,12 +1896,15 @@ void rt_register_win32_64(void) {
     REG("DeleteCriticalSection", w_DeleteCriticalSection);
     REG("CreateThread", w_CreateThread); REG("_beginthreadex", w_CreateThread);
     REG("CreateEventA", w_CreateEventA); REG("CreateEventW", w_CreateEventA);
+    REG("CreateEventExA", w_CreateEventExA); REG("CreateEventExW", w_CreateEventExA);
     REG("SetEvent", w_SetEvent); REG("ResetEvent", w_ResetEvent);
     REG("CreateSemaphoreA", w_CreateSemaphoreA); REG("CreateSemaphoreW", w_CreateSemaphoreA);
+    REG("CreateSemaphoreExA", w_CreateSemaphoreA); REG("CreateSemaphoreExW", w_CreateSemaphoreA);
     REG("ReleaseSemaphore", w_ReleaseSemaphore);
     REG("WaitForSingleObject", w_WaitForSingleObject);
     REG("WaitForSingleObjectEx", w_WaitForSingleObject);
     REG("WaitForMultipleObjects", w_WaitForMultipleObjects);
+    REG("WaitForMultipleObjectsEx", w_WaitForMultipleObjects);
     REG("GetExitCodeThread", w_GetExitCodeThread);
     REG("CloseHandle", w_CloseHandle);
     REG("TlsAlloc", w_TlsAlloc); REG("TlsGetValue", w_TlsGetValue);

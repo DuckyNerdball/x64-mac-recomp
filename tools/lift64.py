@@ -1300,6 +1300,8 @@ def lift_avx(insn: Insn) -> Optional[str]:
         return "memset(c->ymm_hi, 0, sizeof(c->ymm_hi));"
     if m == "vzeroall":
         return "memset(c->xmm, 0, sizeof(c->xmm)); memset(c->ymm_hi, 0, sizeof(c->ymm_hi));"
+    if any("{" in o or "zmm" in o.lower() for o in ops):
+        return None
 
     # 128/256-bit vector moves
     if m in ("vmovdqu", "vmovdqa", "vmovntdq", "vmovntdqa", "vlddqu", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovntps", "vmovntpd"):
@@ -1824,8 +1826,15 @@ def lift_avx(insn: Insn) -> Optional[str]:
         base_expr_s = " ".join(p for p in base_parts if p).strip()
         if base_expr_s.startswith("+"):
             base_expr_s = base_expr_s[1:].strip()
-        base_addr = parse_mem(f"[{base_expr_s}]", nr)[1] if base_expr_s else "0ULL"
+        if not idx_reg:
+            return None
+        bm = parse_mem(f"[{base_expr_s}]", nr) if base_expr_s else (None, "0ULL")
+        if bm is None:
+            return None
+        base_addr = bm[1]
         ii = int(idx_reg[3:])
+        if ii >= 16 or di >= 16 or mi >= 16:
+            return None
         idx_is_q = m in ("vgatherqps", "vgatherqpd", "vpgatherqd", "vpgatherqq")
         val_is_q = m in ("vgatherdpd", "vgatherqpd", "vpgatherdq", "vpgatherqq")
         idx_is_ymm = idx_reg.startswith("y")
@@ -3085,7 +3094,7 @@ def emit_function_c(
             continue
         try:
             stmt = lift_insn(ins, local_addrs, has_ind_jmp, unimpl, flags_dead=dead_flags[i], direct_addrs=direct_addrs, is_arch32=is_arch32)
-        except (KeyError, ValueError):
+        except (KeyError, ValueError, TypeError, IndexError):
             unimpl.append(f"0x{ins.addr:x}: {ins.text}")
             _safe = ins.text.replace("\\", "\\\\").replace('"', "'")
             stmt = f'fputs("elf64-recomp: UNIMPLEMENTED x86_64 insn at 0x{ins.addr:x}: {_safe}\\n", stderr); abort();'
@@ -3220,7 +3229,9 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             cpath = os.path.join(out_dir, f"m{mi:02d}_{safe}_{si:02d}.c")
             shard_tasks.append((cpath, header, bucket, mod_setjmps, mod_direct, is_arch32))
 
-    if len(shard_tasks) > 1 and len(all_funcs) >= 800:
+    _main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    _can_mp = bool(_main_file and os.path.isfile(_main_file))
+    if _can_mp and len(shard_tasks) > 1 and len(all_funcs) >= 800:
         with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(shard_tasks), os.cpu_count() or 4)) as pool:
             for spath, sunimpl in pool.map(_emit_shard_worker, shard_tasks):
                 shard_files.append(spath)

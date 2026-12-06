@@ -243,6 +243,7 @@ int win32_vfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr) {
             if (*fmt == '*') { star_p = 1; fmt++; }
             else while (*fmt >= '0' && *fmt <= '9') fmt++;
         }
+        const char *len_start = fmt;
         int is_l = 0, is_ll = 0;
         if (*fmt == 'l') { is_l = 1; fmt++; if (*fmt == 'l') { is_ll = 1; fmt++; } }
         else if (*fmt == 'I') { fmt++; if (fmt[0] == '6' && fmt[1] == '4') { is_ll = 1; fmt += 2; } }
@@ -252,36 +253,48 @@ int win32_vfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr) {
         int w_arg = star_w ? (int)R64(va_ptr + (slot++) * 8ULL) : 0;
         int p_arg = star_p ? (int)R64(va_ptr + (slot++) * 8ULL) : 0;
         uint64_t v = va_ptr ? R64(va_ptr + (slot++) * 8ULL) : 0;
-        char spec[64], tmp[512];
+        /* Preserve flags/width/precision from [start..len_start) for snprintf */
+        char pfx[48], spec[64], tmp[512];
+        size_t plen = (size_t)(len_start - start);
+        if (plen >= sizeof(pfx)) plen = sizeof(pfx) - 1;
+        memcpy(pfx, start, plen); pfx[plen] = '\0';
         size_t slen = (size_t)(fmt - start);
         if (slen >= sizeof(spec)) slen = sizeof(spec) - 1;
         memcpy(spec, start, slen); spec[slen] = '\0';
+        #define VFMT_CALL(fspec, arg) \
+            (star_w && star_p ? snprintf(tmp, sizeof(tmp), (fspec), w_arg, p_arg, (arg)) : \
+             star_w           ? snprintf(tmp, sizeof(tmp), (fspec), w_arg, (arg)) : \
+             star_p           ? snprintf(tmp, sizeof(tmp), (fspec), p_arg, (arg)) : \
+                                snprintf(tmp, sizeof(tmp), (fspec), (arg)))
         int n = 0;
         if (conv == 's' || conv == 'S') {
+            char sspec[64]; snprintf(sspec, sizeof(sspec), "%ss", pfx);
             if (conv == 'S' || is_l) {
                 char u8[512];
                 win32_w16_to_u8((const uint16_t *)(uintptr_t)v, u8, sizeof(u8));
-                n = snprintf(tmp, sizeof(tmp), "%s", v ? u8 : "(null)");
+                n = VFMT_CALL(sspec, v ? u8 : "(null)");
             } else {
                 const char *s = v ? (const char *)(uintptr_t)v : "(null)";
-                n = snprintf(tmp, sizeof(tmp), "%s", s);
+                n = VFMT_CALL(sspec, s);
             }
         } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
             double dv; memcpy(&dv, &v, 8);
-            if (star_w && star_p) n = snprintf(tmp, sizeof(tmp), spec, w_arg, p_arg, dv);
-            else if (star_w)      n = snprintf(tmp, sizeof(tmp), spec, w_arg, dv);
-            else if (star_p)      n = snprintf(tmp, sizeof(tmp), spec, p_arg, dv);
-            else                  n = snprintf(tmp, sizeof(tmp), spec, dv);
+            n = VFMT_CALL(spec, dv);
         } else if (conv == 'p') {
-            n = snprintf(tmp, sizeof(tmp), "%p", (void *)(uintptr_t)v);
+            n = VFMT_CALL(spec, (void *)(uintptr_t)v);
         } else if (conv == 'c') {
-            n = snprintf(tmp, sizeof(tmp), "%c", (int)v);
+            char cspec[64]; snprintf(cspec, sizeof(cspec), "%sc", pfx);
+            n = VFMT_CALL(cspec, (int)v);
         } else if (conv == 'x' || conv == 'X' || conv == 'u' || conv == 'o') {
-            n = snprintf(tmp, sizeof(tmp), (conv == 'X') ? "%llX" : (conv == 'x' ? "%llx" : "%llu"),
-                         (unsigned long long)(is_ll ? v : (uint32_t)v));
+            char uspec[64]; snprintf(uspec, sizeof(uspec), "%sll%c", pfx, conv);
+            unsigned long long uv = (unsigned long long)(is_ll ? v : (uint32_t)v);
+            n = VFMT_CALL(uspec, uv);
         } else {
-            n = snprintf(tmp, sizeof(tmp), "%lld", (long long)(is_ll ? (int64_t)v : (int64_t)(int32_t)v));
+            char dspec[64]; snprintf(dspec, sizeof(dspec), "%slld", pfx);
+            long long sv = (long long)(is_ll ? (int64_t)v : (int64_t)(int32_t)v);
+            n = VFMT_CALL(dspec, sv);
         }
+        #undef VFMT_CALL
         if (n > 0) {
             for (int i = 0; i < n; i++) {
                 if (dst && pos + 1 < cap) dst[pos] = tmp[i];

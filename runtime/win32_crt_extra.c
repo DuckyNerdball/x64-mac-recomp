@@ -2904,6 +2904,7 @@ void rt_register_win32_extra(void) {
     REG("TryAcquireSRWLockExclusive", w_TryAcquireSRWLockExclusive);
     REG("ReleaseSRWLockExclusive", w_ReleaseSRWLockExclusive);
     REG("AcquireSRWLockShared", w_AcquireSRWLockShared);
+    REG("TryAcquireSRWLockShared", w_TryAcquireSRWLockExclusive);
     REG("ReleaseSRWLockShared", w_ReleaseSRWLockShared);
     REG("InitializeConditionVariable", w_InitializeConditionVariable);
     REG("WakeConditionVariable", w_WakeConditionVariable);
@@ -3020,7 +3021,7 @@ void rt_register_win32_extra(void) {
     REG("K32GetProcessMemoryInfo", w_K32GetProcessMemoryInfo);
     REG("VirtualQuery", w_VirtualQuery); REG("VirtualUnlock", w_ret_1);
     REG("RemoveDirectoryW", w_RemoveDirectoryW); REG("MoveFileW", w_MoveFileW);
-    REG("CopyFileW", w_CopyFileW); REG("CreatePipe", w_CreatePipe);
+    REG("CopyFileW", w_CopyFileW); REG("CopyFileExW", w_CopyFileW); REG("CreatePipe", w_CreatePipe);
     REG("GetTempFileNameW", w_GetTempFileNameW); REG("ReplaceFileW", w_ret_0);
     REG("CreateNamedPipeW", w_ret_inv); REG("DisconnectNamedPipe", w_ret_1);
     REG("SetNamedPipeHandleState", w_ret_0); REG("TransactNamedPipe", w_ret_0); REG("WaitNamedPipeW", w_ret_0);
@@ -3180,7 +3181,8 @@ void rt_register_win32_extra(void) {
     /* Kernel32 TF2 */
     REG("AddVectoredExceptionHandler", w_AddVectoredExceptionHandler); REG("RemoveVectoredExceptionHandler", w_RemoveVectoredExceptionHandler);
     REG("__C_specific_handler", w_ret_0);
-    REG("CopyFileA", w_CopyFileA); REG("MoveFileExA", w_MoveFileExA);
+    REG("CopyFileA", w_CopyFileA); REG("CopyFileExA", w_CopyFileA);
+    REG("MoveFileA", w_MoveFileExA); REG("MoveFileExA", w_MoveFileExA); REG("ReplaceFileA", w_MoveFileExA);
     REG("SetCurrentDirectoryA", w_SetCurrentDirectoryA);
     REG("GetFullPathNameA", w_GetFullPathNameA); REG("GetWindowsDirectoryA", w_GetWindowsDirectoryA);
     REG("GetEnvironmentVariableW", w_GetEnvironmentVariableW);

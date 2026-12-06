@@ -1193,6 +1193,128 @@ static void w_WindowsDeleteString(CPU64 *c, void *ud) {
 }
 static void w_PowerDeterminePlatformRoleEx(CPU64 *c, void *ud) { (void)ud; c->rax = 2; /* PlatformRoleMobile */ }
 
+/* ---- Additional Win32 / BCrypt / HID / Shlwapi / Ole32 / WLDAP32 shims ---- */
+static void w_GetComputerNameA(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx && c->rdx) {
+        uint32_t cap = R32(c->rdx);
+        const char *nm = "mac-arm64";
+        uint32_t len = (uint32_t)strlen(nm);
+        if (cap > len) { memcpy((void *)(uintptr_t)c->rcx, nm, len + 1); W32(c->rdx, len); c->rax = 1; return; }
+    }
+    c->rax = 0;
+}
+static void w_GetComputerNameW(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx && c->rdx) {
+        uint32_t cap = R32(c->rdx);
+        if (cap > 9) { win32_u8_to_w16("mac-arm64", (uint16_t *)(uintptr_t)c->rcx, cap); W32(c->rdx, 9); c->rax = 1; return; }
+    }
+    c->rax = 0;
+}
+static void w_GetUserNameA(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx && c->rdx) {
+        const char *u = getenv("USER"); if (!u || !u[0]) u = "user";
+        uint32_t len = (uint32_t)strlen(u), cap = R32(c->rdx);
+        if (cap > len) { memcpy((void *)(uintptr_t)c->rcx, u, len + 1); W32(c->rdx, len + 1); c->rax = 1; return; }
+    }
+    c->rax = 0;
+}
+static void w_GetActiveProcessorCount(CPU64 *c, void *ud) {
+    (void)ud;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    c->rax = (uint64_t)(n > 0 ? n : 4);
+}
+static void w_CopyRect(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx && c->rdx) { memcpy((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, 16); c->rax = 1; }
+    else c->rax = 0;
+}
+static void w_PathIsRelativeA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *p = (const char *)(uintptr_t)c->rcx;
+    if (!p || !p[0]) { c->rax = 1; return; }
+    c->rax = (p[0] == '/' || p[0] == '\\' || (isalpha((unsigned char)p[0]) && p[1] == ':')) ? 0ULL : 1ULL;
+}
+static void w_PathIsRelativeW(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *p = (const uint16_t *)(uintptr_t)c->rcx;
+    if (!p || !p[0]) { c->rax = 1; return; }
+    c->rax = (p[0] == '/' || p[0] == '\\' || (p[0] < 128 && isalpha((int)p[0]) && p[1] == ':')) ? 0ULL : 1ULL;
+}
+static void w_PathIsUNCW(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *p = (const uint16_t *)(uintptr_t)c->rcx;
+    c->rax = (p && p[0] == '\\' && p[1] == '\\') ? 1ULL : 0ULL;
+}
+static void w_PathAppendA(CPU64 *c, void *ud) {
+    (void)ud;
+    char *d = (char *)(uintptr_t)c->rcx; const char *m = (const char *)(uintptr_t)c->rdx;
+    if (d && m) {
+        size_t l = strlen(d);
+        if (l > 0 && d[l - 1] != '\\' && d[l - 1] != '/' && m[0] != '\\' && m[0] != '/') strcat(d, "\\");
+        strcat(d, m);
+        c->rax = 1;
+    } else c->rax = 0;
+}
+static void w_PathCombineW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint16_t *d = (uint16_t *)(uintptr_t)c->rcx;
+    const uint16_t *dir = (const uint16_t *)(uintptr_t)c->rdx;
+    const uint16_t *f = (const uint16_t *)(uintptr_t)c->r8;
+    if (!d) { c->rax = 0; return; }
+    char a[1024] = "", b[1024] = "", out[2048];
+    if (dir) win32_w16_to_u8(dir, a, sizeof(a));
+    if (f)   win32_w16_to_u8(f, b, sizeof(b));
+    if (a[0] && b[0]) snprintf(out, sizeof(out), "%s\\%s", a, b);
+    else snprintf(out, sizeof(out), "%s%s", a, b);
+    win32_u8_to_w16(out, d, 260);
+    c->rax = c->rcx;
+}
+static void w_PathCanonicalizeW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint16_t *d = (uint16_t *)(uintptr_t)c->rcx;
+    const uint16_t *s = (const uint16_t *)(uintptr_t)c->rdx;
+    if (d && s) {
+        size_t i = 0; while (i < 259 && s[i]) { d[i] = s[i]; i++; }
+        d[i] = 0; c->rax = 1;
+    } else c->rax = 0;
+}
+static void w_StringFromGUID2(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx || c->r8 < 39) { c->rax = 0; return; }
+    uint32_t d1 = R32(c->rcx); uint16_t d2 = R16(c->rcx + 4), d3 = R16(c->rcx + 6);
+    const uint8_t *d4 = (const uint8_t *)(uintptr_t)(c->rcx + 8);
+    char buf[64];
+    snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             d1, d2, d3, d4[0], d4[1], d4[2], d4[3], d4[4], d4[5], d4[6], d4[7]);
+    win32_u8_to_w16(buf, (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
+    c->rax = 39;
+}
+static void w_StringFromCLSID(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx || !c->rdx) { c->rax = 0x80070057ULL; return; }
+    uint16_t *out = (uint16_t *)calloc(40, 2);
+    uint64_t sr = c->rdx, sr8 = c->r8;
+    c->rdx = (uint64_t)(uintptr_t)out; c->r8 = 40;
+    w_StringFromGUID2(c, NULL);
+    c->rdx = sr; c->r8 = sr8;
+    W64(c->rdx, (uint64_t)(uintptr_t)out);
+    c->rax = 0;
+}
+static void w_PropVariantCopy(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx && c->rdx) { memcpy((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, 24); c->rax = 0; }
+    else c->rax = 0x80070057ULL;
+}
+static void w_BCryptFail(CPU64 *c, void *ud) { (void)ud; c->rax = 0xC00000BBULL; /* STATUS_NOT_SUPPORTED */ }
+static void w_HidD_GetHidGuid(CPU64 *c, void *ud) {
+    (void)ud;
+    static const uint8_t k_hid[16] = { 0xB2,0x55,0x1E,0x4D, 0x6F,0xF1, 0xCF,0x11, 0x88,0xCB, 0x00,0x11,0x11,0x00,0x00,0x30 };
+    if (c->rcx) memcpy((void *)(uintptr_t)c->rcx, k_hid, 16);
+}
+
 void rt_register_win32_compat(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
 
@@ -1567,6 +1689,67 @@ void rt_register_win32_compat(void) {
     REG("GetLocaleInfoA", w_c_ret0);
     REG("CM_Locate_DevNodeA", w_c_ret0);
     REG("ExtractIconExW", w_c_ret0);
+
+    /* Heavy-game Kernel32 / User32 / Ole32 / Shlwapi / HID / BCrypt / WLDAP32 shims */
+    REG("GetComputerNameA", w_GetComputerNameA); REG("GetComputerNameW", w_GetComputerNameW);
+    REG("GetUserNameA", w_GetUserNameA);
+    REG("GetActiveProcessorCount", w_GetActiveProcessorCount);
+    REG("GetActiveProcessorGroupCount", w_c_ret1);
+    REG("GetLogicalProcessorInformationEx", w_c_ret0);
+    REG("FlushProcessWriteBuffers", w_c_ret0);
+    REG("DisableThreadLibraryCalls", w_c_ret1);
+    REG("QueryDepthSList", w_c_ret0); REG("HeapQueryInformation", w_c_ret0);
+    REG("SetDllDirectoryW", w_c_ret1); REG("SetThreadErrorMode", w_c_ret1);
+    REG("SetFileAttributesA", w_c_ret1); REG("SetProcessDEPPolicy", w_c_ret1); REG("SetSearchPathMode", w_c_ret1);
+    REG("GetBinaryTypeA", w_c_ret0);
+    REG("FlushConsoleInputBuffer", w_c_ret1); REG("PeekConsoleInputW", w_c_ret0);
+    REG("EnumResourceLanguagesA", w_c_ret0); REG("EnumSystemLocalesA", w_c_ret0);
+    REG("FindFirstVolumeW", w_c_ret_inv); REG("FindNextVolumeW", w_c_ret0); REG("FindVolumeClose", w_c_ret1);
+    REG("CreateWaitableTimerW", w_c_ret1); REG("CancelWaitableTimer", w_c_ret1);
+    REG("CreateTimerQueue", w_c_ret1); REG("CreateTimerQueueTimer", w_c_ret0);
+    REG("ChangeTimerQueueTimer", w_c_ret0); REG("DeleteTimerQueueTimer", w_c_ret1);
+    REG("CreateThreadpoolTimer", w_c_ret0); REG("CloseThreadpoolTimer", w_c_ret0);
+    REG("Thread32First", w_c_ret0); REG("Thread32Next", w_c_ret0);
+    REG("RegCreateKeyW", w_c_ret_err5); REG("RegLoadMUIStringW", w_c_ret_err5);
+    REG("CopyRect", w_CopyRect); REG("DragDetect", w_c_ret0);
+    REG("DialogBoxParamW", w_c_ret_inv); REG("GetKeyNameTextW", w_c_ret0);
+    REG("GetUserObjectInformationA", w_c_ret0); REG("SendDlgItemMessageW", w_c_ret0);
+    REG("SendMessageTimeoutA", w_c_ret0); REG("SetDlgItemTextW", w_c_ret0);
+    REG("CheckMenuItem", w_c_ret0); REG("DeleteMenu", w_c_ret0);
+    REG("GetClipboardFormatNameA", w_c_ret0); REG("InsertMenuW", w_c_ret0);
+    REG("LoadStringW", w_c_ret0); REG("SetPixel", w_c_ret0);
+    REG("ImmGetCompositionFontW", w_c_ret0);
+    REG("DirectSoundEnumerateW", w_c_ret0);
+    REG("waveInGetErrorTextW", w_c_ret0); REG("waveInMessage", w_c_ret0); REG("waveOutMessage", w_c_ret0);
+    REG("SetupDiGetDeviceInstanceIdA", w_c_ret0); REG("SetupDiGetDeviceInterfaceAlias", w_c_ret0);
+    REG("SHBrowseForFolderW", w_c_ret0); REG("SHGetPathFromIDListW", w_c_ret0);
+    REG("PathIsRelativeA", w_PathIsRelativeA); REG("PathIsRelativeW", w_PathIsRelativeW);
+    REG("PathIsUNCW", w_PathIsUNCW); REG("PathAppendA", w_PathAppendA);
+    REG("PathCombineW", w_PathCombineW); REG("PathCanonicalizeW", w_PathCanonicalizeW);
+    REG("SHDeleteKeyW", w_c_ret0);
+    REG("StringFromGUID2", w_StringFromGUID2); REG("StringFromCLSID", w_StringFromCLSID);
+    REG("PropVariantCopy", w_PropVariantCopy);
+    REG("CoGetInterfaceAndReleaseStream", w_c_ret_enoif);
+    REG("CoMarshalInterThreadInterfaceInStream", w_c_ret_enoif);
+    REG("oleaut32.dll!#12", w_c_ret0);
+    REG("HidD_GetHidGuid", w_HidD_GetHidGuid); REG("HidD_GetManufacturerString", w_c_ret0);
+    REG("HidP_GetData", w_c_ret0); REG("HidP_MaxDataListLength", w_c_ret0);
+    REG("HidP_SetUsageValue", w_c_ret0); REG("HidP_SetUsages", w_c_ret0);
+    REG("BCryptOpenAlgorithmProvider", w_BCryptFail); REG("BCryptCloseAlgorithmProvider", w_c_ret0);
+    REG("BCryptCreateHash", w_BCryptFail); REG("BCryptDestroyHash", w_c_ret0);
+    REG("BCryptDuplicateHash", w_BCryptFail); REG("BCryptHashData", w_BCryptFail);
+    REG("BCryptFinishHash", w_BCryptFail); REG("BCryptGetProperty", w_BCryptFail);
+    REG("BCryptSetProperty", w_BCryptFail); REG("BCryptGenerateSymmetricKey", w_BCryptFail);
+    REG("BCryptDestroyKey", w_c_ret0); REG("BCryptEncrypt", w_BCryptFail);
+    REG("CryptQueryObject", w_c_ret0); REG("CryptStringToBinaryA", w_c_ret0); REG("PFXImportCertStore", w_c_ret0);
+    REG("AvRevertMmThreadCharacteristics", w_c_ret1);
+    REG("if_nametoindex", w_c_ret0); REG("InitSecurityInterfaceA", w_c_ret0);
+    REG("ber_free", w_c_ret0); REG("ldap_bind_s", w_c_ret_inv); REG("ldap_err2string", w_c_ret0);
+    REG("ldap_first_attribute", w_c_ret0); REG("ldap_first_entry", w_c_ret0); REG("ldap_get_dn", w_c_ret0);
+    REG("ldap_get_values_len", w_c_ret0); REG("ldap_init", w_c_ret0); REG("ldap_memfree", w_c_ret0);
+    REG("ldap_msgfree", w_c_ret0); REG("ldap_next_attribute", w_c_ret0); REG("ldap_next_entry", w_c_ret0);
+    REG("ldap_search_s", w_c_ret_inv); REG("ldap_set_option", w_c_ret0); REG("ldap_simple_bind_s", w_c_ret_inv);
+    REG("ldap_sslinit", w_c_ret0); REG("ldap_unbind_s", w_c_ret0); REG("ldap_value_free_len", w_c_ret0);
     rt_register_shim("?_Xbad_alloc@std@@YAXXZ", w_msvcp_throw_fatal, (void *)"_Xbad_alloc");
     rt_register_shim("?_Xbad_function_call@std@@YAXXZ", w_msvcp_throw_fatal, (void *)"_Xbad_function_call");
     rt_register_shim("?_Xinvalid_argument@std@@YAXPEBD@Z", w_msvcp_throw_fatal, (void *)"_Xinvalid_argument");

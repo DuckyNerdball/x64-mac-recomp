@@ -642,11 +642,13 @@ void rt_register_win32_net(void) {
     REG("ws2_32.dll!#19", w_wsa_send); REG("send", w_wsa_send);
     REG("ws2_32.dll!#20", w_wsa_sendto); REG("sendto", w_wsa_sendto);
     REG("ws2_32.dll!#21", w_wsa_setsockopt); REG("setsockopt", w_wsa_setsockopt);
-    REG("ws2_32.dll!#22", w_wsa_shutdown); REG("shutdown", w_wsa_shutdown);
-    REG("ws2_32.dll!#23", w_wsa_socket); REG("socket", w_wsa_socket);
+    REG("ws2_32.dll!#22", w_wsa_shutdown); REG("shutdown", w_wsa_shutdown); REG("WSASendDisconnect", w_wsa_shutdown);
+    REG("ws2_32.dll!#23", w_wsa_socket); REG("socket", w_wsa_socket); REG("WSASocketA", w_wsa_socket);
+    REG("ws2_32.dll!#51", w_net_ret0); REG("gethostbyaddr", w_net_ret0);
     REG("ws2_32.dll!#52", w_wsa_gethostbyname);
     REG("ws2_32.dll!#53", w_wsa_getprotobyname); REG("getprotobyname", w_wsa_getprotobyname);
     REG("ws2_32.dll!#57", w_wsa_gethostname); REG("gethostname", w_wsa_gethostname);
+    REG("ws2_32.dll!#103", w_net_ret0); REG("ws2_32.dll!#108", w_net_ret0);
     REG("ws2_32.dll!#111", w_wsa_GetLastError); REG("WSAGetLastError", w_wsa_GetLastError);
     REG("ws2_32.dll!#112", w_wsa_SetLastError); REG("WSASetLastError", w_wsa_SetLastError);
     REG("ws2_32.dll!#115", w_net_ret0); REG("WSAStartup", w_net_ret0);
