@@ -1236,21 +1236,6 @@ static void w_wsprintfA(CPU64 *c, void *ud) {
     c->rax = pos;
 }
 
-static void w_MessageBoxA(CPU64 *c, void *ud) {
-    (void)ud;
-    fprintf(stderr, "[MessageBoxA] %s: %s\n",
-            c->r8 ? (const char *)(uintptr_t)c->r8 : "",
-            c->rdx ? (const char *)(uintptr_t)c->rdx : "");
-    c->rax = 1; /* IDOK */
-}
-static void w_MessageBoxW(CPU64 *c, void *ud) {
-    (void)ud;
-    char t[256], m[1024];
-    w16_to_u8((const uint16_t *)(uintptr_t)c->r8, t, sizeof(t));
-    w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, m, sizeof(m));
-    fprintf(stderr, "[MessageBoxW] %s: %s\n", t, m);
-    c->rax = 1;
-}
 extern void win32_desktop_size(int *w, int *h);
 extern void win32_fit_window_size(SDL_Window *win, int req_w, int req_h);
 extern void win32_post_size(uint64_t hwnd, int w, int h);
@@ -2445,14 +2430,6 @@ static void w_AllocateLocallyUniqueId(CPU64 *c, void *ud) {
     if (c->rcx) W64(c->rcx, ++seq);
     c->rax = 1;
 }
-static void w_RegCreateKeyExA(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t phk  = win64_arg_i(c, 7);
-    uint64_t disp = win64_arg_i(c, 8);
-    if (phk)  W64(phk, 0x70001ULL);
-    if (disp) W32(disp, 1 /* REG_CREATED_NEW_KEY */);
-    c->rax = 0; /* ERROR_SUCCESS */
-}
 
 /* SDL2.dll Win64 wrappers for launcher.dll / inputsystem.dll */
 static void w_SDL_SetHint(CPU64 *c, void *ud) {
@@ -2870,11 +2847,8 @@ void rt_register_win32_extra(void) {
     REG("GetLocaleInfoW", w_ret_0); REG("GetUserDefaultLCID", w_ret_0);
     /* User32 / Advapi32 / BCrypt / Ole32 / WinMM / DbgHelp / SteamAPI */
     REG("wsprintfA", w_wsprintfA); REG("wsprintfW", w_wsprintfW);
-    REG("MessageBoxA", w_MessageBoxA); REG("MessageBoxW", w_MessageBoxW);
     REG("GetSystemMetrics", w_GetSystemMetrics); REG("FindWindowA", w_ret_0);
     REG("GetDesktopWindow", w_ret_0); REG("GetShellWindow", w_ret_0);
-    REG("RegOpenKeyExA", w_ret_err2); REG("RegQueryValueExA", w_ret_err2);
-    REG("RegGetValueA", w_ret_err2); REG("RegCloseKey", w_ret_0);
     REG("EventRegister", w_ret_0); REG("EventUnregister", w_ret_0); REG("EventWriteTransfer", w_ret_0);
     REG("SystemFunction036", w_SystemFunction036); REG("BCryptGenRandom", w_BCryptGenRandom);
     REG("CoInitialize", w_ret_0); REG("CoUninitialize", w_ret_0);
@@ -2927,7 +2901,7 @@ void rt_register_win32_extra(void) {
     /* Advapi32 / DbgHelp / WinHTTP / WinINet / IPHlpApi / Video64 / SteamAPI */
     REG("OpenProcessToken", w_ret_0); REG("LookupPrivilegeValueA", w_ret_0); REG("AdjustTokenPrivileges", w_ret_0);
     REG("BuildExplicitAccessWithNameW", w_ret_0); REG("BuildSecurityDescriptorW", w_ret_err2);
-    REG("ConvertStringSecurityDescriptorToSecurityDescriptorW", w_ret_0); REG("RegDeleteValueA", w_ret_err2);
+    REG("ConvertStringSecurityDescriptorToSecurityDescriptorW", w_ret_0);
     REG("MiniDumpWriteDump", w_ret_0); REG("StackWalk64", w_ret_0); REG("SymFromAddr", w_ret_0);
     REG("SymFunctionTableAccess64", w_ret_0); REG("SymGetModuleBase64", w_ret_0);
     REG("VideoPlaybackInitialize", w_ret_0); REG("VideoPlaybackShutdown", w_ret_0);
@@ -2935,8 +2909,6 @@ void rt_register_win32_extra(void) {
     REG("GlobalAlloc", w_GlobalAlloc); REG("GlobalLock", w_GlobalLock);
     REG("GlobalUnlock", w_GlobalUnlock); REG("GlobalSize", w_GlobalSize);
     REG("GlobalFree", w_GlobalFree); REG("GetLogicalDriveStringsA", w_GetLogicalDriveStringsA);
-    REG("RegCreateKeyExA", w_RegCreateKeyExA); REG("RegEnumKeyExA", w_ret_err2);
-    REG("RegQueryInfoKeyA", w_ret_err2); REG("RegSetValueExA", w_ret_0);
     REG("SHDeleteKeyA", w_ret_err2);
     REG("GetWindowLongPtrA", w_GetWindowLongPtr); REG("SetWindowLongPtrA", w_SetWindowLongPtr);
     REG("GetKeyboardLayout", w_GetKeyboardLayout); REG("GetKeyboardLayoutList", w_GetKeyboardLayoutList);
@@ -2989,7 +2961,6 @@ void rt_register_win32_extra(void) {
     REG("SHGetSpecialFolderPathA", w_SHGetSpecialFolderPathA); REG("Shell_NotifyIconA", w_ret_1);
     /* Remaining 24-module game shims: wsock32 ordinals, IMM32, User32, Advapi32 W, Video64, SteamPipe, CompareStringEx */
     REG("CompareStringEx", w_CompareStringEx);
-    REG("RegOpenKeyExW", w_ret_err2); REG("RegQueryInfoKeyW", w_ret_err2); REG("RegQueryValueExW", w_ret_err2);
     REG("GetAsyncKeyState", w_GetKeyState); REG("GetKeyboardState", w_GetKeyboardState);
     REG("GetWindowInfo", w_GetWindowInfo); REG("MapVirtualKeyW", w_MapVirtualKey);
     REG("PostQuitMessage", w_ret_0); REG("SendInput", w_ret_0); REG("ToUnicodeEx", w_ret_0);
@@ -3085,7 +3056,7 @@ void rt_register_win32_extra(void) {
     REG("PostMessageA", w_ret_1); REG("PostMessageW", w_ret_1);
     REG("SetProcessDPIAware", w_ret_1);
     REG("AllocateLocallyUniqueId", w_AllocateLocallyUniqueId);
-    REG("RegNotifyChangeKeyValue", w_ret_err2); REG("RegOpenKeyA", w_ret_err2);
+    REG("RegNotifyChangeKeyValue", w_ret_err2);
     REG("CoSetProxyBlanket", w_ret_0);
     /* Winsock1 (wsock32.dll) ordinals */
     REG("RtlDllShutdownInProgress", w_ret_0);
@@ -3229,6 +3200,7 @@ void rt_register_win32_extra(void) {
     REG("vstdlib.dll!Coroutine_DebugAssert", w_ret_0);
     #undef REG
     rt_register_win32_seh();
+    rt_register_win32_native_mac64();
     rt_register_win32_steam();
     rt_register_win32_net();
     rt_register_win32_gdi();

@@ -1485,8 +1485,6 @@ void rt_register_win32_compat(void) {
     REG("ImpersonateAnonymousToken", w_c_ret1); REG("ImpersonateLoggedOnUser", w_c_ret1);
     REG("ImpersonateNamedPipeClient", w_c_ret1); REG("RevertToSelf", w_c_ret1);
     REG("CreateProcessAsUserW", w_c_ret0); REG("CryptGetHashParam", w_c_ret0);
-    REG("RegCreateKeyExW", w_c_ret_err5); REG("RegDeleteKeyW", w_c_ret_err2);
-    REG("RegDeleteKeyExW", w_c_ret_err2); REG("RegDeleteValueW", w_c_ret_err2);
     REG("RegDisablePredefinedCache", w_c_ret0);
     REG("EventWrite", w_c_ret0); REG("RegisterEventSourceA", w_c_ret0); REG("ReportEventA", w_c_ret1);
 
@@ -1721,7 +1719,7 @@ void rt_register_win32_compat(void) {
     REG("ChangeTimerQueueTimer", w_c_ret0); REG("DeleteTimerQueueTimer", w_c_ret1);
     REG("CreateThreadpoolTimer", w_c_ret0); REG("CloseThreadpoolTimer", w_c_ret0);
     REG("Thread32First", w_c_ret0); REG("Thread32Next", w_c_ret0);
-    REG("RegCreateKeyW", w_c_ret_err5); REG("RegLoadMUIStringW", w_c_ret_err5);
+    REG("RegLoadMUIStringW", w_c_ret_err5);
     REG("CopyRect", w_CopyRect); REG("DragDetect", w_c_ret0);
     REG("DialogBoxParamW", w_c_ret_inv); REG("GetKeyNameTextW", w_c_ret0);
     REG("GetUserObjectInformationA", w_c_ret0); REG("SendDlgItemMessageW", w_c_ret0);

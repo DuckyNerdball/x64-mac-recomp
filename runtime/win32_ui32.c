@@ -1133,10 +1133,81 @@ static void g32_StretchDIBits(CPU64 *c, void *ud) {
     }
     c->rax = (uint32_t)sh;
 }
-static void g32_TextOut(CPU64 *c, void *ud)     { (void)ud; stdcall_clean(c, 5); c->rax = 1; }
-static void g32_DrawText(CPU64 *c, void *ud)    { (void)ud; stdcall_clean(c, 5); c->rax = 16; }
-static void g32_SetBkMode(CPU64 *c, void *ud)   { (void)ud; stdcall_clean(c, 2); c->rax = 1; }
-static void g32_SetColor(CPU64 *c, void *ud)    { (void)ud; uint32_t cr = x86_arg(c, 1); stdcall_clean(c, 2); c->rax = cr; }
+static void g32_TextOutCommon(CPU64 *c, int wide) {
+    uint32_t hdc = x86_arg(c, 0);
+    int x = (int)(int32_t)x86_arg(c, 1), y = (int)(int32_t)x86_arg(c, 2);
+    uint32_t sp = x86_arg(c, 3); int len = (int)(int32_t)x86_arg(c, 4);
+    stdcall_clean(c, 5);
+    Gdi32DC *dc = dc_from_hdc(hdc);
+    int sw = 0, sh = 0;
+    uint32_t *pix = dc_get_surface(dc, &sw, &sh);
+    if (pix && sp && len != 0) {
+        char buf[512];
+        if (wide) {
+            x86_w16_to_u8(sp, buf, sizeof(buf));
+            if (len > 0 && (size_t)len < sizeof(buf)) buf[len] = '\0';
+        } else {
+            const char *s = x86_cstr(sp);
+            size_t n = (len > 0) ? (size_t)len : (s ? strlen(s) : 0);
+            if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+            if (s && n) memcpy(buf, s, n);
+            buf[n] = '\0';
+        }
+        mac32_native_draw_text_argb(pix, sw, sh, x, y, buf, colorref_to_argb(dc->text_color));
+    }
+    c->rax = 1;
+}
+static void g32_TextOutA(CPU64 *c, void *ud) { (void)ud; g32_TextOutCommon(c, 0); }
+static void g32_TextOutW(CPU64 *c, void *ud) { (void)ud; g32_TextOutCommon(c, 1); }
+static void g32_DrawTextCommon(CPU64 *c, int wide) {
+    uint32_t hdc = x86_arg(c, 0), sp = x86_arg(c, 1);
+    int len = (int)(int32_t)x86_arg(c, 2);
+    uint32_t rc = x86_arg(c, 3);
+    stdcall_clean(c, 5);
+    Gdi32DC *dc = dc_from_hdc(hdc);
+    int sw = 0, sh = 0;
+    uint32_t *pix = dc_get_surface(dc, &sw, &sh);
+    if (pix && sp && rc) {
+        char buf[512];
+        if (wide) x86_w16_to_u8(sp, buf, sizeof(buf));
+        else {
+            const char *s = x86_cstr(sp);
+            size_t n = (len >= 0) ? (size_t)len : (s ? strlen(s) : 0);
+            if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+            if (s && n) memcpy(buf, s, n);
+            buf[n] = '\0';
+        }
+        int x = (int)(int32_t)R32(rc + 0), y = (int)(int32_t)R32(rc + 4);
+        mac32_native_draw_text_argb(pix, sw, sh, x, y, buf, colorref_to_argb(dc->text_color));
+    }
+    c->rax = 16;
+}
+static void g32_DrawTextA(CPU64 *c, void *ud) { (void)ud; g32_DrawTextCommon(c, 0); }
+static void g32_DrawTextW(CPU64 *c, void *ud) { (void)ud; g32_DrawTextCommon(c, 1); }
+static void g32_SetBkMode(CPU64 *c, void *ud) {
+    (void)ud;
+    Gdi32DC *dc = dc_from_hdc(x86_arg(c, 0));
+    int mode = (int)(int32_t)x86_arg(c, 1); stdcall_clean(c, 2);
+    int prev = dc ? dc->bk_mode : 1;
+    if (dc) dc->bk_mode = mode;
+    c->rax = (uint32_t)prev;
+}
+static void g32_SetTextColor(CPU64 *c, void *ud) {
+    (void)ud;
+    Gdi32DC *dc = dc_from_hdc(x86_arg(c, 0));
+    uint32_t cr = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t prev = dc ? dc->text_color : 0;
+    if (dc) dc->text_color = cr;
+    c->rax = prev;
+}
+static void g32_SetBkColor(CPU64 *c, void *ud) {
+    (void)ud;
+    Gdi32DC *dc = dc_from_hdc(x86_arg(c, 0));
+    uint32_t cr = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t prev = dc ? dc->bk_color : 0x00FFFFFFU;
+    if (dc) dc->bk_color = cr;
+    c->rax = prev;
+}
 static void g32_GetDeviceCaps(CPU64 *c, void *ud) {
     (void)ud;
     int idx = (int)(int32_t)x86_arg(c, 1); stdcall_clean(c, 2);
@@ -1242,9 +1313,9 @@ static const Shim32Entry k_win32_ui32_shims[] = {
     {"FillRect", g32_FillRect}, {"Rectangle", g32_Rectangle},
     {"SetPixel", g32_SetPixel}, {"GetPixel", g32_GetPixel},
     {"BitBlt", g32_BitBlt}, {"StretchBlt", g32_StretchBlt}, {"StretchDIBits", g32_StretchDIBits},
-    {"TextOutA", g32_TextOut}, {"TextOutW", g32_TextOut},
-    {"DrawTextA", g32_DrawText}, {"DrawTextW", g32_DrawText},
-    {"SetBkMode", g32_SetBkMode}, {"SetTextColor", g32_SetColor}, {"SetBkColor", g32_SetColor},
+    {"TextOutA", g32_TextOutA}, {"TextOutW", g32_TextOutW},
+    {"DrawTextA", g32_DrawTextA}, {"DrawTextW", g32_DrawTextW},
+    {"SetBkMode", g32_SetBkMode}, {"SetTextColor", g32_SetTextColor}, {"SetBkColor", g32_SetBkColor},
     {"GetDeviceCaps", g32_GetDeviceCaps},
     /* Misc User32 / WinMM */
     {"GetSystemMetrics", u32_GetSystemMetrics},

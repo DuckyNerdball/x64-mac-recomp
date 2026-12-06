@@ -1,6 +1,7 @@
 #ifdef ELF64_ARCH32
 #import <Cocoa/Cocoa.h>
 #import <CoreFoundation/CoreFoundation.h>
+#import <CoreText/CoreText.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include "runtime32_common.h"
@@ -174,6 +175,47 @@ void mac32_native_sync_win32_menu(uint32_t hwnd, const char **top_titles, int to
 }
 
 static id mac32_unwrap_obj(uint32_t h);
+
+void mac32_native_draw_text_argb(uint32_t *argb, int w, int h, int x, int y,
+                                 const char *text, uint32_t color_argb) {
+    if (!argb || w <= 0 || h <= 0 || !text || !text[0]) return;
+    @autoreleasepool {
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(
+            argb, (size_t)w, (size_t)h, 8, (size_t)w * 4U, cs,
+            kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+        if (ctx) {
+            CGFloat r = (CGFloat)((color_argb >> 16) & 0xFFU) / 255.0;
+            CGFloat g = (CGFloat)((color_argb >> 8) & 0xFFU) / 255.0;
+            CGFloat b = (CGFloat)(color_argb & 0xFFU) / 255.0;
+            CGFloat comps[4] = { r, g, b, 1.0 };
+            CGColorRef col = CGColorCreate(cs, comps);
+            CTFontRef font = CTFontCreateWithName(CFSTR("Helvetica"), 14.0, NULL);
+            CFStringRef s = CFStringCreateWithCString(kCFAllocatorDefault, text, kCFStringEncodingUTF8);
+            if (s && font && col) {
+                const void *keys[2] = { kCTFontAttributeName, kCTForegroundColorAttributeName };
+                const void *vals[2] = { font, col };
+                CFDictionaryRef attrs = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 2,
+                                                           &kCFTypeDictionaryKeyCallBacks,
+                                                           &kCFTypeDictionaryValueCallBacks);
+                CFAttributedStringRef astr = CFAttributedStringCreate(kCFAllocatorDefault, s, attrs);
+                CTLineRef line = CTLineCreateWithAttributedString(astr);
+                CGContextSetTextMatrix(ctx, CGAffineTransformIdentity);
+                /* Win32 Y=0 is top; CoreGraphics Y=0 is bottom (baseline ~ y + 12). */
+                CGContextSetTextPosition(ctx, (CGFloat)x, (CGFloat)(h - y - 12));
+                CTLineDraw(line, ctx);
+                CFRelease(line);
+                CFRelease(astr);
+                CFRelease(attrs);
+            }
+            if (s) CFRelease(s);
+            if (font) CFRelease(font);
+            if (col) CGColorRelease(col);
+            CGContextRelease(ctx);
+        }
+        CGColorSpaceRelease(cs);
+    }
+}
 
 static void cwnd_sync_native_fb(CarbonWnd32 *w) {
     if (!w || !w->fb || !w->ns_win_handle || win32_ui32_is_headless()) return;

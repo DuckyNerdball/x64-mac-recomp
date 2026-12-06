@@ -38,6 +38,7 @@ size_t   win32_u8_to_w16(const char *src, uint16_t *dst, size_t cap);
 void     win32_path_to_posix(const char *in, char *out, size_t cap);
 int      win32_close_file_mapping(uint64_t h);
 void     rt_register_win32_seh(void);
+void     rt_register_win32_native_mac64(void);
 
 typedef struct {
     const char *name;

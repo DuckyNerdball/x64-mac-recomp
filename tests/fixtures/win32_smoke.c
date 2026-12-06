@@ -68,6 +68,8 @@ __declspec(dllimport) uint32_t __stdcall CreateSolidBrush(uint32_t colorref);
 __declspec(dllimport) int      __stdcall FillRect(uint32_t hdc, const RECT32 *rc, uint32_t hbr);
 __declspec(dllimport) uint32_t __stdcall GetPixel(uint32_t hdc, int x, int y);
 __declspec(dllimport) int      __stdcall DeleteObject(uint32_t hobj);
+__declspec(dllimport) uint32_t __stdcall SetTextColor(uint32_t hdc, uint32_t cr);
+__declspec(dllimport) int      __stdcall TextOutA(uint32_t hdc, int x, int y, const char *s, int len);
 /* DirectDraw & Direct3D 9 */
 __declspec(dllimport) int32_t  __stdcall DirectDrawCreateEx(void *guid, void **out, void *iid, void *unk);
 __declspec(dllimport) void    *__stdcall Direct3DCreate9(uint32_t sdk_ver);
@@ -169,6 +171,19 @@ int __cdecl main(void) {
     RECT32 rc = { 0, 0, 128, 128 };
     FillRect(hdc, &rc, br);
     uint32_t gdi_px = GetPixel(hdc, 10, 10);
+    /* Native CoreText glyph rendering test */
+    uint32_t blk = CreateSolidBrush(0x00000000U);
+    RECT32 trc = { 4, 4, 48, 28 };
+    FillRect(hdc, &trc, blk);
+    SetTextColor(hdc, 0x00FFFFFFU);
+    TextOutA(hdc, 8, 8, "HI", 2);
+    int ct_lit = 0;
+    for (int ty = 8; ty < 24; ty++) {
+        for (int tx = 8; tx < 36; tx++) {
+            if ((GetPixel(hdc, tx, ty) & 0x00FFFFFFU) != 0U) ct_lit++;
+        }
+    }
+    DeleteObject(blk);
     DeleteObject(br);
     ReleaseDC(hwnd, hdc);
 
@@ -280,12 +295,12 @@ int __cdecl main(void) {
 
     int ok = (sum == 1256U && tls_v == 0x1234ABCDU && teb_self != 0 && f10 == 55 && tick != 0 &&
               atom != 0 && g_wm_create_seen == 1 && g_wm_cmd_seen == 1 && cmd_ret == 42U &&
-              menu_ok && dlg_res == 77 && gdi_px == 0x00448822U &&
+              menu_ok && dlg_res == 77 && gdi_px == 0x00448822U && ct_lit > 10 &&
               dd_px == 0x00112233U && g_seh32_code == 0xE0001234U &&
               (d9_bg & 0x00FFFFFFU) == 0x001A33CCU && (d9_tri & 0x00FFFFFFU) == 0x00E5CC1AU &&
               (d9_shd & 0x00FFFFFFU) == 0x0033CC66U);
-    printf("WIN32_SMOKE %s sum=%u fib10=%d tls=0x%x teb=0x%x dlg=%d gdi=0x%x ddraw=0x%x d3d9=(%06x,%06x,sm3=%06x) seh=0x%x gpu='%s'\n",
-           ok ? "PASS" : "FAIL", sum, f10, tls_v, teb_self, dlg_res, gdi_px, dd_px,
+    printf("WIN32_SMOKE %s sum=%u fib10=%d tls=0x%x teb=0x%x dlg=%d gdi=0x%x ct=%d ddraw=0x%x d3d9=(%06x,%06x,sm3=%06x) seh=0x%x gpu='%s'\n",
+           ok ? "PASS" : "FAIL", sum, f10, tls_v, teb_self, dlg_res, gdi_px, ct_lit, dd_px,
            d9_bg & 0xFFFFFFU, d9_tri & 0xFFFFFFU, d9_shd & 0xFFFFFFU, g_seh32_code, gpu_name);
     ExitProcess(ok ? 0 : 2);
     return 0;

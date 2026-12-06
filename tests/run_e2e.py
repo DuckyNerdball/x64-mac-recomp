@@ -357,6 +357,7 @@ def test_win32_smoke(tmp: str) -> None:
     ])
     gdi_lib = _make_stdcall_lib32(lld_link, tmp, "gdi32.dll", [
         "_CreateSolidBrush@4", "_GetPixel@12", "_DeleteObject@4",
+        "_SetTextColor@8", "_TextOutA@20",
     ])
     dd_lib = _make_stdcall_lib32(lld_link, tmp, "ddraw.dll", ["_DirectDrawCreateEx@16"])
     d9_lib = _make_stdcall_lib32(lld_link, tmp, "d3d9.dll", ["_Direct3DCreate9@4"])

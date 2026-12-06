@@ -140,11 +140,13 @@ uint32_t win32_ui32_readback_pixel(uint32_t hwnd, int x, int y);
 int      win32_ui32_is_headless(void);
 void     win32_ui32_post_command(uint32_t hwnd, uint32_t cmd_id);
 
-/* Native AppKit UI bridge hooks (defined in mac_legacy32.m). */
+/* Native AppKit & CoreText UI bridge hooks (defined in mac_legacy32.m). */
 int      mac32_native_alert(const char *caption, const char *text, uint32_t mb_type);
 void     mac32_native_sync_win32_menu(uint32_t hwnd, const char **top_titles, int top_count,
                                       const char **item_titles, const uint32_t *item_ids,
                                       const int *item_top_idx, int item_count);
+void     mac32_native_draw_text_argb(uint32_t *argb, int w, int h, int x, int y,
+                                     const char *text, uint32_t color_argb);
 
 /* 32-bit subsystem registration entry points. */
 void rt_register_win32_ui32(void);

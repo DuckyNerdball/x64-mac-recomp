@@ -777,6 +777,73 @@ int main(void) {
         assert(g_cpu.rax == 0);
         call_shim("strlen", 0, 0, 0, 0, 0);
         assert(g_cpu.rax == 0);
+
+        /* Persistent native macOS .plist Registry + 64-bit Menu & Headless MessageBox */
+        const char *reg_plist = "/tmp/elf64_recomp_reg_test.plist";
+        unlink(reg_plist);
+        setenv("ELF64_REG_PLIST", reg_plist, 1);
+        setenv("ELF64_HEADLESS", "1", 1);
+        uint64_t hk = 0, disp = 0;
+        uint64_t r_stk[16] = {0};
+        void *r_ud = NULL;
+        sp_sv = g_cpu.rsp;
+        g_cpu.rsp = (uint64_t)(uintptr_t)r_stk;
+        RTShimFn fn_rcreate = rt_find_shim("RegCreateKeyExA", &r_ud);
+        RTShimFn fn_rset    = rt_find_shim("RegSetValueExA", &r_ud);
+        RTShimFn fn_ropenw  = rt_find_shim("RegOpenKeyExW", &r_ud);
+        RTShimFn fn_rqueryw = rt_find_shim("RegQueryValueExW", &r_ud);
+        RTShimFn fn_rclose  = rt_find_shim("RegCloseKey", &r_ud);
+        assert(fn_rcreate && fn_rset && fn_ropenw && fn_rqueryw && fn_rclose);
+        r_stk[8] = (uint64_t)(uintptr_t)&hk; r_stk[9] = (uint64_t)(uintptr_t)&disp;
+        g_cpu.rcx = 0x80000001ULL /* HKCU */; g_cpu.rdx = (uint64_t)(uintptr_t)"Software\\TestGame";
+        g_cpu.r8 = 0; g_cpu.r9 = 0;
+        fn_rcreate(&g_cpu, NULL);
+        assert(g_cpu.rax == 0 && hk != 0 && disp == 1);
+        uint32_t dw_val = 1280;
+        r_stk[5] = (uint64_t)(uintptr_t)&dw_val; r_stk[6] = 4;
+        g_cpu.rcx = hk; g_cpu.rdx = (uint64_t)(uintptr_t)"Width"; g_cpu.r8 = 0; g_cpu.r9 = 4 /* REG_DWORD */;
+        fn_rset(&g_cpu, NULL);
+        assert(g_cpu.rax == 0);
+        const char *str_val = "Metal64";
+        r_stk[5] = (uint64_t)(uintptr_t)str_val; r_stk[6] = (uint64_t)(strlen(str_val) + 1);
+        g_cpu.rcx = hk; g_cpu.rdx = (uint64_t)(uintptr_t)"Backend"; g_cpu.r8 = 0; g_cpu.r9 = 1 /* REG_SZ */;
+        fn_rset(&g_cpu, NULL);
+        assert(g_cpu.rax == 0);
+        g_cpu.rcx = hk; fn_rclose(&g_cpu, NULL);
+        assert(access(reg_plist, F_OK) == 0);
+
+        uint16_t wsub[64], wval[64], wout[64] = {0};
+        win32_u8_to_w16("Software\\TestGame", wsub, 64);
+        win32_u8_to_w16("Backend", wval, 64);
+        uint64_t hk2 = 0;
+        r_stk[5] = (uint64_t)(uintptr_t)&hk2;
+        g_cpu.rcx = 0x80000001ULL; g_cpu.rdx = (uint64_t)(uintptr_t)wsub; g_cpu.r8 = 0; g_cpu.r9 = 0x20019U;
+        fn_ropenw(&g_cpu, NULL);
+        assert(g_cpu.rax == 0 && hk2 != 0);
+        uint32_t qtype = 0, qcb = sizeof(wout);
+        r_stk[5] = (uint64_t)(uintptr_t)wout; r_stk[6] = (uint64_t)(uintptr_t)&qcb;
+        g_cpu.rcx = hk2; g_cpu.rdx = (uint64_t)(uintptr_t)wval; g_cpu.r8 = 0; g_cpu.r9 = (uint64_t)(uintptr_t)&qtype;
+        fn_rqueryw(&g_cpu, NULL);
+        assert(g_cpu.rax == 0 && qtype == 1);
+        char back_u8[64]; win32_w16_to_u8(wout, back_u8, sizeof(back_u8));
+        assert(strcmp(back_u8, "Metal64") == 0);
+        g_cpu.rcx = hk2; fn_rclose(&g_cpu, NULL);
+        g_cpu.rsp = sp_sv;
+        unlink(reg_plist);
+        unsetenv("ELF64_REG_PLIST");
+
+        call_shim("CreateMenu", 0, 0, 0, 0, 0);
+        uint64_t m64 = g_cpu.rax;
+        call_shim("CreatePopupMenu", 0, 0, 0, 0, 0);
+        uint64_t sub64 = g_cpu.rax;
+        call_shim("AppendMenuA", sub64, 0, 101, (uint64_t)(uintptr_t)"Quit", 0);
+        call_shim("AppendMenuA", m64, 0x10U, sub64, (uint64_t)(uintptr_t)"File", 0);
+        call_shim("GetSubMenu", m64, 0, 0, 0, 0);
+        assert(g_cpu.rax == sub64);
+        call_shim("GetMenuItemCount", sub64, 0, 0, 0, 0);
+        assert(g_cpu.rax == 1);
+        call_shim("MessageBoxA", 0, (uint64_t)(uintptr_t)"ok", (uint64_t)(uintptr_t)"cap", 0, 0);
+        assert(g_cpu.rax == 1);
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");

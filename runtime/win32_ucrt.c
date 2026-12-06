@@ -1544,7 +1544,6 @@ void rt_register_win32_ucrt(void) {
     REG("RtlRestoreContext", w_u_ret0);
     REG("CopyImage", w_u_ret0); REG("CreateIconFromResource", w_u_ret0);
     REG("GetClipCursor", w_GetClipCursor); REG("GetClipboardOwner", w_u_ret0);
-    REG("GetMenu", w_u_ret0);
     REG("GetDeviceGammaRamp", w_GetDeviceGammaRamp); REG("Rectangle", w_u_ret1);
     REG("GetFileVersionInfoA", w_u_ret0); REG("GetFileVersionInfoSizeA", w_u_ret0);
     REG("SymFromAddrW", w_u_ret0); REG("SymGetModuleInfoW64", w_u_ret0);

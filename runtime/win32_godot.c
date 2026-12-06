@@ -1248,8 +1248,7 @@ void rt_register_win32_godot(void) {
     REG("ClipCursor", w_ClipCursor); REG("CloseTouchInputHandle", w_gd_ret1);
     REG("CreateCaret", w_gd_ret1); REG("DestroyCaret", w_gd_ret1); REG("SetCaretPos", w_gd_ret1);
     REG("CreateIconFromResourceEx", w_gd_ret1); REG("LoadIconW", w_gd_ret1);
-    REG("CreatePopupMenu", w_gd_ret1); REG("DestroyMenu", w_gd_ret1);
-    REG("GetMenuItemCount", w_gd_ret0); REG("GetMenuItemInfoW", w_gd_ret0); REG("GetMenuItemRect", w_gd_ret0);
+    REG("GetMenuItemInfoW", w_gd_ret0); REG("GetMenuItemRect", w_gd_ret0);
     REG("InsertMenuItemW", w_gd_ret1); REG("RemoveMenu", w_gd_ret1);
     REG("SetMenuInfo", w_gd_ret1); REG("SetMenuItemInfoW", w_gd_ret1); REG("TrackPopupMenuEx", w_gd_ret0);
     REG("DialogBoxIndirectParamW", w_gd_ret0); REG("DisableProcessWindowsGhosting", w_gd_ret0);
@@ -1286,9 +1285,7 @@ void rt_register_win32_godot(void) {
     REG("CertCloseStore", w_gd_ret1); REG("CertEnumCertificatesInStore", w_gd_ret0);
     REG("CertGetCertificateContextProperty", w_gd_ret0); REG("CertOpenSystemStoreA", w_gd_ret0);
     REG("CryptBinaryToStringA", w_gd_ret0);
-    REG("RegEnumKeyExW", w_gd_ret_err2); REG("RegEnumValueW", w_gd_ret_err2);
-    REG("RegGetValueW", w_gd_ret_err2); REG("RegSetValueExW", w_gd_ret0);
-    REG("RegOpenKeyW", w_gd_ret_err2); REG("GetCurrentHwProfileA", w_gd_ret0);
+    REG("GetCurrentHwProfileA", w_gd_ret0);
     REG("LookupPrivilegeValueW", w_gd_ret0); REG("GetSidSubAuthority", w_gd_ret0);
     REG("GetSidSubAuthorityCount", w_gd_ret0); REG("GetTokenInformation", w_gd_ret0);
     REG("CoCreateFreeThreadedMarshaler", w_gd_ret_enoif); REG("GetErrorInfo", w_gd_ret_efail);
