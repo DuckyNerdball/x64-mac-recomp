@@ -177,8 +177,8 @@ class TestLift64(unittest.TestCase):
         code = lift64.emit_function_c(lift64.LiftedFunc(0x1000, "f", insns), unimpl)
         self.assertEqual(unimpl, [])
         self.assertNotIn("f_shl(", code)
-        self.assertIn("f_add(c, c->rax, 0x1ULL, 64)", code)
-        self.assertIn("f_adc(c, c->rdx, 0x0ULL, 64)", code)
+        self.assertIn("f_add(c, _r_rax, 0x1ULL, 64)", code)
+        self.assertIn("f_adc(c, _r_rdx, 0x0ULL, 64)", code)
 
     def test_godot4_insns_and_atomics(self):
         for txt, needle in (
@@ -408,6 +408,19 @@ class TestLift64(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"clang failed:\n{r.stderr}")
             r2 = subprocess.run([bin_path], capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, f"isa_check failed:\n{r2.stderr}")
+
+    def test_leaf_gpr_promotion(self):
+        insns = []
+        addr = 0x4000
+        for txt in ("xor eax, eax", "add eax, edi", "add eax, esi", "add eax, edi", "ret"):
+            pfx, mnem, ops = lift64.parse_insn_text(txt)
+            insns.append(lift64.Insn(addr, 2, txt, pfx, mnem, ops))
+            addr += 2
+        fn = lift64.LiftedFunc(0x4000, "leaf_sum", insns)
+        code = lift64.emit_function_c(fn, [])
+        self.assertIn("CPU64 * __restrict c", code)
+        self.assertIn("uint64_t _r_rax = c->rax", code)
+        self.assertIn("c->rax = _r_rax;", code)
 
 
 class TestGenVulkan64(unittest.TestCase):

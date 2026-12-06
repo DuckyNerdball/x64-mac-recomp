@@ -399,6 +399,15 @@ def parse_imm(s: str) -> Optional[int]:
         return None
 
 
+_MEM_TOK_RE = re.compile(r"[+-]?[^+-]+")
+_PROMOTE_GPRS = (
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+)
+_GPR_ACCESS_RE = re.compile(r"\bc->(r(?:[abcd]x|[sd]i|[bs]p|[89]|1[0-5]))\b")
+_LEAF_FORBID_RE = re.compile(r"\b(?:rt_call|rt_tailcall|fn_[0-9a-f]+|f_pcmp|rt_setjmp|rt_longjmp)\b")
+
+
 def parse_mem(op: str, next_rip: int) -> Optional[Tuple[Optional[int], str]]:
     """Parse '[size ptr] [seg:][expr]' into (width_bits_or_None, C_addr_expr)."""
     s = op.strip()
@@ -426,7 +435,7 @@ def parse_mem(op: str, next_rip: int) -> Optional[Tuple[Optional[int], str]]:
         return width, "0ULL"
 
     # Tokenize by + and - keeping sign
-    tokens = re.findall(r"[+-]?[^+-]+", inner.replace(" ", ""))
+    tokens = _MEM_TOK_RE.findall(inner.replace(" ", ""))
     terms = []
     for tok in tokens:
         sign = ""
@@ -3054,18 +3063,19 @@ def emit_function_c(
 
     # Avoid O(N^2) LLVM optimizer blowup on huge intra-function switch tables.
     opt_attr = "__attribute__((optnone)) " if (has_ind_jmp and len(labels) > 250) else ""
-    lines = [f"/* {func.name} @ 0x{func.addr:x} */", f"{opt_attr}void fn_{func.addr:x}(CPU64 *c) {{"]
+    header_lines = [f"/* {func.name} @ 0x{func.addr:x} */", f"{opt_attr}void fn_{func.addr:x}(CPU64 * __restrict c) {{"]
     if has_ind_jmp:
-        lines.append("    uint64_t _ind_target = 0;")
+        header_lines.append("    uint64_t _ind_target = 0;")
     for idx in range(len(sj_sites)):
-        lines.append(f"    sigjmp_buf _sjb_{idx};")
+        header_lines.append(f"    sigjmp_buf _sjb_{idx};")
+    body_lines: List[str] = []
     dead_flags = compute_dead_flags(func.insns)
     for i, ins in enumerate(func.insns):
         if ins.addr in labels:
-            lines.append(f"L_{ins.addr:x}:;")
+            body_lines.append(f"L_{ins.addr:x}:;")
         if ins.addr in sj_sites:
             idx = sj_sites[ins.addr]
-            lines.append(
+            body_lines.append(
                 f"    {{ int _jr = sigsetjmp(_sjb_{idx}, 0); "
                 f"if (_jr == 0) {{ rt_setjmp_save(c->rcx, &_sjb_{idx}, c); "
                 f"W64(c->rcx, c->rdx ? c->rdx : 1ULL); c->rax = 0; }} "
@@ -3077,26 +3087,60 @@ def emit_function_c(
         except (KeyError, ValueError):
             unimpl.append(f"0x{ins.addr:x}: {ins.text}")
             stmt = f'fprintf(stderr, "elf64-recomp: UNIMPLEMENTED x86_64 insn at 0x{ins.addr:x}: {ins.text.replace(chr(34), chr(39))}\\n"); abort();'
-        lines.append(f"    {stmt}")
+        body_lines.append(f"    {stmt}")
 
     # Fall-through out of function (e.g. tail block aligned into next function).
     if func.insns:
         last = func.insns[-1]
         if last.mnemonic not in ("ret", "jmp", "ud2", "hlt", "int3"):
             if direct_addrs and last.next_addr in direct_addrs:
-                lines.append(f"    fn_{last.next_addr:x}(c); return;")
+                body_lines.append(f"    fn_{last.next_addr:x}(c); return;")
             else:
-                lines.append(f"    rt_tailcall(c, 0x{last.next_addr:x}ULL); return;")
+                body_lines.append(f"    rt_tailcall(c, 0x{last.next_addr:x}ULL); return;")
 
     if has_ind_jmp:
-        lines.append("L_ind_dispatch:")
-        lines.append("    switch (_ind_target) {")
+        body_lines.append("L_ind_dispatch:")
+        body_lines.append("    switch (_ind_target) {")
         for a in sorted(labels):
-            lines.append(f"        case 0x{a:x}ULL: goto L_{a:x};")
-        lines.append("        default: rt_tailcall(c, _ind_target); return;")
-        lines.append("    }")
-    lines.append("}")
-    return "\n".join(lines)
+            body_lines.append(f"        case 0x{a:x}ULL: goto L_{a:x};")
+        body_lines.append("        default: rt_tailcall(c, _ind_target); return;")
+        body_lines.append("    }")
+
+    # Leaf-function GPR promotion: hoist hot GPRs into C locals so Clang allocates
+    # them into ARM64 hardware registers (x0..x15) even across guest memory stores.
+    if not has_ind_jmp and not sj_sites and len(func.insns) >= 3:
+        body_text = "\n".join(body_lines)
+        if not _LEAF_FORBID_RE.search(body_text):
+            counts: Dict[str, int] = {}
+            for m_reg in _GPR_ACCESS_RE.finditer(body_text):
+                rn = m_reg.group(1)
+                if rn != "rsp":
+                    counts[rn] = counts.get(rn, 0) + 1
+            hot = [r for r in _PROMOTE_GPRS if counts.get(r, 0) >= 2]
+            if hot:
+                hot_set = set(hot)
+                decls = "    uint64_t " + ", ".join(f"_r_{r} = c->{r}" for r in hot) + ";"
+                flush = " ".join(f"c->{r} = _r_{r};" for r in hot) + " return;"
+                body_text = _GPR_ACCESS_RE.sub(
+                    lambda mm: f"_r_{mm.group(1)}" if mm.group(1) in hot_set else mm.group(0),
+                    body_text,
+                )
+                body_text = body_text.replace("return;", flush)
+                return "\n".join(header_lines) + "\n" + decls + "\n" + body_text + "\n}"
+
+    return "\n".join(header_lines + body_lines + ["}"])
+
+
+def _emit_shard_worker(task: Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool]) -> Tuple[str, List[str]]:
+    cpath, header, bucket, mod_setjmps, mod_direct, is_arch32 = task
+    local_unimpl: List[str] = []
+    chunks = [header]
+    for fn in bucket:
+        chunks.append(emit_function_c(fn, local_unimpl, mod_setjmps, direct_addrs=mod_direct, is_arch32=is_arch32))
+        chunks.append("\n\n")
+    with open(cpath, "w") as f:
+        f.write("".join(chunks))
+    return os.path.abspath(cpath), local_unimpl
 
 
 def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = False) -> dict:
@@ -3153,6 +3197,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             f.write(f"void fn_{fn.addr:x}(CPU64 *c);\n")
         f.write("#endif\n")
 
+    shard_tasks: List[Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool]] = []
     for mi, mod, mfuncs in per_mod_dedup:
         mod_setjmps = {fn.addr for fn in mfuncs if _is_msvc_setjmp(fn)}
         mod_direct = direct_addrs - mod_setjmps
@@ -3163,12 +3208,18 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             buckets[i % mshards].append(fn)
         for si, bucket in enumerate(buckets):
             cpath = os.path.join(out_dir, f"m{mi:02d}_{safe}_{si:02d}.c")
-            with open(cpath, "w") as f:
-                f.write(header)
-                for fn in bucket:
-                    f.write(emit_function_c(fn, unimpl, mod_setjmps, direct_addrs=mod_direct, is_arch32=is_arch32))
-                    f.write("\n\n")
-            shard_files.append(os.path.abspath(cpath))
+            shard_tasks.append((cpath, header, bucket, mod_setjmps, mod_direct, is_arch32))
+
+    if len(shard_tasks) > 1 and len(all_funcs) >= 800:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(shard_tasks), os.cpu_count() or 4)) as pool:
+            for spath, sunimpl in pool.map(_emit_shard_worker, shard_tasks):
+                shard_files.append(spath)
+                unimpl.extend(sunimpl)
+    else:
+        for task in shard_tasks:
+            spath, sunimpl = _emit_shard_worker(task)
+            shard_files.append(spath)
+            unimpl.extend(sunimpl)
 
     if unimpl:
         print(f"lift64: WARNING {len(unimpl)} unimplemented instruction(s):", file=sys.stderr)
