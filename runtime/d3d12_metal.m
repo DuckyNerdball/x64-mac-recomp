@@ -1414,6 +1414,10 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
                     id<MTLLibrary> lib = [mdev newLibraryWithData:dd error:&merr];
                     if (lib && [[lib functionNames] count] > 0) {
                         fn = [lib newFunctionWithName:[[lib functionNames] objectAtIndex:0]];
+                        if (fn && getenv("ELF64_D3D12_TRACE")) {
+                            fprintf(stderr, "[d3d12] Metal Shader Converter OK (stage=%d, metallib=%zuB, fn=%s)\n",
+                                    stage, sz, [[fn name] UTF8String]);
+                        }
                     }
                 } else {
                     free(buf);
