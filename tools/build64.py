@@ -59,7 +59,7 @@ def compile_one(
     h.update(open(src, "rb").read())
     # Hash headers this TU actually depends on so runtime edits never invalidate 64 lifted shards.
     hdrs = (
-        ("cpu64.h", "runtime64.h", "win64_abi.h", "dxbc_msl.h",
+        ("cpu64.h", "runtime64.h", "win64_abi.h", "win32_common.h", "runtime32_common.h", "dxbc_msl.h",
          "vulkan64_gen.inc", "opengl64_gen.inc", "hostfxr_dotnet_gen.inc")
         if is_runtime
         else ("cpu64.h", "runtime64.h")
@@ -156,7 +156,10 @@ def build_elf64(
     if is_arch32:
         rt_sources = [
             os.path.join(RUNTIME_DIR, name)
-            for name in ("runtime64.c", "runtime32_shims.c", "main64.c")
+            for name in (
+                "runtime64.c", "runtime32_shims.c", "win32_ui32.c",
+                "ddraw32.c", "d3d9_32.m", "mac_legacy32.m", "main64.c",
+            )
         ]
     else:
         rt_sources = [
@@ -183,7 +186,13 @@ def build_elf64(
 
     os.makedirs(os.path.dirname(os.path.abspath(out_bin)), exist_ok=True)
     if is_arch32:
-        link_cmd = ["clang", "-o", out_bin] + objs + ["-lm", "-lpthread", "-ldl"] + extra_ldflags
+        link_cmd = (
+            ["clang", "-o", out_bin] + objs + sdl_libs + [
+                "-framework", "Metal", "-framework", "QuartzCore", "-framework", "Foundation",
+                "-framework", "CoreGraphics", "-framework", "AppKit", "-framework", "Cocoa",
+                "-lm", "-lpthread", "-ldl",
+            ] + extra_ldflags
+        )
     else:
         link_cmd = (
             ["clang", "-o", out_bin] + objs + sdl_libs + [

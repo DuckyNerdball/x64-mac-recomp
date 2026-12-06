@@ -164,9 +164,10 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
                     return (rptr + off) if off < rsz else None
             return None
 
-        # Apply PE32 HIGHLOW relocations
+        # Apply PE32 HIGHLOW relocations & collect relocated code pointers (WndProc/DlgProc/vtables)
+        rel_code_roots: List[int] = []
         rel_rva, rel_sz = data_dirs[5]
-        if rel_rva and rel_sz and delta != 0:
+        if rel_rva and rel_sz:
             pos, end = rel_rva, rel_rva + rel_sz
             while pos + 8 <= end:
                 page_rva, blk_sz = struct.unpack_from("<II", mem, pos)
@@ -177,11 +178,16 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
                     rtype, off = ent >> 12, ent & 0xFFF
                     if rtype == 3:  # IMAGE_REL_BASED_HIGHLOW
                         rva = page_rva + off
+                        if rva + 4 > len(mem):
+                            continue
                         nv = (struct.unpack_from("<I", mem, rva)[0] + delta) & 0xFFFFFFFF
-                        struct.pack_into("<I", mem, rva, nv)
-                        ro = rva_to_raw(rva)
-                        if ro is not None and ro + 4 <= len(reloc_raw):
-                            struct.pack_into("<I", reloc_raw, ro, nv)
+                        if delta != 0:
+                            struct.pack_into("<I", mem, rva, nv)
+                            ro = rva_to_raw(rva)
+                            if ro is not None and ro + 4 <= len(reloc_raw):
+                                struct.pack_into("<I", reloc_raw, ro, nv)
+                        if any(lo <= nv < hi for lo, hi in exec_ranges):
+                            rel_code_roots.append(nv)
                 pos += blk_sz
 
         # Exports
@@ -230,6 +236,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
             "data_dirs": data_dirs,
             "exports": exports,
             "tls_cbs": tls_cbs,
+            "rel_code_roots": rel_code_roots,
             "exec_ranges": exec_ranges,
         })
         if idx == 0:
@@ -281,6 +288,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
             roots.append(m["entry"])
         roots.extend(m["exports"].values())
         roots.extend(m["tls_cbs"])
+        roots.extend(m["rel_code_roots"])
         if m["is_dll"] and m["entry"]:
             dll_inits.append({"name": m["name"], "entry": m["entry"], "hmodule": m["base"]})
 

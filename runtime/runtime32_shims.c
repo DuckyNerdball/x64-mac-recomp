@@ -1,5 +1,5 @@
 #ifdef ELF64_ARCH32
-#include "runtime64.h"
+#include "runtime32_common.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -9,20 +9,6 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
-
-/* 32-bit x86 cdecl / stdcall argument helpers.
- * At shim entry, [esp] = 32-bit return address, [esp+4] = arg0, [esp+8] = arg1, ... */
-static inline uint32_t x86_arg(const CPU64 *c, int idx) {
-    return R32((uint32_t)(c->rsp + 4U + (uint32_t)idx * 4U));
-}
-static inline const char *x86_cstr(uint32_t ptr) {
-    return ptr ? (const char *)RT_PTR(ptr) : NULL;
-}
-static inline void stdcall_clean(CPU64 *c, int nargs) {
-    uint32_t ret = R32((uint32_t)c->rsp);
-    c->rsp = (uint32_t)(c->rsp + (uint32_t)nargs * 4U);
-    W32((uint32_t)c->rsp, ret);
-}
 
 static uint32_t g_last_err32 = 0;
 static uint32_t g_tls32[64];
@@ -180,6 +166,11 @@ static void s32_atoi(CPU64 *c, void *ud) {
     (void)ud;
     const char *s = x86_cstr(x86_arg(c, 0));
     c->rax = (uint32_t)(s ? atoi(s) : 0);
+}
+static void s32_memcmp(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t a = x86_arg(c, 0), b = x86_arg(c, 1), n = x86_arg(c, 2);
+    c->rax = (a && b && n) ? (uint32_t)memcmp(RT_PTR(a), RT_PTR(b), n) : 0;
 }
 
 /* ---- 32-bit Win32 stdcall shims ---- */
@@ -648,6 +639,7 @@ void rt_register_x86_32(void) {
     REG("memset", s32_memset);   REG("_memset", s32_memset);
     REG("strlen", s32_strlen);   REG("_strlen", s32_strlen);
     REG("strcmp", s32_strcmp);   REG("_strcmp", s32_strcmp);
+    REG("memcmp", s32_memcmp);   REG("_memcmp", s32_memcmp);
     REG("write", s32_write);     REG("_write", s32_write);
     REG("exit", s32_exit);       REG("_exit", s32_exit);       REG("__exit", s32_exit);
     REG("atoi", s32_atoi);       REG("_atoi", s32_atoi);
@@ -738,12 +730,15 @@ void rt_register_x86_32(void) {
     REG("OutputDebugStringA", w32_OutputDebugStringA);
     REG("OutputDebugStringW", w32_ret0_1);
     REG("MessageBoxA", w32_MessageBoxA);
-    REG("MessageBoxW", w32_ret0_4);
     REG("RaiseException", w32_ret0_4);
     REG("InterlockedIncrement", w32_InterlockedInc);
     REG("InterlockedDecrement", w32_InterlockedDec);
     REG("InterlockedExchange", w32_InterlockedXchg);
     REG("InterlockedCompareExchange", w32_InterlockedCmpXchg);
     #undef REG
+    rt_register_win32_ui32();
+    rt_register_ddraw32();
+    rt_register_d3d9_32();
+    rt_register_mac_legacy32();
 }
 #endif

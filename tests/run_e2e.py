@@ -328,20 +328,37 @@ def make_import_lib32(tmp: str, dll_name: str, exports: list[str]) -> str:
     return lib_path
 
 
+def _make_stdcall_lib32(lld_link: str, tmp: str, dll_name: str, syms: list[str]) -> str:
+    stem = os.path.splitext(dll_name)[0]
+    def_p = os.path.join(tmp, f"{stem}_32.def")
+    lib_p = os.path.join(tmp, f"{stem}_32.lib")
+    with open(def_p, "w") as f:
+        f.write(f"LIBRARY {dll_name}\nEXPORTS\n")
+        for sym in syms:
+            f.write(f"  {sym}\n")
+    subprocess.check_call([lld_link, "/machine:x86", f"/def:{def_p}", f"/out:{lib_p}"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return lib_p
+
+
 def test_win32_smoke(tmp: str) -> None:
     lld_link = find_lld_link()
-    # Stdcall decorated names in x86 COFF import lib -> exported cleanly via .def aliases
-    k32_def = os.path.join(tmp, "kernel32_32.def")
-    k32_lib = os.path.join(tmp, "kernel32_32.lib")
-    with open(k32_def, "w") as f:
-        f.write("LIBRARY kernel32.dll\nEXPORTS\n")
-        for sym in [
-            "_ExitProcess@4", "_GetProcessHeap@0", "_HeapAlloc@12", "_HeapFree@12",
-            "_TlsAlloc@0", "_TlsSetValue@8", "_TlsGetValue@4", "_GetTickCount@0",
-        ]:
-            f.write(f"  {sym}\n")
-    subprocess.check_call([lld_link, "/machine:x86", f"/def:{k32_def}", f"/out:{k32_lib}"],
-                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    k32_lib = _make_stdcall_lib32(lld_link, tmp, "kernel32.dll", [
+        "_ExitProcess@4", "_GetProcessHeap@0", "_HeapAlloc@12", "_HeapFree@12",
+        "_TlsAlloc@0", "_TlsSetValue@8", "_TlsGetValue@4", "_GetTickCount@0",
+    ])
+    u32_lib = _make_stdcall_lib32(lld_link, tmp, "user32.dll", [
+        "_RegisterClassA@4", "_CreateWindowExA@48", "_ShowWindow@8", "_DestroyWindow@4",
+        "_DefWindowProcA@16", "_SendMessageA@16", "_CreateMenu@0", "_CreatePopupMenu@0",
+        "_AppendMenuA@16", "_SetMenu@8", "_GetSubMenu@8", "_GetMenuItemCount@4",
+        "_DialogBoxParamA@20", "_EndDialog@8", "_SetDlgItemInt@16", "_GetDlgItemInt@16",
+        "_CheckDlgButton@12", "_IsDlgButtonChecked@8", "_GetDC@4", "_ReleaseDC@8", "_FillRect@12",
+    ])
+    gdi_lib = _make_stdcall_lib32(lld_link, tmp, "gdi32.dll", [
+        "_CreateSolidBrush@4", "_GetPixel@12", "_DeleteObject@4",
+    ])
+    dd_lib = _make_stdcall_lib32(lld_link, tmp, "ddraw.dll", ["_DirectDrawCreateEx@16"])
+    d9_lib = _make_stdcall_lib32(lld_link, tmp, "d3d9.dll", ["_Direct3DCreate9@4"])
     ucrt_lib = make_import_lib32(tmp, "ucrtbase.dll", ["printf"])
 
     exe_o = os.path.join(tmp, "win32_smoke.obj")
@@ -352,14 +369,16 @@ def test_win32_smoke(tmp: str) -> None:
     ])
     subprocess.check_call([
         lld_link, "/machine:x86", "/entry:main", "/subsystem:console",
-        exe_o, k32_lib, ucrt_lib, f"/out:{exe_p}",
+        exe_o, k32_lib, u32_lib, gdi_lib, dd_lib, d9_lib, ucrt_lib, f"/out:{exe_p}",
     ])
 
     work = os.path.join(tmp, "build_win32_smoke")
     out_bin = os.path.join(tmp, "win32_smoke_arm64")
     build64.build_elf64([exe_p], work, out_bin, shards=2, strict=True)
 
-    res = subprocess.run([out_bin], capture_output=True, text=True, check=False)
+    env = dict(os.environ)
+    env["ELF64_HEADLESS"] = "1"
+    res = subprocess.run([out_bin], capture_output=True, text=True, check=False, env=env)
     print(res.stdout, end="")
     if res.stderr:
         print(res.stderr, end="", file=sys.stderr)

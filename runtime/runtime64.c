@@ -167,7 +167,7 @@ void rt_register_shim(const char *name, RTShimFn fn, void *userdata) {
 }
 
 RTShimFn rt_find_shim(const char *name, void **out_userdata) {
-    /* Strip optional glibc version suffix (e.g., sym@GLIBC_2.2.5) on ELF only;
+    /* Strip optional glibc version suffix (e.g., sym@GLIBC_2.2.5) on ELF and stdcall @N on PE32;
      * MSVC C++ mangled Win64 symbols legitimately contain '@'. */
     const char *at = g_rt_is_win64 ? NULL : strchr(name, '@');
     size_t nlen = at ? (size_t)(at - name) : strlen(name);
@@ -177,6 +177,19 @@ RTShimFn rt_find_shim(const char *name, void **out_userdata) {
             return g_shims[i].fn;
         }
     }
+#ifdef ELF64_ARCH32
+    /* Mach-O i386 and PE32 stdcall imports often carry a leading '_'. */
+    if (nlen > 1 && name[0] == '_') {
+        const char *alt = name + 1;
+        size_t alen = nlen - 1;
+        for (size_t i = 0; i < g_shim_count; i++) {
+            if (strlen(g_shims[i].name) == alen && memcmp(g_shims[i].name, alt, alen) == 0) {
+                if (out_userdata) *out_userdata = g_shims[i].userdata;
+                return g_shims[i].fn;
+            }
+        }
+    }
+#endif
     return NULL;
 }
 
