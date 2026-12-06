@@ -27,7 +27,7 @@ const uint64_t     g_rt_init_array[1] = { 0 };
 const size_t       g_rt_init_array_count = 0;
 const RTExportSpec g_rt_exports[1] = { {0} };
 const size_t       g_rt_export_count = 0;
-const RTFuncEntry  g_rt_funcs[1] = { {0x70001000ULL, guest_add_cb} };
+const RTFuncEntry  g_rt_funcs[1] = { {0x70001000ULL, guest_add_cb, 0} };
 const size_t       g_rt_func_count = 1;
 const RTDllInit    g_rt_dll_inits[1] = { {0} };
 const size_t       g_rt_dll_init_count = 0;
@@ -693,6 +693,52 @@ int main(void) {
         assert(g_cpu.rax == 1000000000ULL);
         call_shim("?tolower@?$ctype@D@std@@QEBADD@Z", 0, 'Z', 0, 0, 0);
         assert(g_cpu.rax == 'z');
+
+        /* Extended Win32 paths (\\?\ and \\?\UNC\), real CreateFileMappingW+MapViewOfFile, InitSecurityInterfaceA */
+        extern void win32_path_to_posix(const char *in, char *out, size_t cap);
+        char pbuf[128];
+        win32_path_to_posix("\\\\?\\C:\\tmp\\foo\\bar.txt", pbuf, sizeof(pbuf));
+        assert(strcmp(pbuf, "/tmp/foo/bar.txt") == 0);
+        win32_path_to_posix("\\\\?\\UNC\\srv\\share\\f.bin", pbuf, sizeof(pbuf));
+        assert(strcmp(pbuf, "//srv/share/f.bin") == 0);
+
+        const char *mapf = "/tmp/elf64_recomp_mmap_test.bin";
+        FILE *mfp = fopen(mapf, "wb");
+        assert(mfp != NULL);
+        fwrite("MAP_OK_12345678", 1, 15, mfp);
+        fclose(mfp);
+        uint16_t wmapf[128] = {0};
+        const char *pfx = "\\\\?\\C:";
+        size_t wi = 0;
+        for (size_t k = 0; pfx[k]; k++) wmapf[wi++] = (uint8_t)pfx[k];
+        for (size_t k = 0; mapf[k]; k++) wmapf[wi++] = (uint8_t)(mapf[k] == '/' ? '\\' : mapf[k]);
+        wmapf[wi] = 0;
+        uint64_t cfw_stk[16] = {0};
+        cfw_stk[5] = 3; /* OPEN_EXISTING */
+        cfw_stk[6] = 0x80;
+        void *cfw_ud = NULL;
+        RTShimFn cfw_fn = rt_find_shim("CreateFileW", &cfw_ud);
+        assert(cfw_fn != NULL);
+        uint64_t sp_sv = g_cpu.rsp;
+        g_cpu.rsp = (uint64_t)(uintptr_t)cfw_stk;
+        g_cpu.rcx = (uint64_t)(uintptr_t)wmapf; g_cpu.rdx = 0x80000000U; g_cpu.r8 = 1; g_cpu.r9 = 0;
+        cfw_fn(&g_cpu, cfw_ud);
+        g_cpu.rsp = sp_sv;
+        uint64_t mfh = g_cpu.rax;
+        assert(mfh != (uint64_t)-1 && mfh >= 0x20000ULL);
+        call_shim("CreateFileMappingW", mfh, 0, 2 /* PAGE_READONLY */, 0, 0);
+        uint64_t hmap = g_cpu.rax;
+        assert(hmap >= 0x50000ULL);
+        call_shim("MapViewOfFile", hmap, 4 /* FILE_MAP_READ */, 0, 0, 0);
+        const char *view = (const char *)(uintptr_t)g_cpu.rax;
+        assert(view != NULL && memcmp(view, "MAP_OK_12345678", 15) == 0);
+        call_shim("UnmapViewOfFile", (uint64_t)(uintptr_t)view, 0, 0, 0, 0);
+        call_shim("CloseHandle", hmap, 0, 0, 0, 0);
+        call_shim("CloseHandle", mfh, 0, 0, 0, 0);
+        unlink(mapf);
+
+        call_shim("InitSecurityInterfaceA", 0, 0, 0, 0, 0);
+        assert(g_cpu.rax != 0 && R64(g_cpu.rax + 8) != 0);
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");

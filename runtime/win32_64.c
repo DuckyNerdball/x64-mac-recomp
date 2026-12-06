@@ -352,6 +352,7 @@ static void w_VirtualProtect(CPU64 *c, void *ud) {
     c->rax = 1;
 }
 
+void win32_set_last_error(uint32_t err) { g_last_error = err; }
 static void w_GetLastError(CPU64 *c, void *ud) { (void)ud; c->rax = g_last_error; }
 static void w_SetLastError(CPU64 *c, void *ud) { (void)ud; g_last_error = (uint32_t)c->rcx; }
 
@@ -780,8 +781,10 @@ static void w_GetExitCodeThread(CPU64 *c, void *ud) {
     W32(c->rdx, code);
     c->rax = 1;
 }
+extern int win32_close_file_mapping(uint64_t h);
 static void w_CloseHandle(CPU64 *c, void *ud) {
     (void)ud;
+    if (win32_close_file_mapping(c->rcx)) { c->rax = 1; return; }
     if (c->rcx >= 0x20000ULL && c->rcx < 0x30000ULL) {
         int fd = (int)(c->rcx - 0x20000ULL);
         if (fd > 2) close(fd);

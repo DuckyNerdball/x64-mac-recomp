@@ -27,8 +27,12 @@ typedef struct CPU64 {
     uint64_t rip;
     uint64_t fs_base;
     uint64_t gs_base;
-    Xmm128   xmm[16];
-    Xmm128   ymm_hi[16];
+    Xmm128   xmm[32];
+    Xmm128   ymm_hi[32];
+    Xmm128   zmm_hi2[32];
+    Xmm128   zmm_hi3[32];
+    uint64_t kreg[8];
+    uint64_t mm[8];
     double   fpu[8];
     int      fpu_top;
     uint16_t fpu_sw;
@@ -39,6 +43,8 @@ typedef struct CPU64 {
     int      exit_code;
     void    *rt_thread_allocs;
     void    *rt_disp_l1;
+    uint64_t seh_resume_rip;
+    uint64_t entry_rip;
 } CPU64;
 
 #ifdef ELF64_ARCH32
@@ -95,6 +101,14 @@ static inline void fpu_com(CPU64 *c, double a, double b) {
     if (isnan(a) || isnan(b)) c->fpu_sw |= 0x4500U;
     else if (a < b)           c->fpu_sw |= 0x0100U;
     else if (a == b)          c->fpu_sw |= 0x4000U;
+}
+
+static inline void fpu_comi(CPU64 *c, double a, double b) {
+    c->of = 0; c->sf = 0; c->af = 0;
+    if (isnan(a) || isnan(b)) { c->zf = 1; c->pf = 1; c->cf = 1; }
+    else if (a < b)           { c->zf = 0; c->pf = 0; c->cf = 1; }
+    else if (a == b)          { c->zf = 1; c->pf = 0; c->cf = 0; }
+    else                      { c->zf = 0; c->pf = 0; c->cf = 0; }
 }
 
 static inline void fpu_fxam(CPU64 *c, double v) {

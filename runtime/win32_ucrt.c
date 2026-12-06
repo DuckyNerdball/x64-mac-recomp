@@ -1481,8 +1481,8 @@ void rt_register_win32_ucrt(void) {
     REG("__std_terminate", w_CxxThrowException);
     REG("__current_exception", w_u_ret0); REG("__current_exception_context", w_u_ret0);
     REG("_purecall", w_u_ret0); REG("__RTDynamicCast", w_u_ret0);
-    REG("__C_specific_handler_noexcept", w_u_ret0);
-    REG("__CxxFrameHandler3", w_u_ret0); REG("__CxxFrameHandler4", w_u_ret0);
+    REG("__C_specific_handler_noexcept", w_u_ret1);
+    REG("__CxxFrameHandler3", w_u_ret1); REG("__CxxFrameHandler4", w_u_ret1);
     REG("_CxxThrowException", w_CxxThrowException);
     REG("__vcrt_GetModuleFileNameW", w_u_ret0); REG("__vcrt_LoadLibraryExW", w_u_ret0);
 

@@ -296,6 +296,340 @@ static void w32_TlsSetValue(CPU64 *c, void *ud) {
 }
 static void w32_TlsFree(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 1; }
 static void w32_CsNoop(CPU64 *c, void *ud)  { (void)ud; stdcall_clean(c, 1); }
+static void w32_CsSpin(CPU64 *c, void *ud)  { (void)ud; stdcall_clean(c, 2); c->rax = 1; }
+static void w32_CsEx(CPU64 *c, void *ud)    { (void)ud; stdcall_clean(c, 3); c->rax = 1; }
+
+static void w32_GetSystemTimeAsFileTime(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 0);
+    stdcall_clean(c, 1);
+    struct timeval tv; gettimeofday(&tv, NULL);
+    uint64_t ft = ((uint64_t)tv.tv_sec + 11644473600ULL) * 10000000ULL + (uint64_t)tv.tv_usec * 10ULL;
+    if (p) W64(p, ft);
+}
+static void w32_IsProcessorFeaturePresent(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t feat = x86_arg(c, 0);
+    stdcall_clean(c, 1);
+    c->rax = (feat == 6 || feat == 10 || feat == 12 || feat == 17) ? 1U : 0U; /* SSE/SSE2/NX/XSAVE */
+}
+static void w32_FlsAlloc(CPU64 *c, void *ud) {
+    (void)ud;
+    stdcall_clean(c, 1);
+    c->rax = (g_tls32_next < 64) ? g_tls32_next++ : 0xFFFFFFFFU;
+}
+static void w32_HeapCreate(CPU64 *c, void *ud)  { (void)ud; stdcall_clean(c, 3); c->rax = 0x11110000U; }
+static void w32_HeapDestroy(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 1; }
+static void w32_HeapSize(CPU64 *c, void *ud)    { (void)ud; stdcall_clean(c, 3); c->rax = 0; }
+static void w32_VirtualProtect(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p_old = x86_arg(c, 3);
+    stdcall_clean(c, 4);
+    if (p_old) W32(p_old, 0x40U /* PAGE_EXECUTE_READWRITE */);
+    c->rax = 1;
+}
+static void w32_VirtualQuery(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t addr = x86_arg(c, 0), buf = x86_arg(c, 1), len = x86_arg(c, 2);
+    stdcall_clean(c, 3);
+    if (buf && len >= 28) {
+        memset(RT_PTR(buf), 0, 28);
+        W32(buf + 0, addr & ~0xFFFU);
+        W32(buf + 4, addr & ~0xFFFU);
+        W32(buf + 8, 0x04U);
+        W32(buf + 12, 0x10000U);
+        W32(buf + 16, 0x1000U /* MEM_COMMIT */);
+        W32(buf + 20, 0x04U /* PAGE_READWRITE */);
+        W32(buf + 24, 0x20000U /* MEM_PRIVATE */);
+        c->rax = 28;
+    } else c->rax = 0;
+}
+static size_t w32_w16_to_u8(uint32_t wp, char *out, size_t cap) {
+    if (!wp || !cap) { if (cap) out[0] = '\0'; return 0; }
+    const uint16_t *s = (const uint16_t *)RT_PTR(wp);
+    size_t i = 0;
+    while (s[i] && i + 1 < cap) { out[i] = (char)(s[i] & 0x7F); i++; }
+    out[i] = '\0';
+    return i;
+}
+static void w32_GetModuleHandleW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t wp = x86_arg(c, 0);
+    stdcall_clean(c, 1);
+    if (!wp) { c->rax = (uint32_t)rt_find_module_base(NULL); return; }
+    char name[256]; w32_w16_to_u8(wp, name, sizeof(name));
+    c->rax = (uint32_t)rt_find_module_base(name);
+}
+static void w32_GetModuleHandleExA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t flags = x86_arg(c, 0), nm = x86_arg(c, 1), out = x86_arg(c, 2);
+    stdcall_clean(c, 3);
+    uint32_t base = (flags & 4U) ? (uint32_t)rt_find_module_base(NULL) : (uint32_t)rt_find_module_base(x86_cstr(nm));
+    if (out) W32(out, base);
+    c->rax = base ? 1U : 0U;
+}
+static void w32_GetModuleHandleExW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t flags = x86_arg(c, 0), wp = x86_arg(c, 1), out = x86_arg(c, 2);
+    stdcall_clean(c, 3);
+    uint32_t base = 0;
+    if ((flags & 4U) || !wp) base = (uint32_t)rt_find_module_base(NULL);
+    else { char nm[256]; w32_w16_to_u8(wp, nm, sizeof(nm)); base = (uint32_t)rt_find_module_base(nm); }
+    if (out) W32(out, base);
+    c->rax = base ? 1U : 0U;
+}
+static void w32_LoadLibraryA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *nm = x86_cstr(x86_arg(c, 0));
+    stdcall_clean(c, 1);
+    uint32_t b = (uint32_t)rt_find_module_base(nm);
+    c->rax = b ? b : 0x77000000U;
+}
+static void w32_LoadLibraryW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t wp = x86_arg(c, 0);
+    stdcall_clean(c, 1);
+    char nm[256]; w32_w16_to_u8(wp, nm, sizeof(nm));
+    uint32_t b = (uint32_t)rt_find_module_base(nm);
+    c->rax = b ? b : 0x77000000U;
+}
+static void w32_LoadLibraryExA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *nm = x86_cstr(x86_arg(c, 0));
+    stdcall_clean(c, 3);
+    uint32_t b = (uint32_t)rt_find_module_base(nm);
+    c->rax = b ? b : 0x77000000U;
+}
+static void w32_LoadLibraryExW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t wp = x86_arg(c, 0);
+    stdcall_clean(c, 3);
+    char nm[256]; w32_w16_to_u8(wp, nm, sizeof(nm));
+    uint32_t b = (uint32_t)rt_find_module_base(nm);
+    c->rax = b ? b : 0x77000000U;
+}
+static void w32_GetProcAddress(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t mod = x86_arg(c, 0), np = x86_arg(c, 1);
+    stdcall_clean(c, 2);
+    if (np < 0x10000U) { c->rax = 0; return; }
+    const char *name = x86_cstr(np);
+    uint64_t a = mod ? rt_lookup_export_in_module((uint64_t)mod, name) : 0;
+    if (!a) a = rt_lookup_export(name);
+    if (!a) {
+        void *sud = NULL;
+        RTShimFn fn = rt_find_shim(name, &sud);
+        if (fn) a = rt_alloc_dynamic_thunk(name, fn, sud);
+    }
+    c->rax = (uint32_t)a;
+}
+static void w32_GetModuleFileNameA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t buf = x86_arg(c, 1), sz = x86_arg(c, 2);
+    stdcall_clean(c, 3);
+    const char *p = "C:\\app.exe";
+    size_t n = strlen(p);
+    if (buf && sz) {
+        size_t cp = (n < sz - 1) ? n : (sz - 1);
+        memcpy(RT_PTR(buf), p, cp);
+        ((char *)RT_PTR(buf))[cp] = '\0';
+        c->rax = (uint32_t)cp;
+    } else c->rax = 0;
+}
+static void w32_GetModuleFileNameW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t buf = x86_arg(c, 1), sz = x86_arg(c, 2);
+    stdcall_clean(c, 3);
+    const char *p = "C:\\app.exe";
+    size_t n = strlen(p);
+    if (buf && sz) {
+        size_t cp = (n < sz - 1) ? n : (sz - 1);
+        uint16_t *w = (uint16_t *)RT_PTR(buf);
+        for (size_t i = 0; i < cp; i++) w[i] = (uint8_t)p[i];
+        w[cp] = 0;
+        c->rax = (uint32_t)cp;
+    } else c->rax = 0;
+}
+static uint32_t g_cmdline32_a = 0, g_cmdline32_w = 0, g_env32_a = 0, g_env32_w = 0;
+static void w32_GetCommandLineA(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!g_cmdline32_a) { g_cmdline32_a = rt_alloc32(32); strcpy((char *)RT_PTR(g_cmdline32_a), "app.exe"); }
+    c->rax = g_cmdline32_a;
+}
+static void w32_GetCommandLineW(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!g_cmdline32_w) {
+        g_cmdline32_w = rt_alloc32(64);
+        const char *s = "app.exe";
+        uint16_t *w = (uint16_t *)RT_PTR(g_cmdline32_w);
+        for (size_t i = 0; i <= strlen(s); i++) w[i] = (uint8_t)s[i];
+    }
+    c->rax = g_cmdline32_w;
+}
+static void w32_GetEnvironmentStrings(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!g_env32_a) { g_env32_a = rt_alloc32(16); memset(RT_PTR(g_env32_a), 0, 16); }
+    c->rax = g_env32_a;
+}
+static void w32_GetEnvironmentStringsW(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!g_env32_w) { g_env32_w = rt_alloc32(16); memset(RT_PTR(g_env32_w), 0, 16); }
+    c->rax = g_env32_w;
+}
+static void w32_GetStartupInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t lp = x86_arg(c, 0);
+    stdcall_clean(c, 1);
+    if (lp) { memset(RT_PTR(lp), 0, 68); W32(lp, 68U); }
+}
+static void w32_GetFileType(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t h = x86_arg(c, 0);
+    stdcall_clean(c, 1);
+    c->rax = (h <= 2U) ? 2U /* FILE_TYPE_CHAR */ : 1U /* FILE_TYPE_DISK */;
+}
+static void w32_GetACP(CPU64 *c, void *ud) { (void)ud; c->rax = 65001U; }
+static void w32_GetCPInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t lp = x86_arg(c, 1);
+    stdcall_clean(c, 2);
+    if (lp) { memset(RT_PTR(lp), 0, 20); W32(lp, 1U); ((uint8_t *)RT_PTR(lp))[4] = '?'; }
+    c->rax = 1;
+}
+static void w32_MultiByteToWideChar(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t src_p = x86_arg(c, 2); int cb = (int)(int32_t)x86_arg(c, 3);
+    uint32_t dst_p = x86_arg(c, 4); int cch = (int)(int32_t)x86_arg(c, 5);
+    stdcall_clean(c, 6);
+    if (!src_p) { c->rax = 0; return; }
+    const uint8_t *s = (const uint8_t *)RT_PTR(src_p);
+    int n = (cb < 0) ? (int)strlen((const char *)s) + 1 : cb;
+    if (!dst_p || cch == 0) { c->rax = (uint32_t)n; return; }
+    int out = (n < cch) ? n : cch;
+    uint16_t *d = (uint16_t *)RT_PTR(dst_p);
+    for (int i = 0; i < out; i++) d[i] = s[i];
+    c->rax = (uint32_t)out;
+}
+static void w32_WideCharToMultiByte(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t src_p = x86_arg(c, 2); int cch = (int)(int32_t)x86_arg(c, 3);
+    uint32_t dst_p = x86_arg(c, 4); int cb = (int)(int32_t)x86_arg(c, 5);
+    stdcall_clean(c, 8);
+    if (!src_p) { c->rax = 0; return; }
+    const uint16_t *s = (const uint16_t *)RT_PTR(src_p);
+    int n = 0;
+    if (cch < 0) { while (s[n]) n++; n++; } else n = cch;
+    if (!dst_p || cb == 0) { c->rax = (uint32_t)n; return; }
+    int out = (n < cb) ? n : cb;
+    uint8_t *d = (uint8_t *)RT_PTR(dst_p);
+    for (int i = 0; i < out; i++) d[i] = (uint8_t)(s[i] < 128 ? s[i] : '?');
+    c->rax = (uint32_t)out;
+}
+static void w32_GetStringTypeW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t src_p = x86_arg(c, 1); int cch = (int)(int32_t)x86_arg(c, 2);
+    uint32_t out_p = x86_arg(c, 3);
+    stdcall_clean(c, 4);
+    if (!src_p || !out_p) { c->rax = 0; return; }
+    const uint16_t *s = (const uint16_t *)RT_PTR(src_p);
+    uint16_t *d = (uint16_t *)RT_PTR(out_p);
+    int n = (cch < 0) ? 0 : cch;
+    if (cch < 0) { while (s[n]) n++; n++; }
+    for (int i = 0; i < n; i++) {
+        uint16_t ch = s[i], t = 0;
+        if (ch < 128) {
+            if (isupper(ch)) t |= 0x0001;
+            if (islower(ch)) t |= 0x0002;
+            if (isdigit(ch)) t |= 0x0004;
+            if (isspace(ch)) t |= 0x0008;
+            if (ispunct(ch)) t |= 0x0010;
+            if (iscntrl(ch)) t |= 0x0020;
+            if (ch == ' ' || ch == '\t') t |= 0x0040;
+            if (isxdigit(ch)) t |= 0x0080;
+            if (isalpha(ch)) t |= 0x0100;
+        }
+        d[i] = t;
+    }
+    c->rax = 1;
+}
+static void w32_EncodePointer(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 0);
+    stdcall_clean(c, 1);
+    c->rax = p;
+}
+static void w32_GetCurrentProcess(CPU64 *c, void *ud) { (void)ud; c->rax = 0xFFFFFFFFU; }
+static void w32_GetCurrentThread(CPU64 *c, void *ud)  { (void)ud; c->rax = 0xFFFFFFFEU; }
+static void w32_TerminateProcess(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t code = x86_arg(c, 1);
+    stdcall_clean(c, 2);
+    c->exit_code = (int)(int32_t)code;
+    c->halted = 1;
+    c->rax = 1;
+}
+static void w32_GetSystemInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t lp = x86_arg(c, 0);
+    stdcall_clean(c, 1);
+    if (lp) {
+        memset(RT_PTR(lp), 0, 36);
+        W32(lp + 4, 4096U);
+        W32(lp + 8, 0x10000U);
+        W32(lp + 12, 0x7FFEFFFFU);
+        W32(lp + 16, 0xFU);
+        W32(lp + 20, 4U);
+        W32(lp + 24, 586U);
+        W32(lp + 28, 65536U);
+    }
+}
+static void w32_GetVersion(CPU64 *c, void *ud) { (void)ud; c->rax = 0x23F00206U; }
+static void w32_GetVersionEx(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t lp = x86_arg(c, 0);
+    stdcall_clean(c, 1);
+    if (lp) { W32(lp + 4, 10U); W32(lp + 8, 0U); W32(lp + 12, 19045U); W32(lp + 16, 2U); }
+    c->rax = 1;
+}
+static void w32_OutputDebugStringA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *s = x86_cstr(x86_arg(c, 0));
+    stdcall_clean(c, 1);
+    if (s && getenv("ELF64_TRACE")) fprintf(stderr, "[dbg32] %s", s);
+}
+static void w32_MessageBoxA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *msg = x86_cstr(x86_arg(c, 1)), *cap = x86_cstr(x86_arg(c, 2));
+    stdcall_clean(c, 4);
+    fprintf(stderr, "[MessageBoxA32] %s: %s\n", cap ? cap : "", msg ? msg : "");
+    c->rax = 1;
+}
+static void w32_InterlockedInc(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
+    uint32_t v = p ? (R32(p) + 1U) : 0; if (p) W32(p, v); c->rax = v;
+}
+static void w32_InterlockedDec(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
+    uint32_t v = p ? (R32(p) - 1U) : 0; if (p) W32(p, v); c->rax = v;
+}
+static void w32_InterlockedXchg(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 0), nv = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t old = p ? R32(p) : 0; if (p) W32(p, nv); c->rax = old;
+}
+static void w32_InterlockedCmpXchg(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 0), nv = x86_arg(c, 1), cmp = x86_arg(c, 2); stdcall_clean(c, 3);
+    uint32_t old = p ? R32(p) : 0; if (p && old == cmp) W32(p, nv); c->rax = old;
+}
+static void w32_ret0_0(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
+static void w32_ret0_1(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 0; }
+static void w32_ret1_1(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 1; }
+static void w32_ret0_4(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 4); c->rax = 0; }
+static void w32_ret0_6(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 6); c->rax = 0; }
+static void w32_ret0_9(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 9); c->rax = 0; }
 
 void rt_register_x86_32(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
@@ -342,9 +676,74 @@ void rt_register_x86_32(void) {
     REG("TlsSetValue", w32_TlsSetValue);
     REG("TlsFree", w32_TlsFree);
     REG("InitializeCriticalSection", w32_CsNoop);
+    REG("InitializeCriticalSectionAndSpinCount", w32_CsSpin);
+    REG("InitializeCriticalSectionEx", w32_CsEx);
     REG("EnterCriticalSection", w32_CsNoop);
     REG("LeaveCriticalSection", w32_CsNoop);
     REG("DeleteCriticalSection", w32_CsNoop);
+    REG("GetSystemTimeAsFileTime", w32_GetSystemTimeAsFileTime);
+    REG("IsProcessorFeaturePresent", w32_IsProcessorFeaturePresent);
+    REG("FlsAlloc", w32_FlsAlloc);
+    REG("FlsGetValue", w32_TlsGetValue);
+    REG("FlsSetValue", w32_TlsSetValue);
+    REG("FlsFree", w32_TlsFree);
+    REG("HeapCreate", w32_HeapCreate);
+    REG("HeapDestroy", w32_HeapDestroy);
+    REG("HeapSize", w32_HeapSize);
+    REG("VirtualProtect", w32_VirtualProtect);
+    REG("VirtualQuery", w32_VirtualQuery);
+    REG("GetModuleHandleW", w32_GetModuleHandleW);
+    REG("GetModuleHandleExA", w32_GetModuleHandleExA);
+    REG("GetModuleHandleExW", w32_GetModuleHandleExW);
+    REG("GetModuleFileNameA", w32_GetModuleFileNameA);
+    REG("GetModuleFileNameW", w32_GetModuleFileNameW);
+    REG("LoadLibraryA", w32_LoadLibraryA);
+    REG("LoadLibraryW", w32_LoadLibraryW);
+    REG("LoadLibraryExA", w32_LoadLibraryExA);
+    REG("LoadLibraryExW", w32_LoadLibraryExW);
+    REG("FreeLibrary", w32_ret1_1);
+    REG("GetProcAddress", w32_GetProcAddress);
+    REG("GetCommandLineA", w32_GetCommandLineA);
+    REG("GetCommandLineW", w32_GetCommandLineW);
+    REG("GetEnvironmentStrings", w32_GetEnvironmentStrings);
+    REG("GetEnvironmentStringsW", w32_GetEnvironmentStringsW);
+    REG("FreeEnvironmentStringsA", w32_ret1_1);
+    REG("FreeEnvironmentStringsW", w32_ret1_1);
+    REG("GetStartupInfoA", w32_GetStartupInfo);
+    REG("GetStartupInfoW", w32_GetStartupInfo);
+    REG("GetFileType", w32_GetFileType);
+    REG("GetACP", w32_GetACP);
+    REG("GetOEMCP", w32_GetACP);
+    REG("IsValidCodePage", w32_ret1_1);
+    REG("GetCPInfo", w32_GetCPInfo);
+    REG("MultiByteToWideChar", w32_MultiByteToWideChar);
+    REG("WideCharToMultiByte", w32_WideCharToMultiByte);
+    REG("GetStringTypeW", w32_GetStringTypeW);
+    REG("LCMapStringW", w32_ret0_6);
+    REG("LCMapStringEx", w32_ret0_9);
+    REG("EncodePointer", w32_EncodePointer);
+    REG("DecodePointer", w32_EncodePointer);
+    REG("SetUnhandledExceptionFilter", w32_ret0_1);
+    REG("UnhandledExceptionFilter", w32_ret0_1);
+    REG("IsDebuggerPresent", w32_ret0_0);
+    REG("GetCurrentProcess", w32_GetCurrentProcess);
+    REG("GetCurrentThread", w32_GetCurrentThread);
+    REG("TerminateProcess", w32_TerminateProcess);
+    REG("CloseHandle", w32_ret1_1);
+    REG("GetSystemInfo", w32_GetSystemInfo);
+    REG("GetNativeSystemInfo", w32_GetSystemInfo);
+    REG("GetVersion", w32_GetVersion);
+    REG("GetVersionExA", w32_GetVersionEx);
+    REG("GetVersionExW", w32_GetVersionEx);
+    REG("OutputDebugStringA", w32_OutputDebugStringA);
+    REG("OutputDebugStringW", w32_ret0_1);
+    REG("MessageBoxA", w32_MessageBoxA);
+    REG("MessageBoxW", w32_ret0_4);
+    REG("RaiseException", w32_ret0_4);
+    REG("InterlockedIncrement", w32_InterlockedInc);
+    REG("InterlockedDecrement", w32_InterlockedDec);
+    REG("InterlockedExchange", w32_InterlockedXchg);
+    REG("InterlockedCompareExchange", w32_InterlockedCmpXchg);
     #undef REG
 }
 #endif

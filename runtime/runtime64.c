@@ -59,6 +59,14 @@ static size_t          g_shim_cap = 0;
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t        g_next_dyn_thunk = RT_DYN_THUNK_BASE;
 
+typedef struct {
+    uint64_t   lo;
+    uint64_t   hi;
+    RTLiftedFn fn;
+} IndSpan;
+static IndSpan *g_ind_spans = NULL;
+static size_t   g_ind_span_count = 0;
+
 static inline uint64_t hash_addr(uint64_t x) {
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ULL;
@@ -231,6 +239,45 @@ int rt_longjmp_unwind(CPU64 *c, uint64_t jmpbuf_va, uint64_t val) {
         }
     }
     return 0;
+}
+
+typedef struct {
+    uint64_t    fn_addr;
+    uint64_t    rsp_entry;
+    sigjmp_buf *jb;
+} RTSehFrame;
+#define RT_MAX_SEH 256
+static _Thread_local RTSehFrame tls_seh[RT_MAX_SEH];
+static _Thread_local int        tls_seh_cnt = 0;
+
+int rt_seh_push(uint64_t fn_addr, uint64_t rsp_entry, sigjmp_buf *jb) {
+    if (tls_seh_cnt >= RT_MAX_SEH) return -1;
+    int slot = tls_seh_cnt++;
+    tls_seh[slot].fn_addr = fn_addr;
+    tls_seh[slot].rsp_entry = rsp_entry;
+    tls_seh[slot].jb = jb;
+    return slot;
+}
+
+void rt_seh_pop(int slot) {
+    if (slot >= 0 && slot < tls_seh_cnt) tls_seh_cnt = slot;
+}
+
+int rt_seh_resume(CPU64 *c, uint64_t fn_addr, uint64_t target_frame, uint64_t target_ip) {
+    int best = -1;
+    for (int i = tls_seh_cnt - 1; i >= 0; i--) {
+        if (tls_seh[i].fn_addr == fn_addr && tls_seh[i].jb) {
+            best = i;
+            /* Match exact frame activation when recursive: establisher frame <= rsp_entry */
+            if (!target_frame || (tls_seh[i].rsp_entry >= target_frame && tls_seh[i].rsp_entry - target_frame < 0x100000ULL)) {
+                break;
+            }
+        }
+    }
+    if (best < 0) return 0;
+    tls_seh_cnt = best + 1;
+    c->seh_resume_rip = target_ip;
+    siglongjmp(*tls_seh[best].jb, 1);
 }
 
 uint64_t rt_lookup_export(const char *name) {
@@ -577,8 +624,21 @@ void rt_init(int argc, char **argv, char **envp) {
 #endif
 
     disp_init(g_rt_func_count + g_rt_import_count + 16384);
+    size_t n_ind = 0;
     for (size_t i = 0; i < g_rt_func_count; i++) {
         disp_insert(g_rt_funcs[i].addr, SLOT_LIFTED, g_rt_funcs[i].fn, NULL, NULL, NULL);
+        if (g_rt_funcs[i].end_addr > g_rt_funcs[i].addr) n_ind++;
+    }
+    if (n_ind) {
+        g_ind_spans = (IndSpan *)malloc(n_ind * sizeof(IndSpan));
+        g_ind_span_count = 0;
+        for (size_t i = 0; i < g_rt_func_count; i++) {
+            if (g_rt_funcs[i].end_addr > g_rt_funcs[i].addr) {
+                g_ind_spans[g_ind_span_count++] = (IndSpan){
+                    g_rt_funcs[i].addr, g_rt_funcs[i].end_addr, g_rt_funcs[i].fn
+                };
+            }
+        }
     }
     /* Allow shims registered under "<dll>!<export>" to override lifted DLL exports (e.g. vstdlib Coroutine_*). */
     for (size_t i = 0; i < g_rt_export_count; i++) {
@@ -921,11 +981,33 @@ static int rt_try_exec_thunk(CPU64 *c, uint64_t target) {
     return 0;
 }
 
+static int rt_try_ind_span(CPU64 *c, uint64_t target) {
+    static _Thread_local uint64_t tls_miss_guard = 0;
+    if (!g_ind_span_count || target == tls_miss_guard) return 0;
+    const IndSpan *best = NULL;
+    uint64_t best_len = UINT64_MAX;
+    for (size_t i = 0; i < g_ind_span_count; i++) {
+        if (target >= g_ind_spans[i].lo && target < g_ind_spans[i].hi) {
+            uint64_t len = g_ind_spans[i].hi - g_ind_spans[i].lo;
+            if (len < best_len) { best = &g_ind_spans[i]; best_len = len; }
+        }
+    }
+    if (!best) return 0;
+    uint64_t prev_guard = tls_miss_guard;
+    tls_miss_guard = target;
+    c->rip = target;
+    c->entry_rip = target;
+    best->fn(c);
+    tls_miss_guard = prev_guard;
+    return 1;
+}
+
 void rt_call(CPU64 *c, uint64_t target) {
     if (c->halted) return;
     const DispatchSlot *s = disp_lookup_cpu(c, target);
     if (!s) {
         if (rt_try_exec_thunk(c, target)) return;
+        if (rt_try_ind_span(c, target)) return;
         fprintf(stderr, "elf64-recomp: FATAL unmapped call target 0x%llx (rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rdi=0x%llx)\n",
                 (unsigned long long)target, (unsigned long long)c->rip, (unsigned long long)c->rsp,
                 (unsigned long long)c->rax, (unsigned long long)c->rcx, (unsigned long long)c->rdx, (unsigned long long)c->rdi);

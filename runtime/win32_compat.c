@@ -1315,6 +1315,18 @@ static void w_HidD_GetHidGuid(CPU64 *c, void *ud) {
     if (c->rcx) memcpy((void *)(uintptr_t)c->rcx, k_hid, 16);
 }
 
+static uint64_t g_sec_fn_table[32];
+static void w_sec_unsupported(CPU64 *c, void *ud) { (void)ud; c->rax = 0x80090302ULL; /* SEC_E_UNSUPPORTED_FUNCTION */ }
+static void w_InitSecurityInterfaceA(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!g_sec_fn_table[1]) {
+        uint64_t th = rt_alloc_dynamic_thunk("secur32_stub", w_sec_unsupported, NULL);
+        g_sec_fn_table[0] = 0; /* SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION */
+        for (int i = 1; i < 32; i++) g_sec_fn_table[i] = th;
+    }
+    c->rax = (uint64_t)(uintptr_t)g_sec_fn_table;
+}
+
 void rt_register_win32_compat(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
 
@@ -1354,7 +1366,7 @@ void rt_register_win32_compat(void) {
     REG("WaitForThreadpoolWorkCallbacks", w_WaitForThreadpoolWorkCallbacks);
     REG("CloseThreadpoolWork", w_CloseThreadpoolWork); REG("QueueUserWorkItem", w_QueueUserWorkItem);
     REG("CallbackMayRunLong", w_c_ret1);
-    REG("CreateFileMappingW", w_c_ret0); REG("CreateMemoryResourceNotification", w_c_ret0);
+    REG("CreateMemoryResourceNotification", w_c_ret0);
     REG("CreateRemoteThread", w_c_ret0); REG("DebugBreak", w_c_ret0);
     REG("RaiseFailFastException", w_c_ret0); REG("GetErrorMode", w_c_ret0);
     REG("HeapCompact", w_c_ret0); REG("HeapLock", w_c_ret1); REG("HeapUnlock", w_c_ret1);
@@ -1743,7 +1755,8 @@ void rt_register_win32_compat(void) {
     REG("BCryptDestroyKey", w_c_ret0); REG("BCryptEncrypt", w_BCryptFail);
     REG("CryptQueryObject", w_c_ret0); REG("CryptStringToBinaryA", w_c_ret0); REG("PFXImportCertStore", w_c_ret0);
     REG("AvRevertMmThreadCharacteristics", w_c_ret1);
-    REG("if_nametoindex", w_c_ret0); REG("InitSecurityInterfaceA", w_c_ret0);
+    REG("if_nametoindex", w_c_ret0); REG("InitSecurityInterfaceA", w_InitSecurityInterfaceA);
+    REG("InitSecurityInterfaceW", w_InitSecurityInterfaceA);
     REG("ber_free", w_c_ret0); REG("ldap_bind_s", w_c_ret_inv); REG("ldap_err2string", w_c_ret0);
     REG("ldap_first_attribute", w_c_ret0); REG("ldap_first_entry", w_c_ret0); REG("ldap_get_dn", w_c_ret0);
     REG("ldap_get_values_len", w_c_ret0); REG("ldap_init", w_c_ret0); REG("ldap_memfree", w_c_ret0);

@@ -123,6 +123,7 @@ typedef enum {
 typedef struct {
     DxilValKind kind;
     int         is_const;
+    int         from_cb;
     float       fval;
     int64_t     ival;
     char        expr[128];
@@ -285,11 +286,17 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         int a_id = dxil_rel_id(m, ops[0]);
         int b_id = dxil_rel_id(m, ops[1]);
         uint32_t bop = (uint32_t)ops[2];
-        int is_fp = (a_id >= 0 && a_id < m->nvals && m->vals[a_id].kind == DV_FLOAT) ||
-                    (b_id >= 0 && b_id < m->nvals && m->vals[b_id].kind == DV_FLOAT);
-        char ba[64], bb[64];
+        int is_int_bop = (bop == 8 || bop == 9 || bop == 10 || bop == 11 || bop == 12 || bop == 13);
+        int a_cb = (a_id >= 0 && a_id < m->nvals) ? m->vals[a_id].from_cb : 0;
+        int b_cb = (b_id >= 0 && b_id < m->nvals) ? m->vals[b_id].from_cb : 0;
+        int is_fp = !is_int_bop && (
+                    (a_id >= 0 && a_id < m->nvals && m->vals[a_id].kind == DV_FLOAT) ||
+                    (b_id >= 0 && b_id < m->nvals && m->vals[b_id].kind == DV_FLOAT));
+        char ba[64], bb[64], wa[96], wb[96];
         const char *sa = dxil_val_expr(m, a_id, ba);
         const char *sb = dxil_val_expr(m, b_id, bb);
+        if (!is_fp && a_cb) { snprintf(wa, sizeof(wa), "as_type<uint>(%s)", sa); sa = wa; }
+        if (!is_fp && b_cb) { snprintf(wb, sizeof(wb), "as_type<uint>(%s)", sb); sb = wb; }
         const char *op_str = "+";
         switch (bop) {
             case 0: op_str = "+"; break;
@@ -338,8 +345,22 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             case 41: cmp = "<="; is_signed = 1; break;
             default: cmp = "!="; break;
         }
-        if (is_signed) dxil_emit_assign(m, "bool", dst, "(int(%s) %s int(%s))", sa, cmp, sb);
-        else           dxil_emit_assign(m, "bool", dst, "((%s) %s (%s))", sa, cmp, sb);
+        int a_cb = (a_id >= 0 && a_id < m->nvals) ? m->vals[a_id].from_cb : 0;
+        int b_cb = (b_id >= 0 && b_id < m->nvals) ? m->vals[b_id].from_cb : 0;
+        char wa[96], wb[96];
+        if (is_signed) {
+            if (a_cb) { snprintf(wa, sizeof(wa), "as_type<int>(%s)", sa); sa = wa; }
+            else      { snprintf(wa, sizeof(wa), "int(%s)", sa); sa = wa; }
+            if (b_cb) { snprintf(wb, sizeof(wb), "as_type<int>(%s)", sb); sb = wb; }
+            else      { snprintf(wb, sizeof(wb), "int(%s)", sb); sb = wb; }
+            dxil_emit_assign(m, "bool", dst, "(%s %s %s)", sa, cmp, sb);
+        } else if (pred >= 32) {
+            if (a_cb) { snprintf(wa, sizeof(wa), "as_type<uint>(%s)", sa); sa = wa; }
+            if (b_cb) { snprintf(wb, sizeof(wb), "as_type<uint>(%s)", sb); sb = wb; }
+            dxil_emit_assign(m, "bool", dst, "((%s) %s (%s))", sa, cmp, sb);
+        } else {
+            dxil_emit_assign(m, "bool", dst, "((%s) %s (%s))", sa, cmp, sb);
+        }
     } else if (code == 16 /* PHI */ && nops >= 3 && m->nvals < DXIL_MAX_VALS) {
         m->has_cfg = 1;
         int tid = (int)ops[0];
@@ -409,6 +430,7 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         DxilVal *dv = &m->vals[dst];
         memset(dv, 0, sizeof(*dv));
         dv->kind = DV_FLOAT;
+        dv->from_cb = (agg_id >= 0 && agg_id < m->nvals) ? m->vals[agg_id].from_cb : 0;
         snprintf(dv->expr, sizeof(dv->expr), "(%s).%c", sa, ch4[idx & 3U]);
     } else if ((code == 5 || code == 29) /* SELECT / VSELECT */ && nops >= 3 && m->nvals < DXIL_MAX_VALS) {
         int a_id = dxil_rel_id(m, ops[0]);
@@ -526,6 +548,7 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             DxilVal *dv = &m->vals[dst];
             memset(dv, 0, sizeof(*dv));
             dv->kind = DV_FLOAT4;
+            dv->from_cb = 1;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
             dxil_emit_assign(m, "float4", dst, "as_type<float4>(uint4(u0[(%s)], 0u, 0u, 0u))",
                              dxil_val_expr(m, idx_vid, bi));
@@ -545,6 +568,7 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             DxilVal *dv = &m->vals[dst];
             memset(dv, 0, sizeof(*dv));
             dv->kind = DV_FLOAT4;
+            dv->from_cb = 1;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
             dxil_emit_assign(m, "float4", dst, "cb0[(%s)]", dxil_val_expr(m, reg_vid, br));
         } else if ((dxop == 57 || strncmp(fname, "dx.op.createHandle", 18) == 0) && m->nvals < DXIL_MAX_VALS) {

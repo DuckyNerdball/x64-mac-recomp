@@ -171,6 +171,54 @@ def test_win_smoke64(tmp: str) -> None:
     assert "dll=9001 sum6=910 lerp=12.50" in res.stdout, f"mismatch: {res.stdout!r}"
     assert "threads=8000/1600" in res.stdout, f"thread mismatch: {res.stdout!r}"
 
+    # Real Windows x64 .pdata SEH (__try / __finally / __except) multi-frame unwinding via host __C_specific_handler!
+    seh_k32 = make_import_lib(tmp, "seh_k32.dll", [
+        "ExitProcess", "GetStdHandle", "WriteFile", "RaiseException", "RtlUnwindEx",
+    ])
+    seh_crt = make_import_lib(tmp, "seh_crt.dll", ["__C_specific_handler"])
+    seh_src = os.path.join(tmp, "win64_seh_e2e.c")
+    with open(seh_src, "w") as f:
+        f.write(r'''
+#include <stdint.h>
+__declspec(dllimport) void *GetStdHandle(uint32_t n);
+__declspec(dllimport) int WriteFile(void *h, const void *buf, uint32_t len, uint32_t *wr, void *ov);
+__declspec(dllimport) void ExitProcess(uint32_t code);
+__declspec(dllimport) void RaiseException(uint32_t code, uint32_t flags, uint32_t nargs, const uint64_t *args);
+static volatile int g_fin = 0;
+static volatile uint64_t g_val = 0;
+__attribute__((noinline)) static void thrower(uint64_t x) { RaiseException(0x20474343U, 0, 1, &x); }
+__attribute__((noinline)) static void mid(uint64_t x) { __try { thrower(x); } __finally { g_fin = 1; } }
+__attribute__((noinline)) static uint64_t outer(uint64_t s) {
+    volatile uint64_t k = s + 100;
+    __try { mid(0xBEEFULL); return 0; } __except (1) { g_val = k; return k + 7; }
+}
+void mainCRTStartup(void) {
+    uint64_t r = outer(315);
+    const char *msg = (r == 422 && g_fin == 1 && g_val == 415) ? "WIN64_SEH PASS\n" : "WIN64_SEH FAIL\n";
+    uint32_t wr = 0;
+    WriteFile(GetStdHandle((uint32_t)-11), msg, 15, &wr, 0);
+    ExitProcess(r == 422 && g_fin == 1 && g_val == 415 ? 0 : 1);
+}
+''')
+    seh_o = os.path.join(tmp, "win64_seh_e2e.obj")
+    seh_p = os.path.join(tmp, "win64_seh_e2e.exe")
+    subprocess.check_call([
+        "clang", "-target", "x86_64-pc-windows-msvc", "-O1", "-fasync-exceptions",
+        "-fno-stack-protector", "-c", seh_src, "-o", seh_o,
+    ])
+    subprocess.check_call([
+        lld_link, "/entry:mainCRTStartup", "/subsystem:console",
+        seh_o, seh_k32, seh_crt, f"/out:{seh_p}",
+    ])
+    seh_work = os.path.join(tmp, "build_win64_seh")
+    seh_bin = os.path.join(tmp, "win64_seh_arm64")
+    build64.build_elf64([seh_p], seh_work, seh_bin, shards=2, strict=True)
+    sres = subprocess.run([seh_bin], capture_output=True, text=True, check=False)
+    print(sres.stdout, end="")
+    if sres.stderr:
+        print(sres.stderr, end="", file=sys.stderr)
+    assert sres.returncode == 0 and "WIN64_SEH PASS" in sres.stdout, f"win64 SEH failed: {sres.stdout!r} {sres.stderr!r}"
+
 
 def test_d3d11_smoke64(tmp: str) -> None:
     lld_link = find_lld_link()

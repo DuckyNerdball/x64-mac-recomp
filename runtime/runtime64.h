@@ -46,6 +46,7 @@ typedef struct {
 typedef struct {
     uint64_t   addr;
     RTLiftedFn fn;
+    uint64_t   end_addr;
 } RTFuncEntry;
 
 typedef struct {
@@ -90,6 +91,9 @@ uint64_t rt_alloc_dynamic_thunk(const char *name, RTShimFn fn, void *userdata);
 int      rt_is_lifted_code(uint64_t addr);
 void     rt_setjmp_save(uint64_t jmpbuf_va, sigjmp_buf *jb, const CPU64 *c);
 int      rt_longjmp_unwind(CPU64 *c, uint64_t jmpbuf_va, uint64_t val);
+int      rt_seh_push(uint64_t fn_addr, uint64_t rsp_entry, sigjmp_buf *jb);
+void     rt_seh_pop(int slot);
+int      rt_seh_resume(CPU64 *c, uint64_t fn_addr, uint64_t target_frame, uint64_t target_ip);
 uint64_t rt_lookup_export(const char *name);
 uint64_t rt_lookup_export_in_module(uint64_t mod_base, const char *name);
 uint64_t rt_find_module_base(const char *name);

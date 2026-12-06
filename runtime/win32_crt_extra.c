@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -68,10 +69,17 @@ static size_t posix_to_win_path(const char *px, char *out, size_t cap) {
 
 void win32_path_to_posix(const char *in, char *out, size_t cap) {
     if (!in || cap == 0) { if (cap) out[0] = '\0'; return; }
-    /* Strip optional \\?\ prefix or X: drive prefix */
-    if (strncmp(in, "\\\\?\\", 4) == 0) in += 4;
-    if (isalpha((unsigned char)in[0]) && in[1] == ':') in += 2;
+    /* Handle extended Win32 prefixes: \\?\UNC\, //?/UNC/, \\?\, //?/, \\.\ */
     size_t j = 0;
+    if ((strncmp(in, "\\\\?\\UNC\\", 8) == 0 || strncmp(in, "//?/UNC/", 8) == 0 ||
+         strncmp(in, "\\\\?\\unc\\", 8) == 0 || strncmp(in, "//?/unc/", 8) == 0)) {
+        in += 8;
+        if (j + 2 < cap) { out[j++] = '/'; out[j++] = '/'; }
+    } else if (strncmp(in, "\\\\?\\", 4) == 0 || strncmp(in, "//?/", 4) == 0 ||
+               strncmp(in, "\\\\.\\", 4) == 0 || strncmp(in, "//./", 4) == 0) {
+        in += 4;
+    }
+    if (isalpha((unsigned char)in[0]) && in[1] == ':') in += 2;
     for (size_t i = 0; in[i] && j + 1 < cap; i++) {
         out[j++] = (in[i] == '\\') ? '/' : in[i];
     }
@@ -413,11 +421,13 @@ static const char *win32_getenv_or_synth(const char *name, char *buf, size_t cap
     }
     return NULL;
 }
+extern void win32_set_last_error(uint32_t err);
 static void w_GetEnvironmentVariableA(CPU64 *c, void *ud) {
     (void)ud;
     char sbuf[1024];
     const char *v = win32_getenv_or_synth((const char *)(uintptr_t)c->rcx, sbuf, sizeof(sbuf));
-    if (!v) { c->rax = 0; return; }
+    if (!v) { win32_set_last_error(203U /* ERROR_ENVVAR_NOT_FOUND */); c->rax = 0; return; }
+    win32_set_last_error(0);
     size_t n = strlen(v);
     if (c->rdx && c->r8 > n) { memcpy((void *)(uintptr_t)c->rdx, v, n + 1); c->rax = n; }
     else c->rax = n + 1;
@@ -619,6 +629,135 @@ static void w_RtlPcToFileHeader(CPU64 *c, void *ud) {
     c->rax = base;
 }
 
+static void seh_apply_context(CPU64 *c, uint64_t ctx_va) {
+    if (!ctx_va) return;
+    c->mxcsr = R32(ctx_va + 0x34);
+    uint32_t ef = R32(ctx_va + 0x44);
+    c->cf = (uint8_t)(ef & 1U); c->pf = (uint8_t)((ef >> 2) & 1U); c->af = (uint8_t)((ef >> 4) & 1U);
+    c->zf = (uint8_t)((ef >> 6) & 1U); c->sf = (uint8_t)((ef >> 7) & 1U);
+    c->df = (uint8_t)((ef >> 10) & 1U); c->of = (uint8_t)((ef >> 11) & 1U);
+    c->rax = R64(ctx_va + 0x78); c->rcx = R64(ctx_va + 0x80);
+    c->rdx = R64(ctx_va + 0x88); c->rbx = R64(ctx_va + 0x90);
+    c->rsp = R64(ctx_va + 0x98); c->rbp = R64(ctx_va + 0xA0);
+    c->rsi = R64(ctx_va + 0xA8); c->rdi = R64(ctx_va + 0xB0);
+    c->r8  = R64(ctx_va + 0xB8); c->r9  = R64(ctx_va + 0xC0);
+    c->r10 = R64(ctx_va + 0xC8); c->r11 = R64(ctx_va + 0xD0);
+    c->r12 = R64(ctx_va + 0xD8); c->r13 = R64(ctx_va + 0xE0);
+    c->r14 = R64(ctx_va + 0xE8); c->r15 = R64(ctx_va + 0xF0);
+    c->rip = R64(ctx_va + 0xF8);
+    for (int i = 0; i < 16; i++) c->xmm[i] = R128(ctx_va + 0x1A0ULL + (uint64_t)i * 16ULL);
+}
+
+static uint64_t seh_root_fn_addr(uint64_t image_base, uint64_t fn_entry) {
+    for (int hop = 0; hop < 8 && fn_entry; hop++) {
+        uint32_t uw_rva = R32(fn_entry + 8);
+        if (uw_rva & 1U) { fn_entry = image_base + (uw_rva & ~1U); continue; }
+        uint64_t uw = image_base + uw_rva;
+        uint8_t flags = R8(uw + 0) >> 3;
+        if (flags & 4U) {
+            uint8_t ncodes = R8(uw + 2);
+            uint32_t aligned = (ncodes + 1U) & ~1U;
+            fn_entry = uw + 4ULL + (uint64_t)aligned * 2ULL;
+            continue;
+        }
+        return image_base + (uint64_t)R32(fn_entry + 0);
+    }
+    return fn_entry ? (image_base + (uint64_t)R32(fn_entry + 0)) : 0ULL;
+}
+
+static uint64_t seh_virtual_unwind_step(
+    uint32_t handler_type, uint64_t image_base, uint64_t control_pc,
+    uint64_t fn_entry, uint64_t ctx_va, uint64_t *out_hdata, uint64_t *out_est_frame
+) {
+    if (!ctx_va || !fn_entry || !image_base) return 0;
+    uint64_t rsp = R64(ctx_va + 0x98);
+    uint64_t est = 0;
+    int est_set = 0;
+    uint64_t handler_va = 0;
+    uint64_t hdata_va = 0;
+    uint64_t cur_fn = fn_entry;
+    uint64_t cur_pc = control_pc;
+
+    for (int hop = 0; hop < 8 && cur_fn; hop++) {
+        uint32_t beg_rva = R32(cur_fn + 0);
+        uint32_t uw_rva  = R32(cur_fn + 8);
+        if (uw_rva & 1U) { /* runtime function indirect */
+            cur_fn = image_base + (uw_rva & ~1U);
+            beg_rva = R32(cur_fn + 0);
+            uw_rva  = R32(cur_fn + 8);
+        }
+        uint64_t uw = image_base + uw_rva;
+        uint8_t flags = R8(uw + 0) >> 3;
+        uint8_t ncodes = R8(uw + 2);
+        uint8_t fpreg_off = R8(uw + 3);
+        uint8_t fpreg = fpreg_off & 0x0FU;
+        uint8_t fpoff = fpreg_off >> 4;
+        if (!est_set) {
+            est = fpreg ? (R64(ctx_va + 0x78ULL + (uint64_t)fpreg * 8ULL) - (uint64_t)fpoff * 16ULL) : rsp;
+            est_set = 1;
+        }
+        uint32_t prolog_off = (hop == 0 && cur_pc >= image_base + beg_rva)
+                              ? (uint32_t)(cur_pc - (image_base + beg_rva)) : 0xFFFFU;
+        for (uint32_t i = 0; i < ncodes; ) {
+            uint8_t coff = R8(uw + 4 + i * 2ULL);
+            uint8_t op_info = R8(uw + 4 + i * 2ULL + 1);
+            uint8_t op = op_info & 0x0FU;
+            uint8_t info = op_info >> 4;
+            uint32_t step = 1;
+            if (op == 1) step = (info == 0) ? 2 : 3;
+            else if (op == 4 || op == 8) step = 2;
+            else if (op == 5 || op == 9) step = 3;
+            if (coff <= prolog_off) {
+                if (op == 0) {
+                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp));
+                    rsp += 8;
+                } else if (op == 1) {
+                    uint64_t sz = (info == 0) ? ((uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 8ULL)
+                                              : (uint64_t)R32(uw + 4 + (i + 1) * 2ULL);
+                    rsp += sz;
+                } else if (op == 2) {
+                    rsp += ((uint64_t)info + 1ULL) * 8ULL;
+                } else if (op == 3 && fpreg) {
+                    rsp = R64(ctx_va + 0x78ULL + (uint64_t)fpreg * 8ULL) - (uint64_t)fpoff * 16ULL;
+                } else if (op == 4) {
+                    uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 8ULL;
+                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
+                } else if (op == 5) {
+                    uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
+                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
+                } else if (op == 8) {
+                    uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 16ULL;
+                    W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
+                } else if (op == 9) {
+                    uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
+                    W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
+                } else if (op == 10) {
+                    rsp += info ? 48ULL : 40ULL;
+                }
+            }
+            i += step;
+        }
+        uint32_t aligned_codes = (ncodes + 1U) & ~1U;
+        uint64_t tail = uw + 4ULL + (uint64_t)aligned_codes * 2ULL;
+        if (flags & 4U /* UNW_FLAG_CHAININFO */) {
+            cur_fn = tail;
+            continue;
+        }
+        if ((flags & handler_type) && (flags & 0x3U)) {
+            uint32_t hrva = R32(tail);
+            if (hrva) handler_va = image_base + hrva;
+            hdata_va = tail + 4ULL;
+        }
+        break;
+    }
+    uint64_t ret_ip = R64(rsp);
+    W64(ctx_va + 0xF8, ret_ip);
+    W64(ctx_va + 0x98, rsp + 8ULL);
+    if (out_est_frame) *out_est_frame = est;
+    if (out_hdata)     *out_hdata = hdata_va;
+    return handler_va;
+}
+
 static void w_RtlVirtualUnwind(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t handler_type = (uint32_t)c->rcx;
@@ -628,79 +767,11 @@ static void w_RtlVirtualUnwind(CPU64 *c, void *ud) {
     uint64_t ctx_va       = win64_arg_i(c, 4);
     uint64_t p_hdata      = win64_arg_i(c, 5);
     uint64_t p_est_frame  = win64_arg_i(c, 6);
-    if (!ctx_va || !fn_entry || !image_base) { c->rax = 0; return; }
-    uint32_t beg_rva = R32(fn_entry + 0);
-    uint32_t uw_rva  = R32(fn_entry + 8);
-    if (uw_rva & 1U) { /* chained RUNTIME_FUNCTION */
-        uint64_t ch = image_base + (uw_rva & ~1U);
-        beg_rva = R32(ch + 0);
-        uw_rva  = R32(ch + 8);
-    }
-    uint64_t uw = image_base + uw_rva;
-    uint8_t ver_flags = R8(uw + 0);
-    uint8_t flags = ver_flags >> 3;
-    uint8_t ncodes = R8(uw + 2);
-    uint8_t fpreg_off = R8(uw + 3);
-    uint8_t fpreg = fpreg_off & 0x0FU;
-    uint8_t fpoff = fpreg_off >> 4;
-    uint64_t rsp = R64(ctx_va + 0x98);
-    uint64_t est = fpreg ? (R64(ctx_va + 0x78ULL + (uint64_t)fpreg * 8ULL) - (uint64_t)fpoff * 16ULL) : rsp;
-    uint32_t prolog_off = (control_pc >= image_base + beg_rva) ? (uint32_t)(control_pc - (image_base + beg_rva)) : 0xFFFFU;
-    /* Walk UNWIND_CODE array (2 bytes each) */
-    for (uint32_t i = 0; i < ncodes; ) {
-        uint8_t coff = R8(uw + 4 + i * 2ULL);
-        uint8_t op_info = R8(uw + 4 + i * 2ULL + 1);
-        uint8_t op = op_info & 0x0FU;
-        uint8_t info = op_info >> 4;
-        uint32_t step = 1;
-        if (op == 1) step = (info == 0) ? 2 : 3;
-        else if (op == 4 || op == 8) step = 2;
-        else if (op == 5 || op == 9) step = 3;
-        if (coff <= prolog_off) {
-            if (op == 0) { /* UWOP_PUSH_NONVOL */
-                W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp));
-                rsp += 8;
-            } else if (op == 1) { /* UWOP_ALLOC_LARGE */
-                uint64_t sz = (info == 0) ? ((uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 8ULL)
-                                          : (uint64_t)R32(uw + 4 + (i + 1) * 2ULL);
-                rsp += sz;
-            } else if (op == 2) { /* UWOP_ALLOC_SMALL */
-                rsp += ((uint64_t)info + 1ULL) * 8ULL;
-            } else if (op == 3 && fpreg) { /* UWOP_SET_FPREG */
-                rsp = R64(ctx_va + 0x78ULL + (uint64_t)fpreg * 8ULL) - (uint64_t)fpoff * 16ULL;
-            } else if (op == 4) { /* UWOP_SAVE_NONVOL */
-                uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 8ULL;
-                W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
-            } else if (op == 5) { /* UWOP_SAVE_NONVOL_FAR */
-                uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
-                W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
-            } else if (op == 8) { /* UWOP_SAVE_XMM128 */
-                uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 16ULL;
-                W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
-            } else if (op == 9) { /* UWOP_SAVE_XMM128_FAR */
-                uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
-                W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
-            } else if (op == 10) { /* UWOP_PUSH_MACHFRAME */
-                rsp += info ? 48ULL : 40ULL;
-            }
-        }
-        i += step;
-    }
-    uint64_t ret_ip = R64(rsp);
-    W64(ctx_va + 0xF8, ret_ip);
-    W64(ctx_va + 0x98, rsp + 8ULL);
+    uint64_t hdata = 0, est = 0;
+    uint64_t h = seh_virtual_unwind_step(handler_type, image_base, control_pc, fn_entry, ctx_va, &hdata, &est);
+    if (p_hdata)     W64(p_hdata, hdata);
     if (p_est_frame) W64(p_est_frame, est);
-    uint64_t handler_va = 0;
-    uint32_t aligned_codes = (ncodes + 1U) & ~1U;
-    uint64_t tail = uw + 4ULL + (uint64_t)aligned_codes * 2ULL;
-    if ((flags & handler_type) && (flags & 0x3U)) {
-        uint32_t hrva = R32(tail);
-        if (hrva) handler_va = image_base + hrva;
-        if (p_hdata) W64(p_hdata, tail + 4ULL);
-    } else if (p_hdata) {
-        W64(p_hdata, 0);
-    }
-    c->rax = handler_va;
+    c->rax = h;
 }
 
 #define MAX_VEH 32
@@ -885,9 +956,127 @@ static uint64_t open_win_file(const char *path, uint32_t access, uint32_t disp) 
     if (getenv("ELF64_TRACE")) {
         fprintf(stderr, "[fs] open('%s', flags=0x%x) -> fd=%d\n", px, flags, fd);
     }
-    if (fd < 0) return (uint64_t)-1LL;
+    if (fd < 0) { win32_set_last_error((errno == EACCES) ? 5U : 2U); return (uint64_t)-1LL; }
+    win32_set_last_error(0);
     return 0x20000ULL + (uint64_t)fd;
 }
+/* ---- File Mapping (CreateFileMappingA/W, MapViewOfFile, UnmapViewOfFile) ---- */
+typedef struct {
+    int      used;
+    int      fd;     /* dup'd fd or -1 for anonymous mapping */
+    size_t   max_sz;
+    uint32_t prot;
+} WinFileMap;
+
+typedef struct {
+    void  *base;
+    size_t len;
+} WinMapView;
+
+#define MAX_WIN_MAPS  128
+#define MAX_WIN_VIEWS 256
+static WinFileMap g_win_maps[MAX_WIN_MAPS];
+static WinMapView g_win_views[MAX_WIN_VIEWS];
+static pthread_mutex_t g_win_map_mu = PTHREAD_MUTEX_INITIALIZER;
+
+int win32_close_file_mapping(uint64_t h) {
+    if (h < 0x50000ULL || h >= 0x50000ULL + MAX_WIN_MAPS) return 0;
+    uint64_t idx = h - 0x50000ULL;
+    pthread_mutex_lock(&g_win_map_mu);
+    if (g_win_maps[idx].used) {
+        if (g_win_maps[idx].fd >= 0) close(g_win_maps[idx].fd);
+        g_win_maps[idx].used = 0;
+        g_win_maps[idx].fd = -1;
+    }
+    pthread_mutex_unlock(&g_win_map_mu);
+    return 1;
+}
+
+static void w_CreateFileMappingCommon(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t hfile = c->rcx;
+    uint32_t fl_prot = (uint32_t)c->r8;
+    uint32_t max_hi = (uint32_t)c->r9;
+    uint32_t max_lo = (uint32_t)win64_arg_i(c, 4);
+    uint64_t max_sz = ((uint64_t)max_hi << 32) | (uint64_t)max_lo;
+    int fd = -1;
+    if (hfile != (uint64_t)-1LL) {
+        if (hfile < 0x20000ULL || hfile >= 0x30000ULL) { c->rax = 0; return; }
+        int orig_fd = (int)(hfile - 0x20000ULL);
+        struct stat st;
+        if (fstat(orig_fd, &st) != 0) { c->rax = 0; return; }
+        if (max_sz == 0) max_sz = (size_t)st.st_size;
+        fd = dup(orig_fd);
+        if (fd < 0) { c->rax = 0; return; }
+    } else if (max_sz == 0) {
+        max_sz = 4096;
+    }
+    pthread_mutex_lock(&g_win_map_mu);
+    uint64_t out_h = 0;
+    for (int i = 0; i < MAX_WIN_MAPS; i++) {
+        if (!g_win_maps[i].used) {
+            g_win_maps[i].used = 1;
+            g_win_maps[i].fd = fd;
+            g_win_maps[i].max_sz = (size_t)max_sz;
+            g_win_maps[i].prot = fl_prot;
+            out_h = 0x50000ULL + (uint64_t)i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_win_map_mu);
+    if (!out_h && fd >= 0) close(fd);
+    c->rax = out_h;
+}
+
+static void w_MapViewOfFile(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t hmap = c->rcx;
+    uint32_t access = (uint32_t)c->rdx;
+    uint64_t off = ((uint64_t)(uint32_t)c->r8 << 32) | (uint64_t)(uint32_t)c->r9;
+    size_t nbytes = (size_t)win64_arg_i(c, 4);
+    if (hmap < 0x50000ULL || hmap >= 0x50000ULL + MAX_WIN_MAPS) { c->rax = 0; return; }
+    uint64_t idx = hmap - 0x50000ULL;
+    pthread_mutex_lock(&g_win_map_mu);
+    if (!g_win_maps[idx].used) { pthread_mutex_unlock(&g_win_map_mu); c->rax = 0; return; }
+    int fd = g_win_maps[idx].fd;
+    size_t max_sz = g_win_maps[idx].max_sz;
+    uint32_t fl_prot = g_win_maps[idx].prot;
+    pthread_mutex_unlock(&g_win_map_mu);
+    if (nbytes == 0) nbytes = (max_sz > off) ? (max_sz - (size_t)off) : 4096;
+    int mprot = PROT_READ;
+    if ((access & 0x2U /* FILE_MAP_WRITE */) || (fl_prot & 0xCCU)) mprot |= PROT_WRITE;
+    int mflags = (fd >= 0) ? ((access & 0x1U /* COPY */) ? MAP_PRIVATE : MAP_PRIVATE) : (MAP_PRIVATE | MAP_ANON);
+    if (fd >= 0 && (access & 0x2U) && !(access & 0x1U)) mflags = MAP_SHARED;
+    void *p = mmap(NULL, nbytes, mprot, mflags, fd, (off_t)off);
+    if (p == MAP_FAILED && (mprot & PROT_WRITE)) {
+        p = mmap(NULL, nbytes, PROT_READ, MAP_PRIVATE, fd, (off_t)off);
+    }
+    if (p == MAP_FAILED) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_win_map_mu);
+    for (int i = 0; i < MAX_WIN_VIEWS; i++) {
+        if (!g_win_views[i].base) { g_win_views[i].base = p; g_win_views[i].len = nbytes; break; }
+    }
+    pthread_mutex_unlock(&g_win_map_mu);
+    c->rax = (uint64_t)(uintptr_t)p;
+}
+
+static void w_UnmapViewOfFile(CPU64 *c, void *ud) {
+    (void)ud;
+    void *base = (void *)(uintptr_t)c->rcx;
+    if (!base) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_win_map_mu);
+    for (int i = 0; i < MAX_WIN_VIEWS; i++) {
+        if (g_win_views[i].base == base) {
+            munmap(g_win_views[i].base, g_win_views[i].len);
+            g_win_views[i].base = NULL;
+            g_win_views[i].len = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_win_map_mu);
+    c->rax = 1;
+}
+
 static void w_CreateFileA(CPU64 *c, void *ud) {
     (void)ud;
     c->rax = open_win_file((const char *)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)win64_arg_i(c, 4));
@@ -1139,6 +1328,9 @@ static void w_CryptGenRandom(CPU64 *c, void *ud) {
     c->rax = 1;
 }
 static void w_CryptReleaseContext(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
+static _Thread_local uint8_t g_seh_raise_ctx[8][1232];
+static _Thread_local int     g_seh_raise_depth = 0;
+
 static void w_RaiseException(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t code = (uint32_t)c->rcx;
@@ -1171,7 +1363,61 @@ static void w_RaiseException(CPU64 *c, void *ud) {
         int32_t disp = (int32_t)rt_invoke_win64(c, vehs[i], (uint64_t)(uintptr_t)exc_ptrs, 0, 0, 0, 0, 0);
         if (disp == -1 /* EXCEPTION_CONTINUE_EXECUTION */) return;
     }
-    fprintf(stderr, "elf64-recomp: guest RaiseException code=0x%x flags=0x%x\n", code, flags);
+
+    /* Phase 1 Windows x64 .pdata SEH / Itanium C++ exception dispatch.
+     * Save original guest CONTEXT so RtlUnwindEx called from inside a Phase 1
+     * personality handler unwinds the real guest stack rather than rt_invoke_win64. */
+    int saved_depth = g_seh_raise_depth;
+    if (g_seh_raise_depth < 8) {
+        memcpy(g_seh_raise_ctx[g_seh_raise_depth], ctx_buf, 1232);
+        g_seh_raise_depth++;
+    }
+    uint8_t walk_ctx[1232], next_ctx[1232];
+    memcpy(walk_ctx, ctx_buf, sizeof(walk_ctx));
+    uint64_t hist_tbl[26] = {0};
+    for (int depth = 0; depth < 64; depth++) {
+        uint64_t cur_rip = R64((uint64_t)(uintptr_t)walk_ctx + 0xF8);
+        if (cur_rip < 0x10000ULL) break;
+        uint64_t img_base = 0;
+        uint64_t lookup_pc = cur_rip;
+        uint64_t rf = seh_lookup_pdata(lookup_pc, &img_base);
+        if (!rf) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
+        if (!rf) {
+            /* Leaf function: pop return address */
+            uint64_t sp = R64((uint64_t)(uintptr_t)walk_ctx + 0x98);
+            if (sp < 0x10000ULL) break;
+            W64((uint64_t)(uintptr_t)walk_ctx + 0xF8, R64(sp));
+            W64((uint64_t)(uintptr_t)walk_ctx + 0x98, sp + 8ULL);
+            continue;
+        }
+        memcpy(next_ctx, walk_ctx, sizeof(next_ctx));
+        uint64_t hdata = 0, est_frame = 0;
+        uint64_t handler = seh_virtual_unwind_step(
+            1U /* UNW_FLAG_EHANDLER */, img_base, lookup_pc, rf,
+            (uint64_t)(uintptr_t)next_ctx, &hdata, &est_frame
+        );
+        if (handler && rt_is_lifted_code(handler)) {
+            uint64_t disp_ctx[10] = {
+                lookup_pc, img_base, rf, est_frame, 0,
+                (uint64_t)(uintptr_t)walk_ctx, handler, hdata,
+                (uint64_t)(uintptr_t)hist_tbl, 0
+            };
+            uint64_t d = rt_invoke_win64(
+                c, handler,
+                (uint64_t)(uintptr_t)exc_rec, est_frame,
+                (uint64_t)(uintptr_t)walk_ctx, (uint64_t)(uintptr_t)disp_ctx,
+                0, 0
+            );
+            if ((uint32_t)d == 0U /* ExceptionContinueExecution */) {
+                g_seh_raise_depth = saved_depth;
+                seh_apply_context(c, (uint64_t)(uintptr_t)walk_ctx);
+                return;
+            }
+        }
+        memcpy(walk_ctx, next_ctx, sizeof(walk_ctx));
+    }
+    g_seh_raise_depth = saved_depth;
+    fprintf(stderr, "elf64-recomp: unhandled guest RaiseException code=0x%x flags=0x%x\n", code, flags);
 }
 
 static void w_GetConsoleMode(CPU64 *c, void *ud) { (void)ud; if (c->rdx) W32(c->rdx, 7); c->rax = 1; }
@@ -1734,15 +1980,178 @@ static void w_GetLogicalDriveStringsA(CPU64 *c, void *ud) {
     c->rax = 4;
 }
 
-static void w_RtlUnwindEx(CPU64 *c, void *ud) {
-    (void)ud;
-    uint64_t exc_rec = c->r8;
-    uint64_t retval = c->r9;
+static _Thread_local uint64_t g_seh_target_ctx_va = 0;
+
+static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
+                          uint64_t exc_rec, uint64_t retval,
+                          uint64_t orig_ctx_va, uint64_t hist_va) {
     if (exc_rec && R32(exc_rec) == 0x80000026U /* STATUS_LONGJUMP */) {
         uint64_t jmpbuf_va = R64(exc_rec + 0x20);
         rt_longjmp_unwind(c, jmpbuf_va, retval);
     }
+
+    uint8_t local_exc[152], uw_ctx[1232], next_ctx[1232];
+    if (!exc_rec) {
+        memset(local_exc, 0, sizeof(local_exc));
+        W32((uint64_t)(uintptr_t)local_exc, 0xC0000027U /* STATUS_UNWIND */);
+        exc_rec = (uint64_t)(uintptr_t)local_exc;
+    }
+    uint32_t orig_flags = R32(exc_rec + 4);
+    /* Nested target-jump from an EXCEPTION_TARGET_UNWIND personality handler
+     * (e.g. LLVM libunwind _GCC_specific_handler installing Rax/Rdx/landing-pad
+     * into the Call #1 target CONTEXT and calling RtlUnwindEx with a scratch ctx). */
+    if ((orig_flags & 0x20U /* EXCEPTION_TARGET_UNWIND */) && target_ip && g_seh_target_ctx_va) {
+        uint64_t tctx = g_seh_target_ctx_va;
+        g_seh_target_ctx_va = 0;
+        if (g_seh_raise_depth > 0) g_seh_raise_depth--;
+        seh_apply_context(c, tctx);
+        if (retval) c->rax = retval;
+        if (R32(exc_rec) == 0x21474343U /* STATUS_GCC_UNWIND */) {
+            c->rdx = R64(exc_rec + 0x38); /* Itanium EH type selector */
+        }
+        uint64_t tf_base = 0;
+        uint64_t tf_rf = seh_lookup_pdata(target_ip, &tf_base);
+        if (tf_rf) {
+            rt_seh_resume(c, seh_root_fn_addr(tf_base, tf_rf), target_frame, target_ip);
+        }
+        return;
+    }
+    W32(exc_rec + 4, orig_flags | 0x2U /* EXCEPTION_UNWINDING */);
+
+    uint64_t ctx_va = orig_ctx_va ? orig_ctx_va : (uint64_t)(uintptr_t)uw_ctx;
+    int popped_raise = 0;
+    if (g_seh_raise_depth > 0) {
+        memcpy((void *)(uintptr_t)ctx_va, g_seh_raise_ctx[g_seh_raise_depth - 1], 1232);
+        popped_raise = 1;
+    } else {
+        seh_capture_context(c, ctx_va);
+    }
+
+    for (int depth = 0; depth < 64; depth++) {
+        uint64_t cur_rip = R64(ctx_va + 0xF8);
+        if (cur_rip < 0x10000ULL) break;
+        uint64_t img_base = 0;
+        uint64_t lookup_pc = cur_rip;
+        uint64_t rf = seh_lookup_pdata(lookup_pc, &img_base);
+        if (!rf) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
+        if (!rf) {
+            uint64_t sp = R64(ctx_va + 0x98);
+            if (sp < 0x10000ULL) break;
+            W64(ctx_va + 0xF8, R64(sp));
+            W64(ctx_va + 0x98, sp + 8ULL);
+            continue;
+        }
+        memcpy(next_ctx, (const void *)(uintptr_t)ctx_va, sizeof(next_ctx));
+        uint64_t hdata = 0, est_frame = 0;
+        uint64_t handler = seh_virtual_unwind_step(
+            2U /* UNW_FLAG_UHANDLER */, img_base, lookup_pc, rf,
+            (uint64_t)(uintptr_t)next_ctx, &hdata, &est_frame
+        );
+        int is_target = (target_frame && est_frame == target_frame) ||
+                        (!target_frame && target_ip &&
+                         target_ip >= img_base + R32(rf) && target_ip < img_base + R32(rf + 4));
+        if (is_target) {
+            W32(exc_rec + 4, orig_flags | 0x22U /* EXCEPTION_UNWINDING | EXCEPTION_TARGET_UNWIND */);
+            W64(ctx_va + 0x78, retval);
+            if (handler && rt_is_lifted_code(handler)) {
+                uint64_t disp_ctx[10] = {
+                    lookup_pc, img_base, rf, est_frame, target_ip,
+                    ctx_va, handler, hdata, hist_va, 0
+                };
+                uint64_t prev_tctx = g_seh_target_ctx_va;
+                g_seh_target_ctx_va = ctx_va;
+                rt_invoke_win64(c, handler, exc_rec, est_frame, ctx_va, (uint64_t)(uintptr_t)disp_ctx, 0, 0);
+                g_seh_target_ctx_va = prev_tctx;
+            }
+            if (popped_raise && g_seh_raise_depth > 0) g_seh_raise_depth--;
+            seh_apply_context(c, ctx_va);
+            if (target_ip) {
+                uint64_t tf_base = 0;
+                uint64_t tf_rf = seh_lookup_pdata(target_ip, &tf_base);
+                uint64_t fn_addr = tf_rf ? seh_root_fn_addr(tf_base, tf_rf) : seh_root_fn_addr(img_base, rf);
+                rt_seh_resume(c, fn_addr, target_frame, target_ip);
+            }
+            c->rax = retval;
+            return;
+        }
+        if (handler && rt_is_lifted_code(handler)) {
+            uint64_t disp_ctx[10] = {
+                lookup_pc, img_base, rf, est_frame, target_ip,
+                ctx_va, handler, hdata, hist_va, 0
+            };
+            rt_invoke_win64(c, handler, exc_rec, est_frame, ctx_va, (uint64_t)(uintptr_t)disp_ctx, 0, 0);
+        }
+        memcpy((void *)(uintptr_t)ctx_va, next_ctx, sizeof(next_ctx));
+    }
+    /* Fallback if target_frame wasn't matched during walk but target_ip is a known landing pad */
+    if (popped_raise && g_seh_raise_depth > 0) g_seh_raise_depth--;
+    if (target_ip) {
+        uint64_t tf_base = 0;
+        uint64_t tf_rf = seh_lookup_pdata(target_ip, &tf_base);
+        if (tf_rf) {
+            seh_apply_context(c, ctx_va);
+            c->rax = retval;
+            rt_seh_resume(c, seh_root_fn_addr(tf_base, tf_rf), target_frame, target_ip);
+        }
+    }
     c->rax = 0;
+}
+
+static void w_RtlUnwindEx(CPU64 *c, void *ud) {
+    (void)ud;
+    seh_unwind_ex(c, c->rcx, c->rdx, c->r8, c->r9, win64_arg_i(c, 4), win64_arg_i(c, 5));
+}
+
+static void w___C_specific_handler(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t er = c->rcx, est = c->rdx, ctx = c->r8, dc = c->r9;
+    if (!er || !dc) { c->rax = 1; return; }
+    uint64_t ctrl_pc   = R64(dc + 0x00);
+    uint64_t img_base  = R64(dc + 0x08);
+    uint64_t target_ip = R64(dc + 0x20);
+    uint64_t scope_va  = R64(dc + 0x38);
+    uint64_t hist_va   = R64(dc + 0x40);
+    if (!scope_va || !img_base) { c->rax = 1; return; }
+    uint32_t count = R32(scope_va);
+    if (count > 4096) { c->rax = 1; return; }
+    uint32_t rel_pc = (uint32_t)(ctrl_pc - img_base);
+    uint32_t rel_tgt = target_ip ? (uint32_t)(target_ip - img_base) : 0;
+    uint32_t flags = R32(er + 4);
+    uint32_t start_idx = R32(dc + 0x48);
+    if (!(flags & 0x66U)) {
+        for (uint32_t i = start_idx; i < count; i++) {
+            uint64_t rec = scope_va + 4ULL + (uint64_t)i * 16ULL;
+            uint32_t beg = R32(rec + 0), end = R32(rec + 4);
+            uint32_t hdl = R32(rec + 8), jmp = R32(rec + 12);
+            if (rel_pc >= beg && rel_pc < end && jmp) {
+                int32_t disp = 1;
+                if (hdl != 1 && hdl != 0) {
+                    uint64_t ep[2] = { er, ctx };
+                    disp = (int32_t)rt_invoke_win64(c, img_base + hdl, (uint64_t)(uintptr_t)ep, est, 0, 0, 0, 0);
+                }
+                if (disp < 0) { c->rax = 0; return; }
+                if (disp > 0) {
+                    seh_unwind_ex(c, est, img_base + jmp, er, (uint64_t)R32(er), ctx, hist_va);
+                    c->rax = 1;
+                    return;
+                }
+            }
+        }
+    } else {
+        for (uint32_t i = start_idx; i < count; i++) {
+            uint64_t rec = scope_va + 4ULL + (uint64_t)i * 16ULL;
+            uint32_t beg = R32(rec + 0), end = R32(rec + 4);
+            uint32_t hdl = R32(rec + 8), jmp = R32(rec + 12);
+            if (rel_pc >= beg && rel_pc < end) {
+                if ((flags & 0x20U) && rel_tgt >= beg && rel_tgt < end) break;
+                if (jmp == 0 && hdl != 0) {
+                    W32(dc + 0x48, i + 1);
+                    rt_invoke_win64(c, img_base + hdl, 1ULL, est, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+    c->rax = 1; /* ExceptionContinueSearch */
 }
 static void w_longjmp(CPU64 *c, void *ud) {
     (void)ud;
@@ -2344,7 +2753,8 @@ static void w_GetEnvironmentVariableW(CPU64 *c, void *ud) {
     char name[256], sbuf[1024];
     w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, name, sizeof(name));
     const char *val = win32_getenv_or_synth(name, sbuf, sizeof(sbuf));
-    if (!val) { c->rax = 0; return; }
+    if (!val) { win32_set_last_error(203U /* ERROR_ENVVAR_NOT_FOUND */); c->rax = 0; return; }
+    win32_set_last_error(0);
     size_t len = strlen(val);
     if (c->rdx && c->r8 > len) {
         u8_to_w16(val, (uint16_t *)(uintptr_t)c->rdx, (size_t)c->r8);
@@ -2988,7 +3398,9 @@ void rt_register_win32_extra(void) {
     REG("AreFileApisANSI", w_ret_1); REG("GetDriveTypeW", w_ret_1);
     REG("GetDiskFreeSpaceA", w_ret_0); REG("GetLocaleInfoEx", w_ret_0);
     REG("FormatMessageA", w_ret_0); REG("FormatMessageW", w_ret_0);
-    REG("CreateFileMappingA", w_ret_0); REG("MapViewOfFile", w_ret_0); REG("UnmapViewOfFile", w_ret_1);
+    REG("CreateFileMappingA", w_CreateFileMappingCommon); REG("CreateFileMappingW", w_CreateFileMappingCommon);
+    REG("MapViewOfFile", w_MapViewOfFile); REG("MapViewOfFileEx", w_MapViewOfFile);
+    REG("UnmapViewOfFile", w_UnmapViewOfFile);
     REG("ConnectNamedPipe", w_ret_0); REG("CreateNamedPipeA", w_ret_inv);
     REG("DeviceIoControl", w_ret_0); REG("GetOverlappedResult", w_GetOverlappedResult);
     REG("PeekNamedPipe", w_ret_0); REG("InterlockedPushEntrySList", w_ret_0);
@@ -3180,7 +3592,7 @@ void rt_register_win32_extra(void) {
     REG("SDL_GetError", w_SDL_GetError); REG("SDL_InitSubSystem", w_ret_0); REG("SDL_PollEvent", w_ret_0);
     /* Kernel32 TF2 */
     REG("AddVectoredExceptionHandler", w_AddVectoredExceptionHandler); REG("RemoveVectoredExceptionHandler", w_RemoveVectoredExceptionHandler);
-    REG("__C_specific_handler", w_ret_0);
+    REG("__C_specific_handler", w___C_specific_handler);
     REG("CopyFileA", w_CopyFileA); REG("CopyFileExA", w_CopyFileA);
     REG("MoveFileA", w_MoveFileExA); REG("MoveFileExA", w_MoveFileExA); REG("ReplaceFileA", w_MoveFileExA);
     REG("SetCurrentDirectoryA", w_SetCurrentDirectoryA);

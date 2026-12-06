@@ -86,6 +86,7 @@ class PeModule:
     ordinal_exports: Dict[int, int] = field(default_factory=dict)
     forwarders: Dict[str, str] = field(default_factory=dict)
     pdata_funcs: List[int] = field(default_factory=list)
+    eh_funcs: List[int] = field(default_factory=list)
     tls_callbacks: List[int] = field(default_factory=list)
     tls_vaddr: int = 0
     tls_size: int = 0
@@ -246,9 +247,17 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
         for off in range(exc_rva, exc_rva + exc_sz - 11, 12):
             begin_rva, end_rva, unwind_rva = struct.unpack_from("<III", mod.mem, off)
             if begin_rva and end_rva > begin_rva:
-                is_chained = unwind_rva < len(mod.mem) and bool((mod.mem[unwind_rva] >> 3) & 4)
-                if not is_chained:
+                uflags = (mod.mem[unwind_rva] >> 3) if unwind_rva < len(mod.mem) else 0
+                if not (uflags & 4):
                     mod.pdata_funcs.append(base + begin_rva)
+                    if uflags & 3:
+                        mod.eh_funcs.append(base + begin_rva)
+                        ncodes = mod.mem[unwind_rva + 2] if unwind_rva + 3 < len(mod.mem) else 0
+                        tail = unwind_rva + 4 + ((ncodes + 1) & ~1) * 2
+                        if tail + 4 <= len(mod.mem):
+                            hrva = struct.unpack_from("<I", mod.mem, tail)[0]
+                            if hrva:
+                                mod.pdata_funcs.append(base + hrva)
 
     # Parse Export Directory
     exp_rva, exp_sz = data_dirs[DIR_EXPORT]
@@ -480,6 +489,7 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
             },
             "exports": mod.exports,
             "code_roots": sorted(code_roots),
+            "eh_funcs": sorted(set(mod.eh_funcs)),
         })
 
     # Order DLL initializers topologically (imported guest DLLs run DllMain first).
