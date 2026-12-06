@@ -103,6 +103,11 @@ uint64_t rt_invoke64(CPU64 *c, uint64_t target,
 uint64_t rt_invoke_win64(CPU64 *c, uint64_t target,
                          uint64_t a0, uint64_t a1, uint64_t a2,
                          uint64_t a3, uint64_t a4, uint64_t a5);
+#ifdef ELF64_ARCH32
+uint32_t rt_invoke_x86(CPU64 *c, uint32_t target, int argc, const uint32_t *args);
+uint32_t rt_alloc32(size_t size);
+void     rt_register_x86_32(void);
+#endif
 
 /* Process startup arguments (saved by rt_init). */
 extern int    g_rt_argc;

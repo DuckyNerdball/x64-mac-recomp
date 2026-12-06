@@ -1,4 +1,4 @@
-.PHONY: all build cli scan check test-unit test-smoke test-vulkan test-win64 test-d3d11 test-d3d12 test-opengl test-v8 status regen-vk regen-gl dmg clean
+.PHONY: all build cli scan check test-unit test-smoke test-vulkan test-win64 test-win32 test-macho32 test-d3d11 test-d3d12 test-opengl test-v8 status regen-vk regen-gl dmg clean
 
 all: build cli
 
@@ -15,7 +15,7 @@ cli: build
 scan: build
 	python3 tools/cli.py --scan
 
-check: build test-unit test-smoke test-vulkan test-win64 test-d3d11 test-d3d12 test-opengl test-v8
+check: build test-unit test-smoke test-vulkan test-win64 test-win32 test-macho32 test-d3d11 test-d3d12 test-opengl test-v8
 
 test-unit:
 	python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -28,6 +28,12 @@ test-vulkan:
 
 test-win64:
 	python3 tests/run_e2e.py win64
+
+test-win32:
+	python3 tests/run_e2e.py win32
+
+test-macho32:
+	python3 tests/run_e2e.py macho32
 
 test-d3d11:
 	python3 tests/run_e2e.py d3d11

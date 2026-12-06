@@ -267,6 +267,231 @@ def test_opengl_smoke64(tmp: str) -> None:
     assert "OPENGL_SMOKE64 PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
 
 
+def make_import_lib32(tmp: str, dll_name: str, exports: list[str]) -> str:
+    lld_link = find_lld_link()
+    def_path = os.path.join(tmp, f"{dll_name}.x86.def")
+    lib_path = os.path.join(tmp, f"{dll_name}.x86.lib")
+    with open(def_path, "w") as f:
+        f.write(f"LIBRARY {dll_name}\nEXPORTS\n")
+        for sym in exports:
+            f.write(f"  {sym}\n")
+    subprocess.check_call([lld_link, "/machine:x86", f"/def:{def_path}", f"/out:{lib_path}"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return lib_path
+
+
+def test_win32_smoke(tmp: str) -> None:
+    lld_link = find_lld_link()
+    # Stdcall decorated names in x86 COFF import lib -> exported cleanly via .def aliases
+    k32_def = os.path.join(tmp, "kernel32_32.def")
+    k32_lib = os.path.join(tmp, "kernel32_32.lib")
+    with open(k32_def, "w") as f:
+        f.write("LIBRARY kernel32.dll\nEXPORTS\n")
+        for sym in [
+            "_ExitProcess@4", "_GetProcessHeap@0", "_HeapAlloc@12", "_HeapFree@12",
+            "_TlsAlloc@0", "_TlsSetValue@8", "_TlsGetValue@4", "_GetTickCount@0",
+        ]:
+            f.write(f"  {sym}\n")
+    subprocess.check_call([lld_link, "/machine:x86", f"/def:{k32_def}", f"/out:{k32_lib}"],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ucrt_lib = make_import_lib32(tmp, "ucrtbase.dll", ["printf"])
+
+    exe_o = os.path.join(tmp, "win32_smoke.obj")
+    exe_p = os.path.join(tmp, "win32_smoke.exe")
+    subprocess.check_call([
+        "clang", "-target", "i686-pc-windows-msvc", "-O2", "-mno-sse",
+        "-c", os.path.join(FIX_DIR, "win32_smoke.c"), "-o", exe_o,
+    ])
+    subprocess.check_call([
+        lld_link, "/machine:x86", "/entry:main", "/subsystem:console",
+        exe_o, k32_lib, ucrt_lib, f"/out:{exe_p}",
+    ])
+
+    work = os.path.join(tmp, "build_win32_smoke")
+    out_bin = os.path.join(tmp, "win32_smoke_arm64")
+    build64.build_elf64([exe_p], work, out_bin, shards=2, strict=True)
+
+    res = subprocess.run([out_bin], capture_output=True, text=True, check=False)
+    print(res.stdout, end="")
+    if res.stderr:
+        print(res.stderr, end="", file=sys.stderr)
+    assert res.returncode == 0, f"win32_smoke exited with {res.returncode}"
+    assert "WIN32_SMOKE PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
+
+
+def _pack_i386_macho_exec(obj_path: str, out_path: str) -> None:
+    """Link a compiled i386 Mach-O .o into a real MH_EXECUTE Mach-O 32-bit i386 binary."""
+    import struct
+    with open(obj_path, "rb") as f:
+        raw = f.read()
+    magic, cputype, cpusub, _ft, ncmds, _szc, _fl = struct.unpack_from("<IIIIIII", raw, 0)
+    assert magic == 0xFEEDFACE and cputype == 7
+    sects = []
+    symoff = nsyms = stroff = strsize = 0
+    pos = 28
+    for _ in range(ncmds):
+        cmd, csz = struct.unpack_from("<II", raw, pos)
+        if cmd == 0x1:  # LC_SEGMENT
+            nsects = struct.unpack_from("<I", raw, pos + 48)[0]
+            spos = pos + 56
+            for _s in range(nsects):
+                sn, gn, addr, sz, off, al, reloff, nreloc, fl, r1, r2 = struct.unpack_from("<16s16sIIIIIIIII", raw, spos)
+                sects.append({
+                    "name": sn.split(b"\x00", 1)[0].decode(),
+                    "seg": gn.split(b"\x00", 1)[0].decode(),
+                    "addr": addr, "size": sz, "off": off,
+                    "reloff": reloff, "nreloc": nreloc,
+                    "data": bytearray(raw[off : off + sz]),
+                })
+                spos += 68
+        elif cmd == 0x2:  # LC_SYMTAB
+            symoff, nsyms, stroff, strsize = struct.unpack_from("<IIII", raw, pos + 8)
+        pos += csz
+
+    def rstr(idx: int) -> str:
+        end = raw.find(b"\x00", stroff + idx)
+        return raw[stroff + idx : end].decode("utf-8", errors="replace")
+
+    obj_syms = []
+    for i in range(nsyms):
+        sx, ntype, nsect, ndesc, nval = struct.unpack_from("<IBBHI", raw, symoff + i * 12)
+        obj_syms.append((rstr(sx), ntype, nsect, nval))
+
+    # Layout in __TEXT @ 0x00004000: [hdr 0x1000][text][stubs][cstring]
+    # Collect external undefined symbols needed for stubs
+    ext_syms: list[str] = []
+    for name, ntype, nsect, _nv in obj_syms:
+        if (ntype & 0x0E) == 0 and (ntype & 0x01) and name not in ext_syms:
+            ext_syms.append(name)
+
+    base_va = 0x00004000
+    text_va = base_va + 0x1000
+    sec_vas = []
+    cur_va = text_va
+    for s in sects:
+        cur_va = (cur_va + 15) & ~15
+        sec_vas.append(cur_va)
+        cur_va += s["size"]
+    stubs_va = (cur_va + 15) & ~15
+    stub_va_map = {name: stubs_va + i * 5 for i, name in enumerate(ext_syms)}
+    stubs_sz = len(ext_syms) * 5
+    text_end = (stubs_va + stubs_sz + 0xFFF) & ~0xFFF
+
+    # Apply i386 relocations inside each section
+    for si, s in enumerate(sects):
+        for ri in range(s["nreloc"]):
+            r_addr, r_val = struct.unpack_from("<iI", raw, s["reloff"] + ri * 8)
+            if r_addr < 0:  # scattered reloc
+                continue
+            r_symnum = r_val & 0x00FFFFFF
+            r_pcrel = (r_val >> 24) & 1
+            r_ext = (r_val >> 27) & 1
+            if r_ext:
+                sname, ntype, nsect, nval = obj_syms[r_symnum]
+                if sname in stub_va_map:
+                    target = stub_va_map[sname]
+                else:
+                    target = sec_vas[nsect - 1] + (nval - sects[nsect - 1]["addr"])
+            else:
+                tsec = r_symnum - 1
+                addend = struct.unpack_from("<i", s["data"], r_addr)[0]
+                orig_target = (s["addr"] + r_addr + 4 + addend) if r_pcrel else addend
+                target = sec_vas[tsec] + (orig_target - sects[tsec]["addr"])
+            place_va = sec_vas[si] + r_addr
+            if r_pcrel:
+                val = (target - (place_va + 4)) & 0xFFFFFFFF
+            else:
+                val = target & 0xFFFFFFFF
+            struct.pack_into("<I", s["data"], r_addr, val)
+
+    # Build __TEXT file image (header + sections + 5-byte stub placeholders)
+    text_img = bytearray(text_end - base_va)
+    for si, s in enumerate(sects):
+        off = sec_vas[si] - base_va
+        text_img[off : off + s["size"]] = s["data"]
+    for i in range(len(ext_syms)):
+        off = (stubs_va + i * 5) - base_va
+        text_img[off : off + 5] = b"\xF4\x90\x90\x90\x90"  # stub slot (intercepted by prep32)
+
+    # Find _main VA
+    main_va = 0
+    out_syms = []
+    strtab = bytearray(b"\x00")
+    for name, ntype, nsect, nval in obj_syms:
+        if (ntype & 0x0E) == 0x0E and nsect >= 1:
+            va = sec_vas[nsect - 1] + (nval - sects[nsect - 1]["addr"])
+            if name == "_main":
+                main_va = va
+            sx = len(strtab)
+            strtab += name.encode() + b"\x00"
+            out_syms.append((sx, 0x0F, 1, 0, va))
+    ext_sym_indices = []
+    for name in ext_syms:
+        ext_sym_indices.append(len(out_syms))
+        sx = len(strtab)
+        strtab += name.encode() + b"\x00"
+        out_syms.append((sx, 0x01, 0, 0, 0))
+
+    # Build Mach-O load commands: LC_SEGMENT(__TEXT w/ 2 sections: __text + __symbol_stub), LC_SYMTAB, LC_DYSYMTAB, LC_MAIN
+    symoff_out = len(text_img)
+    indoff_out = symoff_out + len(out_syms) * 12
+    stroff_out = indoff_out + len(ext_sym_indices) * 4
+
+    lc_seg_sz = 56 + 2 * 68
+    lc_sym_sz = 24
+    lc_dysym_sz = 80
+    lc_main_sz = 24
+    sizeofcmds = lc_seg_sz + lc_sym_sz + lc_dysym_sz + lc_main_sz
+
+    hdr = bytearray()
+    hdr += struct.pack("<IIIIIII", 0xFEEDFACE, 7, 3, 2, 4, sizeofcmds, 0)
+    # LC_SEGMENT __TEXT
+    hdr += struct.pack("<II16sIIIIIIII", 0x1, lc_seg_sz, b"__TEXT", base_va, len(text_img), 0, len(text_img), 7, 5, 2, 0)
+    # Section 1: __text
+    hdr += struct.pack("<16s16sIIIIIIIII", b"__text", b"__TEXT", text_va, sects[0]["size"], text_va - base_va, 4, 0, 0, 0x80000400, 0, 0)
+    # Section 2: __symbol_stub (S_SYMBOL_STUBS=8, res1=0, res2=5)
+    hdr += struct.pack("<16s16sIIIIIIIII", b"__symbol_stub", b"__TEXT", stubs_va, stubs_sz, stubs_va - base_va, 0, 0, 0, 0x80000408, 0, 5)
+    # LC_SYMTAB
+    hdr += struct.pack("<IIIIII", 0x2, lc_sym_sz, symoff_out, len(out_syms), stroff_out, len(strtab))
+    # LC_DYSYMTAB
+    dysym = bytearray(lc_dysym_sz)
+    struct.pack_into("<II", dysym, 0, 0xB, lc_dysym_sz)
+    struct.pack_into("<II", dysym, 56, indoff_out, len(ext_sym_indices))
+    hdr += dysym
+    # LC_MAIN
+    hdr += struct.pack("<IIQQ", 0x80000028, lc_main_sz, main_va - base_va, 0)
+
+    text_img[: len(hdr)] = hdr
+    with open(out_path, "wb") as f:
+        f.write(text_img)
+        for sx, nt, ns, nd, nv in out_syms:
+            f.write(struct.pack("<IBBHI", sx, nt, ns, nd, nv))
+        for idx in ext_sym_indices:
+            f.write(struct.pack("<I", idx))
+        f.write(strtab)
+
+
+def test_macho32_smoke(tmp: str) -> None:
+    obj_p = os.path.join(tmp, "macho32_smoke.o")
+    exe_p = os.path.join(tmp, "macho32_smoke")
+    subprocess.check_call([
+        "clang", "-target", "i386-apple-darwin", "-O2", "-fno-pic", "-mno-sse",
+        "-c", os.path.join(FIX_DIR, "macho32_smoke.c"), "-o", obj_p,
+    ])
+    _pack_i386_macho_exec(obj_p, exe_p)
+
+    work = os.path.join(tmp, "build_macho32_smoke")
+    out_bin = os.path.join(tmp, "macho32_smoke_arm64")
+    build64.build_elf64([exe_p], work, out_bin, shards=2, strict=True)
+
+    res = subprocess.run([out_bin], capture_output=True, text=True, check=False)
+    print(res.stdout, end="")
+    if res.stderr:
+        print(res.stderr, end="", file=sys.stderr)
+    assert res.returncode == 0, f"macho32_smoke exited with {res.returncode}"
+    assert "MACHO32_SMOKE PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
+
+
 def main() -> int:
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     with tempfile.TemporaryDirectory(prefix="elf64_recomp_e2e_") as tmp:
@@ -282,6 +507,10 @@ def main() -> int:
             test_d3d12_smoke64(tmp)
         if which in ("all", "opengl"):
             test_opengl_smoke64(tmp)
+        if which in ("all", "win32"):
+            test_win32_smoke(tmp)
+        if which in ("all", "macho32"):
+            test_macho32_smoke(tmp)
     print("E2E OK")
     return 0
 

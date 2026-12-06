@@ -31,6 +31,7 @@ import gen_opengl64  # noqa: E402
 import gen_vulkan64  # noqa: E402
 import lift64  # noqa: E402
 import peprep64  # noqa: E402
+import prep32  # noqa: E402
 
 
 def is_pe_file(path: str) -> bool:
@@ -103,18 +104,27 @@ def build_elf64(
         gen_opengl64.generate(gl_inc)
 
     shards_meta = os.path.join(lift_dir, "shards.json")
+    is_arch32 = False
     if relink and os.path.exists(shards_meta):
         with open(shards_meta) as f:
             lifted = json.load(f)
+        is_arch32 = bool(lifted.get("is_arch32", False))
     else:
-        if is_pe_file(elf_paths[0]):
+        kind = prep32.detect_binary_kind(elf_paths[0])
+        if kind == "pe32":
+            prep32.prepare_pe32_modules(elf_paths, prep_dir)
+            is_arch32 = True
+        elif kind == "macho32":
+            prep32.prepare_macho32_modules(elf_paths, prep_dir)
+            is_arch32 = True
+        elif kind == "pe64" or is_pe_file(elf_paths[0]):
             peprep64.prepare_pe_modules(elf_paths, prep_dir)
         else:
             elfprep64.prepare_modules(elf_paths, prep_dir)
         layout_path = os.path.join(prep_dir, "layout.json")
         lifted = lift64.lift_layout(layout_path, lift_dir, shards=shards, strict=strict)
         with open(shards_meta, "w") as f:
-            json.dump({"manifest": lifted["manifest"], "shards": lifted["shards"]}, f)
+            json.dump({"manifest": lifted["manifest"], "shards": lifted["shards"], "is_arch32": is_arch32}, f)
 
     sdl_cflags = pkg_config_flags("sdl2", "--cflags")
     sdl_libs = pkg_config_flags("sdl2", "--libs")
@@ -125,6 +135,7 @@ def build_elf64(
 
     extra_cflags = shlex.split(os.environ.get("CFLAGS", ""))
     extra_ldflags = shlex.split(os.environ.get("LDFLAGS", ""))
+    arch_flags = ["-DELF64_ARCH32"] if is_arch32 else []
 
     inc_flags = [
         f"-I{RUNTIME_DIR}",
@@ -135,23 +146,29 @@ def build_elf64(
     cflags = [
         opt, "-std=gnu11", "-Wall", "-Wextra",
         "-Wno-unused-label", "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-parentheses-equality",
-    ] + inc_flags + sdl_cflags + extra_cflags
+    ] + arch_flags + inc_flags + sdl_cflags + extra_cflags
 
     rt_cflags = [
         "-O2", "-std=gnu11", "-Wall", "-Wextra",
         "-Wno-unused-label", "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-parentheses-equality",
-    ] + rt_inc_flags + sdl_cflags + extra_cflags
+    ] + arch_flags + rt_inc_flags + sdl_cflags + extra_cflags
 
-    rt_sources = [
-        os.path.join(RUNTIME_DIR, name)
-        for name in (
-            "runtime64.c", "libc64.c", "sdl2_64.c", "vulkan64.c", "opengl64.c",
-            "win32_64.c", "win32_crt_extra.c", "win32_steam.c", "win32_net.c",
-            "win32_gdi.c", "win32_audio.c", "win32_godot.c", "win32_ucrt.c", "win32_compat.c", "hostfxr_dotnet64.c",
-            "cairo_pango64.c", "v8_jsc64.c",
-            "dxbc_msl.c", "dxil_msl.c", "d3d11_metal.m", "d3d12_metal.m", "main64.c",
-        )
-    ]
+    if is_arch32:
+        rt_sources = [
+            os.path.join(RUNTIME_DIR, name)
+            for name in ("runtime64.c", "runtime32_shims.c", "main64.c")
+        ]
+    else:
+        rt_sources = [
+            os.path.join(RUNTIME_DIR, name)
+            for name in (
+                "runtime64.c", "libc64.c", "sdl2_64.c", "vulkan64.c", "opengl64.c",
+                "win32_64.c", "win32_crt_extra.c", "win32_steam.c", "win32_net.c",
+                "win32_gdi.c", "win32_audio.c", "win32_godot.c", "win32_ucrt.c", "win32_compat.c", "hostfxr_dotnet64.c",
+                "cairo_pango64.c", "v8_jsc64.c",
+                "dxbc_msl.c", "dxil_msl.c", "d3d11_metal.m", "d3d12_metal.m", "main64.c",
+            )
+        ]
     lifted_sources = [lifted["manifest"]] + lifted["shards"]
 
     workers = jobs or max(1, os.cpu_count() or 4)
@@ -161,14 +178,17 @@ def build_elf64(
         objs = [f.result() for f in futs]
 
     os.makedirs(os.path.dirname(os.path.abspath(out_bin)), exist_ok=True)
-    link_cmd = (
-        ["clang", "-o", out_bin] + objs + sdl_libs + [
-            "-framework", "Metal", "-framework", "QuartzCore", "-framework", "Foundation",
-            "-framework", "CoreGraphics", "-framework", "CoreText",
-            "-framework", "JavaScriptCore",
-            "-lm", "-lpthread", "-ldl",
-        ] + extra_ldflags
-    )
+    if is_arch32:
+        link_cmd = ["clang", "-o", out_bin] + objs + ["-lm", "-lpthread", "-ldl"] + extra_ldflags
+    else:
+        link_cmd = (
+            ["clang", "-o", out_bin] + objs + sdl_libs + [
+                "-framework", "Metal", "-framework", "QuartzCore", "-framework", "Foundation",
+                "-framework", "CoreGraphics", "-framework", "CoreText",
+                "-framework", "JavaScriptCore",
+                "-lm", "-lpthread", "-ldl",
+            ] + extra_ldflags
+        )
     subprocess.check_call(link_cmd)
     return os.path.abspath(out_bin)
 

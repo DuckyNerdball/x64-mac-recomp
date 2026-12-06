@@ -13,7 +13,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifdef ELF64_ARCH32
+#define RT_DYN_THUNK_BASE  0x70780000ULL
+uint8_t *g_mem32_base = NULL;
+#else
 #define RT_DYN_THUNK_BASE  0x7078000000ULL
+#endif
 #define RT_RETURN_SENTINEL 0xDEADBEEFCAFEBABEULL
 #define RT_STACK_CANARY    0x00A1B2C3D4E5F600ULL /* low byte 0 like glibc canary */
 
@@ -272,6 +277,21 @@ uint64_t rt_find_module_base(const char *name) {
 static void *map_exact_rw(uint64_t addr, size_t size, const char *label) {
     size_t aligned = (size + 0x3FFFULL) & ~0x3FFFULL;
     if (aligned == 0) aligned = 0x4000;
+#ifdef ELF64_ARCH32
+    uint32_t a32 = (uint32_t)addr;
+    uint32_t page_a32 = a32 & ~0x3FFFU;
+    size_t map_len = ((a32 - page_a32) + aligned + 0x3FFFU) & ~0x3FFFULL;
+    if (!g_mem32_base) {
+        fprintf(stderr, "elf64-recomp: 32-bit arena not initialized\n");
+        abort();
+    }
+    if (mprotect(g_mem32_base + page_a32, map_len, PROT_READ | PROT_WRITE) != 0) {
+        fprintf(stderr, "elf64-recomp: mprotect32(%s @ 0x%x, 0x%zx) failed: %s\n",
+                label, page_a32, map_len, strerror(errno));
+        abort();
+    }
+    return g_mem32_base + a32;
+#else
     void *p = mmap((void *)(uintptr_t)addr, aligned,
                    PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -286,6 +306,7 @@ static void *map_exact_rw(uint64_t addr, size_t size, const char *label) {
         abort();
     }
     return p;
+#endif
 }
 
 static void load_module_images(void) {
@@ -329,6 +350,7 @@ static void load_module_images(void) {
     }
 }
 
+#ifndef ELF64_ARCH32
 static void init_data_imports(char **argv, char **envp) {
     if (g_rt_data_import_count == 0) return;
     map_exact_rw(g_rt_data_import_base, 0x4000, "data_imports");
@@ -346,6 +368,7 @@ static void init_data_imports(char **argv, char **envp) {
         W64(addr, val);
     }
 }
+#endif
 
 typedef struct {
     void     *stack_base;
@@ -363,6 +386,26 @@ void rt_init_thread_cpu(CPU64 *c, size_t stack_size) {
     c->mxcsr = 0x1F80;
 
     if (stack_size == 0) stack_size = 8 * 1024 * 1024;
+#ifdef ELF64_ARCH32
+    uint32_t stk_lo32 = 0x7E800000U;
+    size_t stk_sz32 = (stack_size > 0x00800000U) ? 0x00800000U : stack_size;
+    map_exact_rw(stk_lo32, stk_sz32, "stack32");
+    c->rsp = (uint64_t)((stk_lo32 + (uint32_t)stk_sz32 - 64U) & ~15U);
+    uint32_t teb32 = 0x7FF00000U;
+    uint32_t peb32 = 0x7FF04000U;
+    map_exact_rw(teb32, 0x8000U, "teb32");
+    W32(teb32 + 0x00, 0xFFFFFFFFU);        /* SEH ExceptionList = END */
+    W32(teb32 + 0x04, stk_lo32 + (uint32_t)stk_sz32); /* StackBase */
+    W32(teb32 + 0x08, stk_lo32);           /* StackLimit */
+    W32(teb32 + 0x18, teb32);              /* NT_TIB.Self (fs:[0x18]) */
+    W32(teb32 + 0x30, peb32);              /* TEB.PEB (fs:[0x30]) */
+    W32(peb32 + 0x08, g_rt_module_count > 0 ? (uint32_t)g_rt_modules[0].map_addr : 0U);
+    c->fs_base = teb32;
+    c->gs_base = teb32;
+    c->rt_disp_l1 = calloc(DISP_L1_SIZE, sizeof(DispL1Ent));
+    g_tls_cpu = c;
+    return;
+#endif
     void *stk = mmap(NULL, stack_size, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANON, -1, 0);
     if (stk == MAP_FAILED) abort();
@@ -502,6 +545,16 @@ void rt_init(int argc, char **argv, char **envp) {
     sigaction(SIGBUS, &sa, NULL);
     sigaction(SIGILL, &sa, NULL);
 
+#ifdef ELF64_ARCH32
+    g_mem32_base = (uint8_t *)mmap(NULL, 0x100000000ULL, PROT_NONE,
+                                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (g_mem32_base == MAP_FAILED) {
+        fprintf(stderr, "elf64-recomp: failed to reserve 4 GiB 32-bit virtual arena\n");
+        abort();
+    }
+    rt_register_x86_32();
+    load_module_images();
+#else
     if (g_rt_is_win64) {
         rt_register_win32_64();
         rt_register_win32_extra();
@@ -521,6 +574,7 @@ void rt_init(int argc, char **argv, char **envp) {
         win32_patch_mingw_data_imports();
     }
     init_data_imports(argv, envp);
+#endif
 
     disp_init(g_rt_func_count + g_rt_import_count + 16384);
     for (size_t i = 0; i < g_rt_func_count; i++) {
@@ -875,11 +929,13 @@ void rt_call(CPU64 *c, uint64_t target) {
         fprintf(stderr, "elf64-recomp: FATAL unmapped call target 0x%llx (rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rdi=0x%llx)\n",
                 (unsigned long long)target, (unsigned long long)c->rip, (unsigned long long)c->rsp,
                 (unsigned long long)c->rax, (unsigned long long)c->rcx, (unsigned long long)c->rdx, (unsigned long long)c->rdi);
+#ifndef ELF64_ARCH32
         for (int _i = 0; _i < 24; _i++) {
             uint64_t _v = *(const uint64_t *)(uintptr_t)(c->rsp + (uint64_t)_i * 8);
             if (_v >= 0x7000000000ULL && _v < 0x7100000000ULL)
                 fprintf(stderr, "  stack[+0x%x] = 0x%llx\n", _i * 8, (unsigned long long)_v);
         }
+#endif
         abort();
     }
     if (s->kind == SLOT_LIFTED) {
@@ -894,7 +950,11 @@ void rt_call(CPU64 *c, uint64_t target) {
         }
         s->shim(c, s->userdata);
         if (!c->halted) {
+#ifdef ELF64_ARCH32
+            c->rip = pop32(c);
+#else
             c->rip = pop64(c);
+#endif
         }
     } else {
         fprintf(stderr, "elf64-recomp: FATAL missing host shim '%s' (addr=0x%llx)\n",
@@ -959,3 +1019,43 @@ uint64_t rt_invoke_win64(CPU64 *c, uint64_t target,
     memcpy(c->xmm, saved_xmm, sizeof(saved_xmm));
     return ret;
 }
+
+#ifdef ELF64_ARCH32
+static uint32_t g_heap32_cursor = 0x20000000U;
+static uint32_t g_heap32_mapped = 0x20000000U;
+
+uint32_t rt_alloc32(size_t size) {
+    if (size == 0) size = 16;
+    size_t aligned = (size + 15ULL) & ~15ULL;
+    pthread_mutex_lock(&g_rt_mu);
+    uint32_t ptr = g_heap32_cursor;
+    uint64_t end = (uint64_t)ptr + aligned;
+    if (end >= 0x6F000000ULL) {
+        pthread_mutex_unlock(&g_rt_mu);
+        return 0;
+    }
+    if (end > g_heap32_mapped) {
+        uint32_t next_map = (uint32_t)((end + 0xFFFFFULL) & ~0xFFFFFULL);
+        if (next_map > 0x6F000000U) next_map = 0x6F000000U;
+        map_exact_rw(g_heap32_mapped, (size_t)(next_map - g_heap32_mapped), "heap32");
+        g_heap32_mapped = next_map;
+    }
+    g_heap32_cursor = (uint32_t)end;
+    pthread_mutex_unlock(&g_rt_mu);
+    memset(RT_PTR(ptr), 0, aligned);
+    return ptr;
+}
+
+uint32_t rt_invoke_x86(CPU64 *c, uint32_t target, int argc, const uint32_t *args) {
+    uint64_t saved_rsp = c->rsp;
+    uint64_t saved_rip = c->rip;
+    c->rsp = (uint32_t)((c->rsp - 16U) & ~15U);
+    for (int i = argc - 1; i >= 0; i--) push32(c, args[i]);
+    push32(c, 0xDEADCAFEU);
+    rt_call(c, (uint64_t)target);
+    uint32_t ret = (uint32_t)c->rax;
+    c->rsp = saved_rsp;
+    c->rip = saved_rip;
+    return ret;
+}
+#endif

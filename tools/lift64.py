@@ -2279,6 +2279,7 @@ def lift_insn(
     unimpl: List[str],
     flags_dead: bool = False,
     direct_addrs: Optional[Set[int]] = None,
+    is_arch32: bool = False,
 ) -> str:
     m, ops, pfx, nr = insn.mnemonic, insn.ops, insn.prefix, insn.next_addr
 
@@ -2323,16 +2324,34 @@ def lift_insn(
 
     # Stack
     if m == "push":
+        if is_arch32:
+            w = op_width(ops[0], nr) or 32
+            v = sign_ext_expr(read_op(ops[0], w, nr), w) if w < 32 else read_op(ops[0], 32, nr)
+            return f"push32(c, (uint32_t)({v}));"
         w = op_width(ops[0], nr) or 64
         v = sign_ext_expr(read_op(ops[0], w, nr), w) if w < 64 else read_op(ops[0], 64, nr)
         return f"push64(c, {v});"
     if m == "pop":
+        if is_arch32:
+            return f"{write_op(ops[0], 32, 'pop32(c)', nr)};"
         return f"{write_op(ops[0], 64, 'pop64(c)', nr)};"
     if m == "leave":
+        if is_arch32:
+            return "c->rsp = (uint32_t)c->rbp; c->rbp = pop32(c);"
         return "c->rsp = c->rbp; c->rbp = pop64(c);"
     if m == "enter":
         sz = parse_imm(ops[0]) or 0
+        if is_arch32:
+            return f"push32(c, (uint32_t)c->rbp); c->rbp = (uint32_t)c->rsp; c->rsp = (uint32_t)(c->rsp - 0x{sz & 0xFFFF:x}U);"
         return f"push64(c, c->rbp); c->rbp = c->rsp; c->rsp -= 0x{sz & 0xFFFF:x}ULL;"
+    if m in ("pushad", "pusha"):
+        return "{ uint32_t _sp=(uint32_t)c->rsp; push32(c,(uint32_t)c->rax); push32(c,(uint32_t)c->rcx); push32(c,(uint32_t)c->rdx); push32(c,(uint32_t)c->rbx); push32(c,_sp); push32(c,(uint32_t)c->rbp); push32(c,(uint32_t)c->rsi); push32(c,(uint32_t)c->rdi); }"
+    if m in ("popad", "popa"):
+        return "{ c->rdi=pop32(c); c->rsi=pop32(c); c->rbp=pop32(c); (void)pop32(c); c->rbx=pop32(c); c->rdx=pop32(c); c->rcx=pop32(c); c->rax=pop32(c); }"
+    if m in ("pushfd", "pushf"):
+        return "push32(c, (uint32_t)pack_rflags(c));"
+    if m in ("popfd", "popf"):
+        return "unpack_rflags(c, (uint64_t)pop32(c));"
     if m in ("fxsave", "fxsave64", "xsave", "xsave64", "xsaveopt", "xsaveopt64", "xsavec", "xsavec64"):
         mm = parse_mem(ops[0], nr)
         return (
@@ -2350,12 +2369,23 @@ def lift_insn(
     # Control flow
     if m == "ret":
         imm = parse_imm(ops[0]) if ops else 0
+        if is_arch32:
+            if imm:
+                return f"c->rip = pop32(c); c->rsp = (uint32_t)(c->rsp + 0x{imm & 0xFFFF:x}U); return;"
+            return "c->rip = pop32(c); return;"
         if imm:
             return f"c->rip = pop64(c); c->rsp += 0x{imm & 0xFFFF:x}ULL; return;"
         return "c->rip = pop64(c); return;"
 
     if m == "call":
         t = parse_imm(ops[0])
+        if is_arch32:
+            if t is not None:
+                if direct_addrs and t in direct_addrs:
+                    return f"push32(c, 0x{nr & 0xFFFFFFFF:x}U); fn_{t:x}(c); if (c->halted) return;"
+                return f"push32(c, 0x{nr & 0xFFFFFFFF:x}U); rt_call(c, 0x{t:x}ULL); if (c->halted) return;"
+            target_expr = read_op(ops[0], 32, nr)
+            return f"{{ uint32_t _t = (uint32_t)({target_expr}); push32(c, 0x{nr & 0xFFFFFFFF:x}U); rt_call(c, (uint64_t)_t); if (c->halted) return; }}"
         if t is not None:
             if direct_addrs and t in direct_addrs:
                 return f"push64(c, 0x{nr:x}ULL); fn_{t:x}(c); if (c->halted) return;"
@@ -2371,10 +2401,10 @@ def lift_insn(
             if direct_addrs and t in direct_addrs:
                 return f"fn_{t:x}(c); return;"
             return f"rt_tailcall(c, 0x{t:x}ULL); return;"
-        target_expr = read_op(ops[0], 64, nr)
+        target_expr = read_op(ops[0], 32 if is_arch32 else 64, nr)
         if has_ind_jmp:
-            return f"{{ _ind_target = {target_expr}; goto L_ind_dispatch; }}"
-        return f"rt_tailcall(c, {target_expr}); return;"
+            return f"{{ _ind_target = (uint64_t)({target_expr}); goto L_ind_dispatch; }}"
+        return f"rt_tailcall(c, (uint64_t)({target_expr})); return;"
 
     if m.startswith("j") and m[1:] in CC_EXPR:
         cc = CC_EXPR[m[1:]]
@@ -2990,11 +3020,15 @@ def emit_function_c(
     unimpl: List[str],
     setjmp_addrs: Optional[Set[int]] = None,
     direct_addrs: Optional[Set[int]] = None,
+    is_arch32: bool = False,
 ) -> str:
     local_addrs = {ins.addr for ins in func.insns}
     # Determine whether this function has an intra-function indirect jump (switch table).
     has_ind_jmp = any(
-        ins.mnemonic == "jmp" and parse_imm(ins.ops[0]) is None and not ins.ops[0].startswith("qword ptr [rip")
+        ins.mnemonic == "jmp"
+        and parse_imm(ins.ops[0]) is None
+        and not ins.ops[0].startswith("qword ptr [rip")
+        and not (is_arch32 and re.match(r"^(dword ptr )?\[0x[0-9a-fA-F]+\]$", ins.ops[0].strip()))
         for ins in func.insns
     )
     # Collect needed jump labels: targets of local branches, or all insns if switch table present.
@@ -3039,7 +3073,7 @@ def emit_function_c(
             )
             continue
         try:
-            stmt = lift_insn(ins, local_addrs, has_ind_jmp, unimpl, flags_dead=dead_flags[i], direct_addrs=direct_addrs)
+            stmt = lift_insn(ins, local_addrs, has_ind_jmp, unimpl, flags_dead=dead_flags[i], direct_addrs=direct_addrs, is_arch32=is_arch32)
         except (KeyError, ValueError):
             unimpl.append(f"0x{ins.addr:x}: {ins.text}")
             stmt = f'fprintf(stderr, "elf64-recomp: UNIMPLEMENTED x86_64 insn at 0x{ins.addr:x}: {ins.text.replace(chr(34), chr(39))}\\n"); abort();'
@@ -3069,8 +3103,9 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
     with open(layout_path) as f:
         layout = json.load(f)
 
-    is_pe = layout.get("format") == "pe64"
-    is_win64 = layout.get("abi") == "win64"
+    is_pe = layout.get("format") in ("pe64", "pe32", "macho32")
+    is_win64 = layout.get("abi") in ("win64", "win32")
+    is_arch32 = layout.get("arch") == "x86"
 
     os.makedirs(out_dir, exist_ok=True)
     all_funcs: List[LiftedFunc] = []
@@ -3131,7 +3166,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             with open(cpath, "w") as f:
                 f.write(header)
                 for fn in bucket:
-                    f.write(emit_function_c(fn, unimpl, mod_setjmps, direct_addrs=mod_direct))
+                    f.write(emit_function_c(fn, unimpl, mod_setjmps, direct_addrs=mod_direct, is_arch32=is_arch32))
                     f.write("\n\n")
             shard_files.append(os.path.abspath(cpath))
 

@@ -9,6 +9,32 @@ int main(int argc, char **argv, char **envp) {
     CPU64 cpu;
     rt_init_thread_cpu(&cpu, 8 * 1024 * 1024);
 
+#ifdef ELF64_ARCH32
+    uint32_t argv32 = rt_alloc32((size_t)(argc + 1) * 4U);
+    for (int i = 0; i < argc; i++) {
+        size_t slen = strlen(argv[i]) + 1;
+        uint32_t s32 = rt_alloc32(slen);
+        memcpy(RT_PTR(s32), argv[i], slen);
+        W32(argv32 + (uint32_t)i * 4U, s32);
+    }
+    W32(argv32 + (uint32_t)argc * 4U, 0);
+    if (g_rt_is_win64) {
+        uint32_t main_hmod = g_rt_module_count > 0 ? (uint32_t)g_rt_modules[0].map_addr : 0;
+        for (size_t i = 0; i < g_rt_init_array_count; i++) {
+            uint32_t tls_args[3] = { main_hmod, 1U, 0U };
+            rt_invoke_x86(&cpu, (uint32_t)g_rt_init_array[i], 3, tls_args);
+            if (cpu.halted) return cpu.exit_code;
+        }
+    }
+    uint32_t target32 = (uint32_t)(g_rt_main_addr ? g_rt_main_addr : g_rt_entry_addr);
+    if (!target32) {
+        fprintf(stderr, "elf64-recomp: no 32-bit x86 entry point found\n");
+        return 1;
+    }
+    uint32_t main_args[2] = { (uint32_t)argc, argv32 };
+    uint32_t ret32 = rt_invoke_x86(&cpu, target32, 2, main_args);
+    return cpu.halted ? cpu.exit_code : (int)(int32_t)ret32;
+#else
     if (g_rt_is_win64) {
         uint64_t main_hmod = g_rt_module_count > 0 ? g_rt_modules[0].map_addr : 0;
         /* Run PE TLS callbacks: void NTAPI cb(PVOID DllHandle, DWORD Reason, PVOID Reserved) */
@@ -68,4 +94,5 @@ int main(int argc, char **argv, char **envp) {
 
     fprintf(stderr, "elf64-recomp: no main symbol or entry point found\n");
     return 1;
+#endif
 }
