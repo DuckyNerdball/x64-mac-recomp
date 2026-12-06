@@ -44,6 +44,7 @@ typedef enum {
     D12_COM_BLOB,
     D12_COM_DEBUG,
     D12_COM_SWAPCHAIN3,
+    D12_COM_STATEOBJ,
 } D12ComKind;
 
 typedef struct {
@@ -116,12 +117,33 @@ typedef struct {
 } D12RootSigObj;
 
 typedef struct {
+    uint32_t resource_type; /* IRResourceType: 0=Table,1=Const,2=CBV,3=SRV,4=UAV,5=Sampler */
+    uint32_t space;
+    uint32_t slot;
+    uint32_t top_offset;
+    uint64_t size_bytes;
+} D12IrLoc;
+
+typedef struct {
+    int       is_ir;
+    D12IrLoc  locs[32];
+    uint32_t  num_locs;
+    uint32_t  ab_size;
+} D12IrStageLayout;
+
+typedef struct {
     D12ComBase                  base;
     D12DeviceObj               *dev;
     D12RootSigObj              *root_sig;
     id<MTLRenderPipelineState>  mtl_pso;
     id<MTLComputePipelineState> mtl_cpso;
     uint32_t                    cs_threads[3];
+    uint32_t                    ms_threads[3];
+    uint32_t                    as_threads[3];
+    int                         is_mesh_pso;
+    D12IrStageLayout            vs_ir;
+    D12IrStageLayout            ps_ir;
+    D12IrStageLayout            cs_ir;
     id<MTLDepthStencilState>    mtl_dss;
     uint32_t                    cull_mode;
     int                         front_ccw;
@@ -130,6 +152,27 @@ typedef struct {
     MTLPixelFormat              dsv_fmt;
     uint32_t                    vb_stride[8];
 } D12PsoObj;
+
+typedef struct {
+    char     name[64];
+    uint8_t  ident[32];
+} D12ShaderIdEntry;
+
+typedef struct {
+    D12ComBase                  base;
+    D12DeviceObj               *dev;
+    uint32_t                    type; /* 3=RAYTRACING_PIPELINE */
+    uint64_t                    stack_size;
+    D12ShaderIdEntry            exports[32];
+    uint32_t                    num_exports;
+    id<MTLComputePipelineState> raygen_cpso;
+    D12IrStageLayout            rg_ir;
+} D12StateObj;
+
+typedef struct {
+    uint64_t                     gpu_va;
+    id<MTLAccelerationStructure> mtl_as;
+} D12RtasEntry;
 
 typedef struct {
     D12ComBase       base;
@@ -191,6 +234,10 @@ typedef enum {
     CMD_COPY_BUFFER,
     CMD_COPY_TEXTURE,
     CMD_COPY_RESOURCE,
+    CMD_SET_PSO1,
+    CMD_BUILD_RTAS,
+    CMD_DISPATCH_RAYS,
+    CMD_DISPATCH_MESH,
 } D12CmdType;
 
 typedef struct {
@@ -223,6 +270,16 @@ typedef struct {
             uint32_t dst_x, dst_y, dst_z;
         } copy_tex;
         struct { D12ResourceObj *dst, *src; } copy_res;
+        struct { D12StateObj *so; } set_pso1;
+        struct {
+            uint64_t dst_va, scratch_va;
+            uint32_t inputs_type; /* 0=TLAS, 1=BLAS */
+            uint32_t num_descs;
+            uint64_t vtx_va, idx_va;
+            uint32_t vtx_cnt, vtx_stride, idx_cnt, idx_fmt;
+        } build_rtas;
+        struct { uint32_t w, h, d; uint64_t raygen_va; } dispatch_rays;
+        struct { uint32_t gx, gy, gz; } dispatch_mesh;
     } u;
 } D12Cmd;
 
@@ -236,6 +293,7 @@ typedef struct {
 } D12CommandListObj;
 
 #define D12_MAX_BUFS 512
+#define D12_MAX_RTAS 64
 struct D12DeviceObj {
     D12ComBase               base;
     id<MTLDevice>            mtl_dev;
@@ -245,13 +303,15 @@ struct D12DeviceObj {
     pthread_mutex_t          buf_mu;
     D12ResourceObj          *bufs[D12_MAX_BUFS];
     size_t                   nbufs;
+    D12RtasEntry             rtas[D12_MAX_RTAS];
+    size_t                   nrtas;
 };
 
 /* ---- Vtables ---- */
-static uint64_t g_vt_d12_dev[48];
+static uint64_t g_vt_d12_dev[68];
 static uint64_t g_vt_d12_queue[24];
 static uint64_t g_vt_d12_alloc[12];
-static uint64_t g_vt_d12_cmdlist[68];
+static uint64_t g_vt_d12_cmdlist[84];
 static uint64_t g_vt_d12_pso[12];
 static uint64_t g_vt_d12_rootsig[12];
 static uint64_t g_vt_d12_descheap[12];
@@ -260,6 +320,8 @@ static uint64_t g_vt_d12_fence[14];
 static uint64_t g_vt_d12_blob[8];
 static uint64_t g_vt_d12_debug[8];
 static uint64_t g_vt_d12_sc3[40];
+static uint64_t g_vt_d12_stateobj[12];
+static uint64_t g_vt_d12_soprops[8];
 static int      g_d12_vt_ready = 0;
 
 /* ---- Helpers ---- */
@@ -869,10 +931,80 @@ static void cl_ClearDepthStencilView(CPU64 *c, void *ud) {
     cmd.u.clear_dsv.stencil = (uint8_t)win64_arg_i(c, 4);
     d12_cmd_push(cl, &cmd);
 }
+static void cl_SetPipelineState1(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_PSO1;
+    cmd.u.set_pso1.so = (D12StateObj *)(uintptr_t)c->rdx;
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_BuildRaytracingAccelerationStructure(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    uint64_t desc_va = c->rdx;
+    if (!cl || !desc_va) return;
+    /* D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC:
+       +0 DestASData (8B), +8 Inputs (32B: +8 Type, +12 Flags, +16 NumDescs, +20 DescsLayout, +24 pGeomDescs/InstanceDescs),
+       +40 SourceASData (8B), +48 ScratchASData (8B) */
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_BUILD_RTAS;
+    cmd.u.build_rtas.dst_va = R64(desc_va + 0);
+    cmd.u.build_rtas.inputs_type = R32(desc_va + 8);
+    cmd.u.build_rtas.num_descs = R32(desc_va + 16);
+    cmd.u.build_rtas.scratch_va = R64(desc_va + 48);
+    uint64_t p_descs = R64(desc_va + 24);
+    uint32_t layout = R32(desc_va + 20);
+    if (cmd.u.build_rtas.inputs_type == 1 /* BOTTOM_LEVEL */ && cmd.u.build_rtas.num_descs > 0 && p_descs) {
+        uint64_t g0 = (layout == 1 /* ARRAY_OF_POINTERS */) ? R64(p_descs) : p_descs;
+        if (g0 && R32(g0 + 0) == 0 /* TRIANGLES */) {
+            /* D3D12_RAYTRACING_GEOMETRY_DESC (+0 Type, +4 Flags, +8 Triangles:
+               +8 Transform3x4, +16 IndexFormat, +20 VertexFormat, +24 IndexCount, +28 VertexCount,
+               +32 IndexBuffer, +40 VertexBuffer.StartAddress, +48 VertexBuffer.StrideInBytes) */
+            cmd.u.build_rtas.idx_fmt = R32(g0 + 16);
+            cmd.u.build_rtas.idx_cnt = R32(g0 + 24);
+            cmd.u.build_rtas.vtx_cnt = R32(g0 + 28);
+            cmd.u.build_rtas.idx_va  = R64(g0 + 32);
+            cmd.u.build_rtas.vtx_va  = R64(g0 + 40);
+            cmd.u.build_rtas.vtx_stride = (uint32_t)R64(g0 + 48);
+        }
+    }
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_DispatchRays(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    uint64_t desc_va = c->rdx;
+    if (!cl || !desc_va) return;
+    /* D3D12_DISPATCH_RAYS_DESC:
+       +0 RayGenerationShaderRecord (StartAddress 8B, SizeInBytes 8B),
+       +16 MissShaderTable (24B), +40 HitGroupTable (24B), +64 CallableShaderTable (24B),
+       +88 Width (4B), +92 Height (4B), +96 Depth (4B) */
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_DISPATCH_RAYS;
+    cmd.u.dispatch_rays.raygen_va = R64(desc_va + 0);
+    cmd.u.dispatch_rays.w = R32(desc_va + 88);
+    cmd.u.dispatch_rays.h = R32(desc_va + 92);
+    cmd.u.dispatch_rays.d = R32(desc_va + 96);
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_DispatchMesh(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_DISPATCH_MESH;
+    cmd.u.dispatch_mesh.gx = (uint32_t)c->rdx;
+    cmd.u.dispatch_mesh.gy = (uint32_t)c->r8;
+    cmd.u.dispatch_mesh.gz = (uint32_t)c->r9;
+    d12_cmd_push(cl, &cmd);
+}
 
 /* ---- Command List Execution on Apple Metal ---- */
 typedef struct {
     D12PsoObj     *pso;
+    D12StateObj   *so;
     D12RootSigObj *rs;
     uint64_t       rtv[8];
     uint32_t       num_rts;
@@ -891,14 +1023,221 @@ typedef struct {
     uint32_t       root_const_len[14];
     D12ResourceObj *srvs[16];
     id<MTLSamplerState> samplers[16];
+    D12DescSlot    *gfx_tables[32];
     /* Compute binding state */
     D12RootSigObj *cs_rs;
     uint64_t       cs_uav_va[8];
     uint64_t       cs_srv_va[8];
+    D12ResourceObj *cs_uav_tex[8];
+    D12ResourceObj *cs_srv_tex[8];
     uint64_t       cs_cb_va[14];
     uint32_t       cs_consts[14][16];
     uint32_t       cs_const_len[14];
+    D12DescSlot    *cs_tables[32];
 } D12ExecState;
+
+/* Apple Metal Shader Converter (metal_irconverter_runtime) Top-Level Argument Buffer entry */
+typedef struct {
+    uint64_t gpu_va;
+    uint64_t tex_id;
+    uint64_t metadata;
+} D12IrDescEntry;
+
+static id<MTLAccelerationStructure> d12_lookup_rtas(D12DeviceObj *dev, uint64_t va) {
+    if (!dev || !va) return nil;
+    pthread_mutex_lock(&dev->buf_mu);
+    for (size_t i = 0; i < dev->nrtas; i++) {
+        if (dev->rtas[i].gpu_va == va) {
+            id<MTLAccelerationStructure> as = dev->rtas[i].mtl_as;
+            pthread_mutex_unlock(&dev->buf_mu);
+            return as;
+        }
+    }
+    pthread_mutex_unlock(&dev->buf_mu);
+    return nil;
+}
+
+static void d12_store_rtas(D12DeviceObj *dev, uint64_t va, id<MTLAccelerationStructure> as) {
+    if (!dev || !va || !as) return;
+    pthread_mutex_lock(&dev->buf_mu);
+    for (size_t i = 0; i < dev->nrtas; i++) {
+        if (dev->rtas[i].gpu_va == va) {
+            if (dev->rtas[i].mtl_as) D12_RELEASE(dev->rtas[i].mtl_as);
+            dev->rtas[i].mtl_as = D12_RETAIN(as);
+            pthread_mutex_unlock(&dev->buf_mu);
+            return;
+        }
+    }
+    if (dev->nrtas < D12_MAX_RTAS) {
+        dev->rtas[dev->nrtas].gpu_va = va;
+        dev->rtas[dev->nrtas].mtl_as = D12_RETAIN(as);
+        dev->nrtas++;
+    }
+    pthread_mutex_unlock(&dev->buf_mu);
+}
+
+static size_t d12_build_ir_argbuf(D12DeviceObj *dev, const D12IrStageLayout *lay,
+                                  D12ExecState *st, int is_compute,
+                                  uint8_t *ab, size_t ab_cap,
+                                  id<MTLComputeCommandEncoder> ce,
+                                  id<MTLRenderCommandEncoder> re,
+                                  NSMutableArray *keep_bufs) {
+    memset(ab, 0, ab_cap);
+    size_t ab_sz = lay->ab_size ? lay->ab_size : 256;
+    if (ab_sz > ab_cap) ab_sz = ab_cap;
+    for (uint32_t i = 0; i < lay->num_locs; i++) {
+        const D12IrLoc *loc = &lay->locs[i];
+        if (loc->top_offset + loc->size_bytes > ab_cap) continue;
+        uint8_t *dst = ab + loc->top_offset;
+        uint32_t s = loc->slot;
+        switch (loc->resource_type) {
+            case 1: { /* IRResourceTypeConstant */
+                const uint32_t *vals = is_compute ? (s < 14 ? st->cs_consts[s] : NULL) : (s < 14 ? st->root_consts[s] : NULL);
+                uint32_t cnt = is_compute ? (s < 14 ? st->cs_const_len[s] : 0) : (s < 14 ? st->root_const_len[s] : 0);
+                if (vals && cnt) {
+                    size_t n = (size_t)cnt * 4;
+                    if (n > loc->size_bytes) n = (size_t)loc->size_bytes;
+                    memcpy(dst, vals, n);
+                }
+                break;
+            }
+            case 2: { /* IRResourceTypeCBV */
+                uint64_t va = is_compute ? (s < 14 ? st->cs_cb_va[s] : 0) : (s < 14 ? st->cb_va[s] : 0);
+                NSUInteger off = 0;
+                id<MTLBuffer> mb = d12_lookup_buf(dev, va, &off);
+                if (mb) {
+                    uint64_t gva = mb.gpuAddress + off;
+                    if (loc->size_bytes >= sizeof(D12IrDescEntry)) {
+                        D12IrDescEntry e = { gva, 0, (uint64_t)(mb.length - off) & 0xFFFFFFFFULL };
+                        memcpy(dst, &e, sizeof(e));
+                    } else if (loc->size_bytes >= 8) {
+                        memcpy(dst, &gva, 8);
+                    }
+                    if (ce) [ce useResource:mb usage:MTLResourceUsageRead];
+                    if (re) [re useResource:mb usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
+                } else {
+                    const uint32_t *vals = is_compute ? (s < 14 ? st->cs_consts[s] : NULL) : (s < 14 ? st->root_consts[s] : NULL);
+                    uint32_t cnt = is_compute ? (s < 14 ? st->cs_const_len[s] : 0) : (s < 14 ? st->root_const_len[s] : 0);
+                    if (vals && cnt) {
+                        id<MTLBuffer> tmp = [dev->mtl_dev newBufferWithBytes:vals length:(NSUInteger)((cnt * 4 + 255) & ~255U) options:MTLResourceStorageModeShared];
+                        if (tmp) {
+                            if (keep_bufs) [keep_bufs addObject:tmp];
+                            D12_RELEASE(tmp);
+                            uint64_t gva = tmp.gpuAddress;
+                            if (loc->size_bytes >= sizeof(D12IrDescEntry)) {
+                                D12IrDescEntry e = { gva, 0, (uint64_t)tmp.length & 0xFFFFFFFFULL };
+                                memcpy(dst, &e, sizeof(e));
+                            } else if (loc->size_bytes >= 8) {
+                                memcpy(dst, &gva, 8);
+                            }
+                            if (ce) [ce useResource:tmp usage:MTLResourceUsageRead];
+                            if (re) [re useResource:tmp usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
+                        }
+                    }
+                }
+                break;
+            }
+            case 3: { /* IRResourceTypeSRV */
+                D12ResourceObj *texr = is_compute ? (s < 8 ? st->cs_srv_tex[s] : NULL) : (s < 16 ? st->srvs[s] : NULL);
+                uint64_t va = is_compute ? (s < 8 ? st->cs_srv_va[s] : 0) : 0;
+                id<MTLAccelerationStructure> as = d12_lookup_rtas(dev, va);
+                if (as && loc->size_bytes >= 8) {
+                    uint64_t aid = as.gpuResourceID._impl;
+                    memcpy(dst, &aid, 8);
+                    if (ce) [ce useResource:as usage:MTLResourceUsageRead];
+                } else if (texr && texr->mtl_tex && loc->size_bytes >= sizeof(D12IrDescEntry)) {
+                    D12IrDescEntry e = { 0, texr->mtl_tex.gpuResourceID._impl, 0 };
+                    memcpy(dst, &e, sizeof(e));
+                    if (ce) [ce useResource:texr->mtl_tex usage:MTLResourceUsageRead];
+                    if (re) [re useResource:texr->mtl_tex usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
+                } else if (va) {
+                    NSUInteger off = 0;
+                    id<MTLBuffer> mb = d12_lookup_buf(dev, va, &off);
+                    if (mb) {
+                        uint64_t gva = mb.gpuAddress + off;
+                        if (loc->size_bytes >= sizeof(D12IrDescEntry)) {
+                            D12IrDescEntry e = { gva, 0, (uint64_t)(mb.length - off) & 0xFFFFFFFFULL };
+                            memcpy(dst, &e, sizeof(e));
+                        } else if (loc->size_bytes >= 8) {
+                            memcpy(dst, &gva, 8);
+                        }
+                        if (ce) [ce useResource:mb usage:MTLResourceUsageRead];
+                        if (re) [re useResource:mb usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
+                    }
+                }
+                break;
+            }
+            case 4: { /* IRResourceTypeUAV */
+                D12ResourceObj *texr = is_compute ? (s < 8 ? st->cs_uav_tex[s] : NULL) : NULL;
+                uint64_t va = is_compute ? (s < 8 ? st->cs_uav_va[s] : 0) : 0;
+                if (texr && texr->mtl_tex && loc->size_bytes >= sizeof(D12IrDescEntry)) {
+                    D12IrDescEntry e = { 0, texr->mtl_tex.gpuResourceID._impl, 0 };
+                    memcpy(dst, &e, sizeof(e));
+                    if (ce) [ce useResource:texr->mtl_tex usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                } else if (va) {
+                    NSUInteger off = 0;
+                    id<MTLBuffer> mb = d12_lookup_buf(dev, va, &off);
+                    if (mb) {
+                        uint64_t gva = mb.gpuAddress + off;
+                        if (loc->size_bytes >= sizeof(D12IrDescEntry)) {
+                            D12IrDescEntry e = { gva, 0, (uint64_t)(mb.length - off) & 0xFFFFFFFFULL };
+                            memcpy(dst, &e, sizeof(e));
+                        } else if (loc->size_bytes >= 8) {
+                            memcpy(dst, &gva, 8);
+                        }
+                        if (ce) [ce useResource:mb usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                    }
+                }
+                break;
+            }
+            case 5: { /* IRResourceTypeSampler */
+                id<MTLSamplerState> smp = (!is_compute && s < 16 && st->samplers[s]) ? st->samplers[s] : dev->default_sampler;
+                if (smp && loc->size_bytes >= sizeof(D12IrDescEntry)) {
+                    D12IrDescEntry e = { smp.gpuResourceID._impl, 0, 0 };
+                    memcpy(dst, &e, sizeof(e));
+                }
+                break;
+            }
+            case 0: { /* IRResourceTypeTable */
+                D12DescSlot *slot = (s < 32) ? (is_compute ? st->cs_tables[s] : st->gfx_tables[s]) : NULL;
+                if (slot) {
+                    id<MTLBuffer> tbuf = [dev->mtl_dev newBufferWithLength:sizeof(D12IrDescEntry) * 4 options:MTLResourceStorageModeShared];
+                    if (tbuf) {
+                        if (keep_bufs) [keep_bufs addObject:tbuf];
+                        D12_RELEASE(tbuf);
+                        D12IrDescEntry *entries = (D12IrDescEntry *)[tbuf contents];
+                        memset(entries, 0, sizeof(D12IrDescEntry) * 4);
+                        if (slot->type == 6 && slot->mtl_sampler) {
+                            entries[0].gpu_va = slot->mtl_sampler.gpuResourceID._impl;
+                        } else if (slot->res && slot->res->mtl_tex) {
+                            entries[0].tex_id = slot->res->mtl_tex.gpuResourceID._impl;
+                            MTLResourceUsage u = (slot->type == 5) ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+                            if (ce) [ce useResource:slot->res->mtl_tex usage:u];
+                            if (re) [re useResource:slot->res->mtl_tex usage:u stages:MTLRenderStageVertex | MTLRenderStageFragment];
+                        } else {
+                            uint64_t va = slot->res ? slot->res->gpu_va : slot->gpu_va;
+                            NSUInteger off = 0;
+                            id<MTLBuffer> mb = d12_lookup_buf(dev, va, &off);
+                            if (mb) {
+                                entries[0].gpu_va = mb.gpuAddress + off;
+                                entries[0].metadata = (uint64_t)(mb.length - off) & 0xFFFFFFFFULL;
+                                MTLResourceUsage u = (slot->type == 5) ? (MTLResourceUsageRead | MTLResourceUsageWrite) : MTLResourceUsageRead;
+                                if (ce) [ce useResource:mb usage:u];
+                                if (re) [re useResource:mb usage:u stages:MTLRenderStageVertex | MTLRenderStageFragment];
+                            }
+                        }
+                        uint64_t tva = tbuf.gpuAddress;
+                        if (loc->size_bytes >= 8) memcpy(dst, &tva, 8);
+                        if (ce) [ce useResource:tbuf usage:MTLResourceUsageRead];
+                        if (re) [re useResource:tbuf usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return ab_sz;
+}
 
 static void d12_bind_draw_state(D12DeviceObj *dev, D12ExecState *st, id<MTLRenderCommandEncoder> enc) {
     if (!st->pso || !st->pso->mtl_pso) return;
@@ -936,6 +1275,18 @@ static void d12_bind_draw_state(D12DeviceObj *dev, D12ExecState *st, id<MTLRende
         }
         id<MTLSamplerState> smp = st->samplers[i] ? st->samplers[i] : dev->default_sampler;
         if (smp) [enc setFragmentSamplerState:smp atIndex:(NSUInteger)i];
+    }
+    if (st->pso->vs_ir.is_ir || st->pso->ps_ir.is_ir) {
+        uint8_t ab[2048];
+        NSMutableArray *keep = [NSMutableArray array];
+        if (st->pso->vs_ir.is_ir) {
+            size_t sz = d12_build_ir_argbuf(dev, &st->pso->vs_ir, st, 0, ab, sizeof(ab), nil, enc, keep);
+            [enc setVertexBytes:ab length:(NSUInteger)sz atIndex:2]; /* kIRArgumentBufferBindPoint */
+        }
+        if (st->pso->ps_ir.is_ir) {
+            size_t sz = d12_build_ir_argbuf(dev, &st->pso->ps_ir, st, 0, ab, sizeof(ab), nil, enc, keep);
+            [enc setFragmentBytes:ab length:(NSUInteger)sz atIndex:2]; /* kIRArgumentBufferBindPoint */
+        }
     }
 }
 
@@ -1007,7 +1358,9 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
             }
             case CMD_SET_ROOT_TABLE: {
                 D12DescSlot *slot = (D12DescSlot *)(uintptr_t)c->u.root_table.gpu_handle;
-                uint32_t reg = c->u.root_table.param_idx;
+                uint32_t pidx = c->u.root_table.param_idx;
+                if (pidx < 32) st.gfx_tables[pidx] = slot;
+                uint32_t reg = pidx;
                 if (st.rs && reg < st.rs->num_params) reg = st.rs->params[reg].shader_reg;
                 if (slot) {
                     if (slot->type == 3 && reg < 14) st.cb_va[reg] = slot->gpu_va;
@@ -1141,12 +1494,20 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
             }
             case CMD_SET_CS_ROOT_TABLE: {
                 D12DescSlot *slot = (D12DescSlot *)(uintptr_t)c->u.root_table.gpu_handle;
-                uint32_t reg = c->u.root_table.param_idx;
+                uint32_t pidx = c->u.root_table.param_idx;
+                if (pidx < 32) st.cs_tables[pidx] = slot;
+                uint32_t reg = pidx;
                 if (st.cs_rs && reg < st.cs_rs->num_params) reg = st.cs_rs->params[reg].shader_reg;
                 if (slot) {
-                    if (slot->type == 5 && reg < 8) st.cs_uav_va[reg] = slot->res ? slot->res->gpu_va : slot->gpu_va;
-                    else if (slot->type == 4 && reg < 8) st.cs_srv_va[reg] = slot->res ? slot->res->gpu_va : slot->gpu_va;
-                    else if (slot->type == 3 && reg < 14) st.cs_cb_va[reg] = slot->gpu_va;
+                    if (slot->type == 5 && reg < 8) {
+                        st.cs_uav_va[reg] = slot->res ? slot->res->gpu_va : slot->gpu_va;
+                        st.cs_uav_tex[reg] = (slot->res && slot->res->mtl_tex) ? slot->res : NULL;
+                    } else if (slot->type == 4 && reg < 8) {
+                        st.cs_srv_va[reg] = slot->res ? slot->res->gpu_va : slot->gpu_va;
+                        st.cs_srv_tex[reg] = (slot->res && slot->res->mtl_tex) ? slot->res : NULL;
+                    } else if (slot->type == 3 && reg < 14) {
+                        st.cs_cb_va[reg] = slot->gpu_va;
+                    }
                 }
                 break;
             }
@@ -1154,25 +1515,32 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
                 if (st.pso && st.pso->mtl_cpso && c->u.dispatch.gx && c->u.dispatch.gy && c->u.dispatch.gz) {
                     id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
                     [ce setComputePipelineState:st.pso->mtl_cpso];
-                    for (int k = 0; k < 8; k++) {
-                        if (st.cs_uav_va[k]) {
-                            NSUInteger off = 0;
-                            id<MTLBuffer> mb = d12_lookup_buf(dev, st.cs_uav_va[k], &off);
-                            if (mb) [ce setBuffer:mb offset:off atIndex:(NSUInteger)k];
+                    if (st.pso->cs_ir.is_ir) {
+                        uint8_t ab[2048];
+                        NSMutableArray *keep = [NSMutableArray array];
+                        size_t sz = d12_build_ir_argbuf(dev, &st.pso->cs_ir, &st, 1, ab, sizeof(ab), ce, nil, keep);
+                        [ce setBytes:ab length:(NSUInteger)sz atIndex:2]; /* kIRArgumentBufferBindPoint */
+                    } else {
+                        for (int k = 0; k < 8; k++) {
+                            if (st.cs_uav_va[k]) {
+                                NSUInteger off = 0;
+                                id<MTLBuffer> mb = d12_lookup_buf(dev, st.cs_uav_va[k], &off);
+                                if (mb) [ce setBuffer:mb offset:off atIndex:(NSUInteger)k];
+                            }
+                            if (st.cs_srv_va[k]) {
+                                NSUInteger off = 0;
+                                id<MTLBuffer> mb = d12_lookup_buf(dev, st.cs_srv_va[k], &off);
+                                if (mb) [ce setBuffer:mb offset:off atIndex:(NSUInteger)(8 + k)];
+                            }
                         }
-                        if (st.cs_srv_va[k]) {
-                            NSUInteger off = 0;
-                            id<MTLBuffer> mb = d12_lookup_buf(dev, st.cs_srv_va[k], &off);
-                            if (mb) [ce setBuffer:mb offset:off atIndex:(NSUInteger)(8 + k)];
-                        }
-                    }
-                    for (int k = 0; k < 14; k++) {
-                        if (st.cs_cb_va[k]) {
-                            NSUInteger off = 0;
-                            id<MTLBuffer> mb = d12_lookup_buf(dev, st.cs_cb_va[k], &off);
-                            if (mb) [ce setBuffer:mb offset:off atIndex:(NSUInteger)(16 + k)];
-                        } else if (st.cs_const_len[k] > 0) {
-                            [ce setBytes:st.cs_consts[k] length:(NSUInteger)(st.cs_const_len[k] * 4) atIndex:(NSUInteger)(16 + k)];
+                        for (int k = 0; k < 14; k++) {
+                            if (st.cs_cb_va[k]) {
+                                NSUInteger off = 0;
+                                id<MTLBuffer> mb = d12_lookup_buf(dev, st.cs_cb_va[k], &off);
+                                if (mb) [ce setBuffer:mb offset:off atIndex:(NSUInteger)(16 + k)];
+                            } else if (st.cs_const_len[k] > 0) {
+                                [ce setBytes:st.cs_consts[k] length:(NSUInteger)(st.cs_const_len[k] * 4) atIndex:(NSUInteger)(16 + k)];
+                            }
                         }
                     }
                     uint32_t tx = st.pso->cs_threads[0] ? st.pso->cs_threads[0] : 1;
@@ -1181,6 +1549,96 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
                     [ce dispatchThreadgroups:MTLSizeMake(c->u.dispatch.gx, c->u.dispatch.gy, c->u.dispatch.gz)
                        threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
                     [ce endEncoding];
+                }
+                break;
+            }
+            case CMD_SET_PSO1:
+                st.so = c->u.set_pso1.so;
+                break;
+            case CMD_BUILD_RTAS: {
+                if ([dev->mtl_dev supportsRaytracing] && c->u.build_rtas.inputs_type == 1 && c->u.build_rtas.vtx_va && c->u.build_rtas.vtx_cnt >= 3) {
+                    NSUInteger voff = 0, ioff = 0, soff = 0;
+                    id<MTLBuffer> vb = d12_lookup_buf(dev, c->u.build_rtas.vtx_va, &voff);
+                    id<MTLBuffer> sb = d12_lookup_buf(dev, c->u.build_rtas.scratch_va, &soff);
+                    if (vb) {
+                        MTLAccelerationStructureTriangleGeometryDescriptor *gd = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                        gd.vertexBuffer = vb;
+                        gd.vertexBufferOffset = voff;
+                        gd.vertexStride = c->u.build_rtas.vtx_stride ? c->u.build_rtas.vtx_stride : 12;
+                        if (c->u.build_rtas.idx_va && c->u.build_rtas.idx_cnt >= 3) {
+                            id<MTLBuffer> ib = d12_lookup_buf(dev, c->u.build_rtas.idx_va, &ioff);
+                            if (ib) {
+                                gd.indexBuffer = ib;
+                                gd.indexBufferOffset = ioff;
+                                gd.indexType = (c->u.build_rtas.idx_fmt == 57) ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+                                gd.triangleCount = c->u.build_rtas.idx_cnt / 3;
+                            }
+                        } else {
+                            gd.triangleCount = c->u.build_rtas.vtx_cnt / 3;
+                        }
+                        MTLPrimitiveAccelerationStructureDescriptor *ad = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                        ad.geometryDescriptors = @[ gd ];
+                        MTLAccelerationStructureSizes sz = [dev->mtl_dev accelerationStructureSizesWithDescriptor:ad];
+                        id<MTLAccelerationStructure> as = [dev->mtl_dev newAccelerationStructureWithSize:sz.accelerationStructureSize];
+                        if (!sb || sb.length < soff + sz.buildScratchBufferSize) {
+                            sb = [dev->mtl_dev newBufferWithLength:(sz.buildScratchBufferSize ? sz.buildScratchBufferSize : 256)
+                                                          options:MTLResourceStorageModePrivate];
+                            soff = 0;
+                        }
+                        if (as && sb) {
+                            id<MTLAccelerationStructureCommandEncoder> ace = [cb accelerationStructureCommandEncoder];
+                            [ace buildAccelerationStructure:as descriptor:ad scratchBuffer:sb scratchBufferOffset:soff];
+                            [ace endEncoding];
+                            d12_store_rtas(dev, c->u.build_rtas.dst_va, as);
+                        }
+                    }
+                }
+                break;
+            }
+            case CMD_DISPATCH_RAYS: {
+                if (st.so && st.so->raygen_cpso && c->u.dispatch_rays.w && c->u.dispatch_rays.h) {
+                    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                    [ce setComputePipelineState:st.so->raygen_cpso];
+                    if (st.so->rg_ir.is_ir) {
+                        uint8_t ab[2048];
+                        NSMutableArray *keep = [NSMutableArray array];
+                        size_t sz = d12_build_ir_argbuf(dev, &st.so->rg_ir, &st, 1, ab, sizeof(ab), ce, nil, keep);
+                        [ce setBytes:ab length:(NSUInteger)sz atIndex:2];
+                    }
+                    uint32_t d = c->u.dispatch_rays.d ? c->u.dispatch_rays.d : 1;
+                    [ce dispatchThreads:MTLSizeMake(c->u.dispatch_rays.w, c->u.dispatch_rays.h, d)
+                  threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [ce endEncoding];
+                }
+                break;
+            }
+            case CMD_DISPATCH_MESH: {
+                if (st.pso && st.pso->mtl_pso && st.pso->is_mesh_pso && c->u.dispatch_mesh.gx && c->u.dispatch_mesh.gy && c->u.dispatch_mesh.gz) {
+                    MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                    int has_target = 0;
+                    for (uint32_t k = 0; k < st.num_rts && k < 8; k++) {
+                        D12DescSlot *slot = (D12DescSlot *)(uintptr_t)st.rtv[k];
+                        if (slot && slot->res && slot->res->mtl_tex) {
+                            rpd.colorAttachments[k].texture = slot->res->mtl_tex;
+                            rpd.colorAttachments[k].loadAction = MTLLoadActionLoad;
+                            rpd.colorAttachments[k].storeAction = MTLStoreActionStore;
+                            has_target = 1;
+                        }
+                    }
+                    if (has_target) {
+                        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+                        d12_bind_draw_state(dev, &st, enc);
+                        MTLSize otg = MTLSizeMake(st.pso->as_threads[0] ? st.pso->as_threads[0] : 1,
+                                                  st.pso->as_threads[1] ? st.pso->as_threads[1] : 1,
+                                                  st.pso->as_threads[2] ? st.pso->as_threads[2] : 1);
+                        MTLSize mtg = MTLSizeMake(st.pso->ms_threads[0] ? st.pso->ms_threads[0] : 32,
+                                                  st.pso->ms_threads[1] ? st.pso->ms_threads[1] : 1,
+                                                  st.pso->ms_threads[2] ? st.pso->ms_threads[2] : 1);
+                        [enc drawMeshThreadgroups:MTLSizeMake(c->u.dispatch_mesh.gx, c->u.dispatch_mesh.gy, c->u.dispatch_mesh.gz)
+                      threadsPerObjectThreadgroup:otg
+                        threadsPerMeshThreadgroup:mtg];
+                        [enc endEncoding];
+                    }
                 }
                 break;
             }
@@ -1341,6 +1799,41 @@ static void dev12_CreateCommandAllocator(CPU64 *c, void *ud) {
 }
 
 /* Optional Apple Metal Shader Converter (libmetalirconverter.dylib) dynamic bridge for SM6 DXIL */
+typedef struct {
+    uint32_t RangeType, NumDescriptors, BaseShaderRegister, RegisterSpace, OffsetInDescriptorsFromTableStart;
+} D12IrDescRange;
+typedef struct {
+    uint32_t ParameterType;
+    union {
+        struct { uint32_t NumDescriptorRanges; const D12IrDescRange *pDescriptorRanges; } DescriptorTable;
+        struct { uint32_t ShaderRegister, RegisterSpace, Num32BitValues; } Constants;
+        struct { uint32_t ShaderRegister, RegisterSpace; } Descriptor;
+    };
+    uint32_t ShaderVisibility;
+} D12IrRootParam;
+typedef struct {
+    uint32_t version;
+    struct {
+        uint32_t NumParameters;
+        const D12IrRootParam *pParameters;
+        uint32_t NumStaticSamplers;
+        const void *pStaticSamplers;
+        uint32_t Flags;
+    } desc_1_0;
+} D12IrVersionedRSDesc;
+typedef struct {
+    uint32_t version;
+    uint32_t tg_size[3];
+} D12IrVersionedCSInfo;
+typedef struct {
+    uint32_t resourceType;
+    uint32_t space;
+    uint32_t slot;
+    uint32_t topLevelOffset;
+    uint64_t sizeBytes;
+    const char *resourceName;
+} D12IrResourceLocation;
+
 typedef void *(*FnIRCompilerCreate)(void);
 typedef void  (*FnIRCompilerDestroy)(void *);
 typedef void *(*FnIRObjectCreateFromDXIL)(const uint8_t *, size_t, int);
@@ -1352,8 +1845,22 @@ typedef bool  (*FnIRObjectGetMetalLibBinary)(void *, int, void *);
 typedef size_t (*FnIRMetalLibGetBytecodeSize)(void *);
 typedef size_t (*FnIRMetalLibGetBytecode)(void *, uint8_t *);
 typedef void  (*FnIRErrorDestroy)(void *);
+typedef void *(*FnIRRootSignatureCreateFromDescriptor)(const D12IrVersionedRSDesc *, void **);
+typedef void  (*FnIRRootSignatureDestroy)(void *);
+typedef void  (*FnIRCompilerSetGlobalRootSignature)(void *, const void *);
+typedef void  (*FnIRCompilerSetStageInGenerationMode)(void *, int);
+typedef void *(*FnIRShaderReflectionCreate)(void);
+typedef void  (*FnIRShaderReflectionDestroy)(void *);
+typedef bool  (*FnIRObjectGetReflection)(const void *, int, void *);
+typedef bool  (*FnIRShaderReflectionCopyComputeInfo)(const void *, int, D12IrVersionedCSInfo *);
+typedef bool  (*FnIRShaderReflectionReleaseComputeInfo)(D12IrVersionedCSInfo *);
+typedef size_t (*FnIRShaderReflectionGetResourceCount)(const void *);
+typedef void  (*FnIRShaderReflectionGetResourceLocations)(const void *, D12IrResourceLocation *);
 
-static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void *bc, size_t len, int stage) {
+/* stage: 0=vertex, 1=pixel, 2=compute, 3=mesh, 4=amplification */
+static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void *bc, size_t len, int stage,
+                                                  const D12RootSigObj *rs, D12IrStageLayout *out_layout,
+                                                  uint32_t out_tg[3]) {
     static int probed = 0;
     static void *libh = NULL;
     static FnIRCompilerCreate f_cc = NULL;
@@ -1367,6 +1874,17 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
     static FnIRMetalLibGetBytecodeSize f_gs = NULL;
     static FnIRMetalLibGetBytecode f_gb = NULL;
     static FnIRErrorDestroy f_ed = NULL;
+    static FnIRRootSignatureCreateFromDescriptor f_rsc = NULL;
+    static FnIRRootSignatureDestroy f_rsd = NULL;
+    static FnIRCompilerSetGlobalRootSignature f_sgrs = NULL;
+    static FnIRCompilerSetStageInGenerationMode f_ssi = NULL;
+    static FnIRShaderReflectionCreate f_rc = NULL;
+    static FnIRShaderReflectionDestroy f_rd = NULL;
+    static FnIRObjectGetReflection f_gr = NULL;
+    static FnIRShaderReflectionCopyComputeInfo f_cci = NULL;
+    static FnIRShaderReflectionReleaseComputeInfo f_rci = NULL;
+    static FnIRShaderReflectionGetResourceCount f_grc = NULL;
+    static FnIRShaderReflectionGetResourceLocations f_grl = NULL;
     if (!probed) {
         probed = 1;
         const char *paths[] = {
@@ -1379,30 +1897,128 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
             if (paths[i] && paths[i][0]) libh = dlopen(paths[i], RTLD_LAZY);
         }
         if (libh) {
-            f_cc = (FnIRCompilerCreate)dlsym(libh, "IRCompilerCreate");
-            f_cd = (FnIRCompilerDestroy)dlsym(libh, "IRCompilerDestroy");
-            f_oc = (FnIRObjectCreateFromDXIL)dlsym(libh, "IRObjectCreateFromDXIL");
-            f_od = (FnIRObjectDestroy)dlsym(libh, "IRObjectDestroy");
-            f_cl = (FnIRCompilerAllocCompileAndLink)dlsym(libh, "IRCompilerAllocCompileAndLink");
-            f_mc = (FnIRMetalLibBinaryCreate)dlsym(libh, "IRMetalLibBinaryCreate");
-            f_md = (FnIRMetalLibBinaryDestroy)dlsym(libh, "IRMetalLibBinaryDestroy");
-            f_gm = (FnIRObjectGetMetalLibBinary)dlsym(libh, "IRObjectGetMetalLibBinary");
-            f_gs = (FnIRMetalLibGetBytecodeSize)dlsym(libh, "IRMetalLibGetBytecodeSize");
-            f_gb = (FnIRMetalLibGetBytecode)dlsym(libh, "IRMetalLibGetBytecode");
-            f_ed = (FnIRErrorDestroy)dlsym(libh, "IRErrorDestroy");
+            f_cc   = (FnIRCompilerCreate)dlsym(libh, "IRCompilerCreate");
+            f_cd   = (FnIRCompilerDestroy)dlsym(libh, "IRCompilerDestroy");
+            f_oc   = (FnIRObjectCreateFromDXIL)dlsym(libh, "IRObjectCreateFromDXIL");
+            f_od   = (FnIRObjectDestroy)dlsym(libh, "IRObjectDestroy");
+            f_cl   = (FnIRCompilerAllocCompileAndLink)dlsym(libh, "IRCompilerAllocCompileAndLink");
+            f_mc   = (FnIRMetalLibBinaryCreate)dlsym(libh, "IRMetalLibBinaryCreate");
+            f_md   = (FnIRMetalLibBinaryDestroy)dlsym(libh, "IRMetalLibBinaryDestroy");
+            f_gm   = (FnIRObjectGetMetalLibBinary)dlsym(libh, "IRObjectGetMetalLibBinary");
+            f_gs   = (FnIRMetalLibGetBytecodeSize)dlsym(libh, "IRMetalLibGetBytecodeSize");
+            f_gb   = (FnIRMetalLibGetBytecode)dlsym(libh, "IRMetalLibGetBytecode");
+            f_ed   = (FnIRErrorDestroy)dlsym(libh, "IRErrorDestroy");
+            f_rsc  = (FnIRRootSignatureCreateFromDescriptor)dlsym(libh, "IRRootSignatureCreateFromDescriptor");
+            f_rsd  = (FnIRRootSignatureDestroy)dlsym(libh, "IRRootSignatureDestroy");
+            f_sgrs = (FnIRCompilerSetGlobalRootSignature)dlsym(libh, "IRCompilerSetGlobalRootSignature");
+            f_ssi  = (FnIRCompilerSetStageInGenerationMode)dlsym(libh, "IRCompilerSetStageInGenerationMode");
+            f_rc   = (FnIRShaderReflectionCreate)dlsym(libh, "IRShaderReflectionCreate");
+            f_rd   = (FnIRShaderReflectionDestroy)dlsym(libh, "IRShaderReflectionDestroy");
+            f_gr   = (FnIRObjectGetReflection)dlsym(libh, "IRObjectGetReflection");
+            f_cci  = (FnIRShaderReflectionCopyComputeInfo)dlsym(libh, "IRShaderReflectionCopyComputeInfo");
+            f_rci  = (FnIRShaderReflectionReleaseComputeInfo)dlsym(libh, "IRShaderReflectionReleaseComputeInfo");
+            f_grc  = (FnIRShaderReflectionGetResourceCount)dlsym(libh, "IRShaderReflectionGetResourceCount");
+            f_grl  = (FnIRShaderReflectionGetResourceLocations)dlsym(libh, "IRShaderReflectionGetResourceLocations");
         }
     }
     if (!f_cc || !f_oc || !f_cl || !f_mc || !f_gm || !f_gs || !f_gb) return nil;
-    /* IRShaderStage: 1=Vertex, 2=Fragment, 8=Compute */
-    int ir_stage = (stage == 2) ? 8 : (stage == 1 ? 2 : 1);
+    /* IRShaderStage: 1=Vertex, 2=Fragment, 5=Mesh, 6=Amplification, 8=Compute */
+    int ir_stage = (stage == 2) ? 8 : (stage == 1 ? 2 : (stage == 3 ? 5 : (stage == 4 ? 6 : 1)));
     void *comp = f_cc();
     void *dxobj = f_oc((const uint8_t *)bc, len, 0);
     if (!comp || !dxobj) { if (dxobj) f_od(dxobj); if (comp) f_cd(comp); return nil; }
+    if (f_ssi && stage == 0) f_ssi(comp, 0); /* IRStageInCodeGenerationModeUseMetalVertexFetch */
+
+    void *ir_rs = NULL;
+    D12IrRootParam ir_params[32];
+    D12IrDescRange ir_ranges[32];
+    if (rs && rs->num_params > 0 && f_rsc && f_sgrs) {
+        memset(ir_params, 0, sizeof(ir_params));
+        memset(ir_ranges, 0, sizeof(ir_ranges));
+        uint32_t np = rs->num_params > 32 ? 32 : rs->num_params;
+        for (uint32_t i = 0; i < np; i++) {
+            ir_params[i].ParameterType = rs->params[i].param_type;
+            ir_params[i].ShaderVisibility = 0; /* ALL */
+            if (rs->params[i].param_type == 0) {
+                ir_ranges[i].RangeType = rs->params[i].range_type;
+                ir_ranges[i].NumDescriptors = 1;
+                ir_ranges[i].BaseShaderRegister = rs->params[i].shader_reg;
+                ir_ranges[i].RegisterSpace = rs->params[i].reg_space;
+                ir_ranges[i].OffsetInDescriptorsFromTableStart = 0;
+                ir_params[i].DescriptorTable.NumDescriptorRanges = 1;
+                ir_params[i].DescriptorTable.pDescriptorRanges = &ir_ranges[i];
+            } else if (rs->params[i].param_type == 1) {
+                ir_params[i].Constants.ShaderRegister = rs->params[i].shader_reg;
+                ir_params[i].Constants.RegisterSpace = rs->params[i].reg_space;
+                ir_params[i].Constants.Num32BitValues = rs->params[i].num_32bit ? rs->params[i].num_32bit : 1;
+            } else {
+                ir_params[i].Descriptor.ShaderRegister = rs->params[i].shader_reg;
+                ir_params[i].Descriptor.RegisterSpace = rs->params[i].reg_space;
+            }
+        }
+        D12IrVersionedRSDesc rsd;
+        memset(&rsd, 0, sizeof(rsd));
+        rsd.version = 1;
+        rsd.desc_1_0.NumParameters = np;
+        rsd.desc_1_0.pParameters = ir_params;
+        void *rserr = NULL;
+        ir_rs = f_rsc(&rsd, &rserr);
+        if (rserr && f_ed) f_ed(rserr);
+        if (ir_rs) f_sgrs(comp, ir_rs);
+    }
+
     void *err = NULL;
     void *out_obj = f_cl(comp, NULL, dxobj, &err);
+    if (!out_obj && ir_rs && f_sgrs) {
+        /* Fallback to linear top-level argument buffer layout if root sig omitted a shader resource */
+        if (err && f_ed) { f_ed(err); err = NULL; }
+        f_sgrs(comp, NULL);
+        out_obj = f_cl(comp, NULL, dxobj, &err);
+    }
     if (err && f_ed) f_ed(err);
+
     id<MTLFunction> fn = nil;
     if (out_obj) {
+        if (f_rc && f_rd && f_gr) {
+            void *refl = f_rc();
+            if (refl && f_gr(out_obj, ir_stage, refl)) {
+                if (stage == 2 && out_tg && f_cci) {
+                    D12IrVersionedCSInfo csi;
+                    memset(&csi, 0, sizeof(csi));
+                    if (f_cci(refl, 1, &csi)) {
+                        out_tg[0] = csi.tg_size[0];
+                        out_tg[1] = csi.tg_size[1];
+                        out_tg[2] = csi.tg_size[2];
+                        if (f_rci) f_rci(&csi);
+                    }
+                }
+                if (out_layout && f_grc && f_grl) {
+                    memset(out_layout, 0, sizeof(*out_layout));
+                    out_layout->is_ir = 1;
+                    size_t nloc = f_grc(refl);
+                    if (nloc > 0) {
+                        D12IrResourceLocation *tmp = (D12IrResourceLocation *)calloc(nloc, sizeof(D12IrResourceLocation));
+                        if (tmp) {
+                            f_grl(refl, tmp);
+                            uint32_t max_end = 0;
+                            for (size_t i = 0; i < nloc && out_layout->num_locs < 32; i++) {
+                                D12IrLoc *dl = &out_layout->locs[out_layout->num_locs++];
+                                dl->resource_type = tmp[i].resourceType;
+                                dl->space = tmp[i].space;
+                                dl->slot = tmp[i].slot;
+                                dl->top_offset = tmp[i].topLevelOffset;
+                                dl->size_bytes = tmp[i].sizeBytes;
+                                uint32_t end = dl->top_offset + (uint32_t)dl->size_bytes;
+                                if (end > max_end) max_end = end;
+                            }
+                            out_layout->ab_size = (max_end + 15U) & ~15U;
+                            free(tmp);
+                        }
+                    }
+                }
+            }
+            if (refl) f_rd(refl);
+        }
         void *mlb = f_mc();
         if (mlb && f_gm(out_obj, ir_stage, mlb)) {
             size_t sz = f_gs(mlb);
@@ -1414,9 +2030,12 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
                     id<MTLLibrary> lib = [mdev newLibraryWithData:dd error:&merr];
                     if (lib && [[lib functionNames] count] > 0) {
                         fn = [lib newFunctionWithName:[[lib functionNames] objectAtIndex:0]];
+                        if (fn && out_layout) out_layout->is_ir = 1;
                         if (fn && getenv("ELF64_D3D12_TRACE")) {
-                            fprintf(stderr, "[d3d12] Metal Shader Converter OK (stage=%d, metallib=%zuB, fn=%s)\n",
-                                    stage, sz, [[fn name] UTF8String]);
+                            fprintf(stderr, "[d3d12] Metal Shader Converter OK (stage=%d, metallib=%zuB, fn=%s, locs=%u, ab=%uB)\n",
+                                    stage, sz, [[fn name] UTF8String],
+                                    out_layout ? out_layout->num_locs : 0,
+                                    out_layout ? out_layout->ab_size : 0);
                         }
                     }
                 } else {
@@ -1429,16 +2048,23 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
     }
     f_od(dxobj);
     f_cd(comp);
+    if (ir_rs && f_rsd) f_rsd(ir_rs);
     return fn;
 }
 
 /* stage: 0=vertex, 1=pixel, 2=compute */
-static id<MTLFunction> d12_compile_shader(id<MTLDevice> mdev, const void *bc, size_t len, int stage, DxbcTranslated *out_info) {
+static id<MTLFunction> d12_compile_shader(id<MTLDevice> mdev, const void *bc, size_t len, int stage,
+                                          const D12RootSigObj *rs, DxbcTranslated *out_info,
+                                          D12IrStageLayout *out_ir) {
     if (!bc || len < 32) return nil;
     int rc = dxbc_to_msl(bc, len, out_info);
     if (out_info->is_dxil) {
-        id<MTLFunction> ir_fn = d12_try_metal_ir_converter(mdev, bc, len, stage);
-        if (ir_fn) return ir_fn;
+        uint32_t tg[3] = {0, 0, 0};
+        id<MTLFunction> ir_fn = d12_try_metal_ir_converter(mdev, bc, len, stage, rs, out_ir, tg);
+        if (ir_fn) {
+            if (tg[0]) { out_info->cs_threads[0] = tg[0]; out_info->cs_threads[1] = tg[1]; out_info->cs_threads[2] = tg[2]; }
+            return ir_fn;
+        }
     }
     if (rc != 0 || !out_info->msl_source) {
         if (getenv("ELF64_D3D12_TRACE")) fprintf(stderr, "[d3d12] dxbc_to_msl failed rc=%d stage=%d\n", rc, stage);
@@ -1479,8 +2105,8 @@ static void dev12_CreateGraphicsPipelineState(CPU64 *c, void *ud) {
     DxbcTranslated vs_info, ps_info;
     memset(&vs_info, 0, sizeof(vs_info));
     memset(&ps_info, 0, sizeof(ps_info));
-    id<MTLFunction> vs_fn = d12_compile_shader(dev->mtl_dev, vs_bc, vs_sz, 0, &vs_info);
-    id<MTLFunction> ps_fn = d12_compile_shader(dev->mtl_dev, ps_bc, ps_sz, 1, &ps_info);
+    id<MTLFunction> vs_fn = d12_compile_shader(dev->mtl_dev, vs_bc, vs_sz, 0, pso->root_sig, &vs_info, &pso->vs_ir);
+    id<MTLFunction> ps_fn = d12_compile_shader(dev->mtl_dev, ps_bc, ps_sz, 1, pso->root_sig, &ps_info, &pso->ps_ir);
 
     pso->cull_mode = R32(d + 0x1C8);
     pso->front_ccw = (int)R32(d + 0x1CC);
@@ -1604,7 +2230,7 @@ static void dev12_CreateComputePipelineState(CPU64 *c, void *ud) {
         size_t      cs_sz = (size_t)R64(d + 0x10);
         DxbcTranslated cs_info;
         memset(&cs_info, 0, sizeof(cs_info));
-        id<MTLFunction> cs_fn = d12_compile_shader(dev->mtl_dev, cs_bc, cs_sz, 2, &cs_info);
+        id<MTLFunction> cs_fn = d12_compile_shader(dev->mtl_dev, cs_bc, cs_sz, 2, pso->root_sig, &cs_info, &pso->cs_ir);
         if (cs_info.cs_threads[0]) pso->cs_threads[0] = cs_info.cs_threads[0];
         if (cs_info.cs_threads[1]) pso->cs_threads[1] = cs_info.cs_threads[1];
         if (cs_info.cs_threads[2]) pso->cs_threads[2] = cs_info.cs_threads[2];
@@ -1672,6 +2298,20 @@ static void dev12_CheckFeatureSupport(CPU64 *c, void *ud) {
             break;
         case 12: /* D3D12_FEATURE_ROOT_SIGNATURE */
             if (sz >= 4) W32(data, 0x2); /* D3D_ROOT_SIGNATURE_VERSION_1_1 */
+            break;
+        case 27: { /* D3D12_FEATURE_D3D12_OPTIONS5 (RaytracingTier) */
+            D12DeviceObj *dev = (D12DeviceObj *)(uintptr_t)c->rcx;
+            memset((void *)(uintptr_t)data, 0, sz);
+            if (sz >= 12) {
+                W32(data + 4, 2); /* RenderPassesTier = TIER_2 */
+                uint32_t rt_tier = (dev && dev->mtl_dev && [dev->mtl_dev supportsRaytracing]) ? 11U : 0U; /* TIER_1_1 */
+                W32(data + 8, rt_tier);
+            }
+            break;
+        }
+        case 32: /* D3D12_FEATURE_D3D12_OPTIONS7 (MeshShaderTier) */
+            memset((void *)(uintptr_t)data, 0, sz);
+            if (sz >= 4) W32(data + 0, 10U); /* D3D12_MESH_SHADER_TIER_1 */
             break;
         default:
             memset((void *)(uintptr_t)data, 0, sz);
@@ -1885,6 +2525,269 @@ static void dev12_GetAdapterLuid(CPU64 *c, void *ud) {
     c->rax = ret;
 }
 
+/* ---- ID3D12Device2::CreatePipelineState (Mesh Shader / Stream Desc) ---- */
+static void dev12_CreatePipelineState(CPU64 *c, void *ud) {
+    (void)ud;
+    D12DeviceObj *dev = (D12DeviceObj *)(uintptr_t)c->rcx;
+    uint64_t sdesc_va = c->rdx, pp_pso = c->r9;
+    if (!dev || !sdesc_va || !pp_pso) { c->rax = D12_E_INVALIDARG; return; }
+    size_t total = (size_t)R64(sdesc_va + 0);
+    uint64_t ptr = R64(sdesc_va + 8);
+    D12PsoObj *pso = (D12PsoObj *)calloc(1, sizeof(D12PsoObj));
+    pso->base.lpVtbl = g_vt_d12_pso; pso->base.kind = D12_COM_PSO; pso->base.refcount = 1;
+    pso->dev = dev;
+    pso->ms_threads[0] = 32; pso->ms_threads[1] = 1; pso->ms_threads[2] = 1;
+    pso->as_threads[0] = 1;  pso->as_threads[1] = 1; pso->as_threads[2] = 1;
+
+    const void *as_bc = NULL, *ms_bc = NULL, *ps_bc = NULL, *cs_bc = NULL;
+    size_t as_sz = 0, ms_sz = 0, ps_sz = 0, cs_sz = 0;
+    pso->num_rts = 1;
+    pso->rtv_fmt[0] = MTLPixelFormatRGBA8Unorm;
+
+    size_t off = 0;
+    while (ptr && off + 8 <= total) {
+        uint32_t stype = R32(ptr + off);
+        off += 8; /* aligned to pointer size */
+        switch (stype) {
+            case 0: /* ROOT_SIGNATURE (8B) */
+                if (off + 8 <= total) pso->root_sig = (D12RootSigObj *)(uintptr_t)R64(ptr + off);
+                off += 8;
+                break;
+            case 1: case 3: case 4: case 5: /* VS/DS/HS/GS (16B) */
+                off += 16;
+                break;
+            case 2: /* PS (16B) */
+                if (off + 16 <= total) { ps_bc = (const void *)(uintptr_t)R64(ptr + off); ps_sz = (size_t)R64(ptr + off + 8); }
+                off += 16;
+                break;
+            case 6: /* CS (16B) */
+                if (off + 16 <= total) { cs_bc = (const void *)(uintptr_t)R64(ptr + off); cs_sz = (size_t)R64(ptr + off + 8); }
+                off += 16;
+                break;
+            case 24: /* AS (16B) */
+                if (off + 16 <= total) { as_bc = (const void *)(uintptr_t)R64(ptr + off); as_sz = (size_t)R64(ptr + off + 8); }
+                off += 16;
+                break;
+            case 25: /* MS (16B) */
+                if (off + 16 <= total) { ms_bc = (const void *)(uintptr_t)R64(ptr + off); ms_sz = (size_t)R64(ptr + off + 8); }
+                off += 16;
+                break;
+            case 16: { /* RENDER_TARGET_FORMATS (36B -> align 8 = 40B) */
+                if (off + 36 <= total) {
+                    uint32_t nrt = R32(ptr + off + 32);
+                    if (nrt == 0) nrt = 1;
+                    if (nrt > 8) nrt = 8;
+                    pso->num_rts = nrt;
+                    for (uint32_t k = 0; k < nrt; k++) pso->rtv_fmt[k] = d12_dxgi_to_mtl_fmt(R32(ptr + off + k * 4));
+                }
+                off += 40;
+                break;
+            }
+            case 17: /* DEPTH_STENCIL_FORMAT (4B -> align 8 = 8B) */
+                if (off + 4 <= total) pso->dsv_fmt = d12_dxgi_to_mtl_fmt(R32(ptr + off));
+                off += 8;
+                break;
+            default:
+                off = total; /* stop cleanly on unknown stream subobject */
+                break;
+        }
+    }
+
+    if (ms_bc && ms_sz >= 32) {
+        pso->is_mesh_pso = 1;
+        id<MTLFunction> as_fn = as_bc ? d12_try_metal_ir_converter(dev->mtl_dev, as_bc, as_sz, 4, pso->root_sig, NULL, NULL) : nil;
+        id<MTLFunction> ms_fn = d12_try_metal_ir_converter(dev->mtl_dev, ms_bc, ms_sz, 3, pso->root_sig, &pso->vs_ir, NULL);
+        DxbcTranslated ps_info; memset(&ps_info, 0, sizeof(ps_info));
+        id<MTLFunction> ps_fn = ps_bc ? d12_compile_shader(dev->mtl_dev, ps_bc, ps_sz, 1, pso->root_sig, &ps_info, &pso->ps_ir) : nil;
+        if (ms_fn) {
+            MTLMeshRenderPipelineDescriptor *mpd = [[MTLMeshRenderPipelineDescriptor alloc] init];
+            mpd.objectFunction = as_fn;
+            mpd.meshFunction = ms_fn;
+            mpd.fragmentFunction = ps_fn;
+            for (uint32_t k = 0; k < pso->num_rts; k++) mpd.colorAttachments[k].pixelFormat = pso->rtv_fmt[k];
+            if (pso->dsv_fmt) mpd.depthAttachmentPixelFormat = pso->dsv_fmt;
+            NSError *err = nil;
+            pso->mtl_pso = [dev->mtl_dev newRenderPipelineStateWithMeshDescriptor:mpd options:MTLPipelineOptionNone reflection:nil error:&err];
+            D12_RELEASE(mpd);
+        }
+        free(ps_info.msl_source);
+    } else if (cs_bc && cs_sz >= 32) {
+        DxbcTranslated cs_info; memset(&cs_info, 0, sizeof(cs_info));
+        id<MTLFunction> cs_fn = d12_compile_shader(dev->mtl_dev, cs_bc, cs_sz, 2, pso->root_sig, &cs_info, &pso->cs_ir);
+        if (cs_info.cs_threads[0]) {
+            pso->cs_threads[0] = cs_info.cs_threads[0];
+            pso->cs_threads[1] = cs_info.cs_threads[1];
+            pso->cs_threads[2] = cs_info.cs_threads[2];
+        }
+        if (cs_fn) {
+            NSError *err = nil;
+            pso->mtl_cpso = [dev->mtl_dev newComputePipelineStateWithFunction:cs_fn error:&err];
+        }
+        free(cs_info.msl_source);
+    }
+    W64(pp_pso, (uint64_t)(uintptr_t)pso);
+    c->rax = D12_S_OK;
+}
+
+/* ---- ID3D12StateObject & ID3D12StateObjectProperties (DXR) ---- */
+static void d12_utf16_to_ascii(uint64_t wptr, char *out, size_t cap) {
+    size_t i = 0;
+    if (wptr && cap > 1) {
+        while (i + 1 < cap) {
+            uint16_t ch = R16(wptr + i * 2);
+            if (!ch) break;
+            out[i++] = (ch < 128) ? (char)ch : '?';
+        }
+    }
+    if (cap) out[i] = '\0';
+}
+
+static uint8_t *d12_stateobj_find_or_add_export(D12StateObj *so, const char *name) {
+    if (!so || !name || !name[0]) return NULL;
+    for (uint32_t i = 0; i < so->num_exports; i++) {
+        if (strcmp(so->exports[i].name, name) == 0) return so->exports[i].ident;
+    }
+    if (so->num_exports >= 32) return so->exports[0].ident;
+    D12ShaderIdEntry *e = &so->exports[so->num_exports];
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    memset(e->ident, 0, sizeof(e->ident));
+    uint32_t tag = 0x52544944U; /* 'RTID' */
+    uint32_t idx = so->num_exports + 1;
+    memcpy(e->ident + 0, &tag, 4);
+    memcpy(e->ident + 4, &idx, 4);
+    strncpy((char *)(e->ident + 8), name, 23);
+    so->num_exports++;
+    return e->ident;
+}
+
+static void stateobj_QueryInterface(CPU64 *c, void *ud) {
+    (void)ud;
+    D12StateObj *so = (D12StateObj *)(uintptr_t)c->rcx;
+    uint64_t riid = c->rdx, ppv = c->r8;
+    if (!so || !ppv) { c->rax = D12_E_INVALIDARG; return; }
+    /* IID_ID3D12StateObjectProperties: de5fa827-9bf9-4f26-89ff-d7f56fde3860 */
+    if (riid && R32(riid) == 0xde5fa827U) {
+        D12StateObj *props = (D12StateObj *)calloc(1, sizeof(D12StateObj));
+        props->base.lpVtbl = g_vt_d12_soprops;
+        props->base.kind = D12_COM_STATEOBJ;
+        props->base.refcount = 1;
+        props->dev = so->dev;
+        props->type = so->type;
+        props->stack_size = so->stack_size;
+        props->num_exports = so->num_exports;
+        memcpy(props->exports, so->exports, sizeof(props->exports));
+        props->raygen_cpso = so->raygen_cpso ? D12_RETAIN(so->raygen_cpso) : nil;
+        props->rg_ir = so->rg_ir;
+        W64(ppv, (uint64_t)(uintptr_t)props);
+        c->rax = D12_S_OK;
+        return;
+    }
+    so->base.refcount++;
+    W64(ppv, (uint64_t)(uintptr_t)so);
+    c->rax = D12_S_OK;
+}
+
+static void soprops_GetShaderIdentifier(CPU64 *c, void *ud) {
+    (void)ud;
+    D12StateObj *so = (D12StateObj *)(uintptr_t)c->rcx;
+    char name[64];
+    d12_utf16_to_ascii(c->rdx, name, sizeof(name));
+    uint8_t *id = d12_stateobj_find_or_add_export(so, name);
+    c->rax = (uint64_t)(uintptr_t)id;
+}
+static void soprops_GetShaderStackSize(CPU64 *c, void *ud)   { (void)ud; (void)c; c->rax = 256; }
+static void soprops_GetPipelineStackSize(CPU64 *c, void *ud) {
+    (void)ud;
+    D12StateObj *so = (D12StateObj *)(uintptr_t)c->rcx;
+    c->rax = so ? so->stack_size : 1024;
+}
+static void soprops_SetPipelineStackSize(CPU64 *c, void *ud) {
+    (void)ud;
+    D12StateObj *so = (D12StateObj *)(uintptr_t)c->rcx;
+    if (so) so->stack_size = c->rdx;
+}
+
+static void dev12_CreateStateObject(CPU64 *c, void *ud) {
+    (void)ud;
+    D12DeviceObj *dev = (D12DeviceObj *)(uintptr_t)c->rcx;
+    uint64_t desc_va = c->rdx, pp_so = c->r9;
+    if (!dev || !desc_va || !pp_so) { c->rax = D12_E_INVALIDARG; return; }
+    D12StateObj *so = (D12StateObj *)calloc(1, sizeof(D12StateObj));
+    so->base.lpVtbl = g_vt_d12_stateobj; so->base.kind = D12_COM_STATEOBJ; so->base.refcount = 1;
+    so->dev = dev;
+    so->type = R32(desc_va + 0);
+    so->stack_size = 1024;
+    uint32_t nsub = R32(desc_va + 4);
+    uint64_t subs = R64(desc_va + 8);
+    for (uint32_t i = 0; i < nsub && subs; i++) {
+        uint64_t se = subs + (uint64_t)i * 16ULL;
+        uint32_t stype = R32(se + 0);
+        uint64_t sptr  = R64(se + 8);
+        if (!sptr) continue;
+        if (stype == 5 /* DXIL_LIBRARY */) {
+            uint32_t nexp = R32(sptr + 16);
+            uint64_t exps = R64(sptr + 24);
+            for (uint32_t k = 0; k < nexp && exps; k++) {
+                char nm[64];
+                d12_utf16_to_ascii(R64(exps + (uint64_t)k * 24ULL), nm, sizeof(nm));
+                d12_stateobj_find_or_add_export(so, nm);
+            }
+        } else if (stype == 11 /* HIT_GROUP */) {
+            char nm[64];
+            d12_utf16_to_ascii(R64(sptr + 0), nm, sizeof(nm));
+            d12_stateobj_find_or_add_export(so, nm);
+        }
+    }
+    W64(pp_so, (uint64_t)(uintptr_t)so);
+    c->rax = D12_S_OK;
+}
+
+static void dev12_GetRTASPrebuildInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    D12DeviceObj *dev = (D12DeviceObj *)(uintptr_t)c->rcx;
+    uint64_t in_va = c->rdx, out_va = c->r8;
+    if (!dev || !in_va || !out_va) return;
+    uint32_t type = R32(in_va + 0); /* 0=TLAS, 1=BLAS */
+    uint32_t num_descs = R32(in_va + 8);
+    uint32_t layout = R32(in_va + 12);
+    uint64_t p_descs = R64(in_va + 16);
+    uint64_t res_sz = 65536, scratch_sz = 65536, update_sz = 16384;
+    if ([dev->mtl_dev supportsRaytracing]) {
+        if (type == 1 /* BLAS */) {
+            MTLAccelerationStructureTriangleGeometryDescriptor *gd = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+            uint32_t tris = 1;
+            if (num_descs > 0 && p_descs) {
+                uint64_t g0 = (layout == 1) ? R64(p_descs) : p_descs;
+                if (g0 && R32(g0 + 0) == 0) {
+                    uint32_t ic = R32(g0 + 24), vc = R32(g0 + 28);
+                    tris = ic ? (ic / 3) : (vc / 3);
+                    if (tris == 0) tris = 1;
+                }
+            }
+            gd.triangleCount = tris;
+            MTLPrimitiveAccelerationStructureDescriptor *ad = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+            ad.geometryDescriptors = @[ gd ];
+            MTLAccelerationStructureSizes sz = [dev->mtl_dev accelerationStructureSizesWithDescriptor:ad];
+            res_sz     = (sz.accelerationStructureSize + 255ULL) & ~255ULL;
+            scratch_sz = (sz.buildScratchBufferSize + 255ULL) & ~255ULL;
+            update_sz  = (sz.refitScratchBufferSize + 255ULL) & ~255ULL;
+        } else {
+            MTLInstanceAccelerationStructureDescriptor *ad = [MTLInstanceAccelerationStructureDescriptor descriptor];
+            ad.instanceCount = num_descs ? num_descs : 1;
+            MTLAccelerationStructureSizes sz = [dev->mtl_dev accelerationStructureSizesWithDescriptor:ad];
+            res_sz     = (sz.accelerationStructureSize + 255ULL) & ~255ULL;
+            scratch_sz = (sz.buildScratchBufferSize + 255ULL) & ~255ULL;
+            update_sz  = (sz.refitScratchBufferSize + 255ULL) & ~255ULL;
+        }
+    }
+    if (res_sz < 256) res_sz = 256;
+    if (scratch_sz < 256) scratch_sz = 256;
+    if (update_sz < 256) update_sz = 256;
+    W64(out_va + 0, res_sz);
+    W64(out_va + 8, scratch_sz);
+    W64(out_va + 16, update_sz);
+}
+
 /* ---- D3D12 IDXGISwapChain3 ---- */
 static void d12_sc_Present(CPU64 *c, void *ud) {
     (void)ud;
@@ -1967,7 +2870,15 @@ static void init_d3d12_vtables(void) {
     INIT_VT(g_vt_d12_blob, t_ok);
     INIT_VT(g_vt_d12_debug, t_void);
     INIT_VT(g_vt_d12_sc3, t_ok);
+    INIT_VT(g_vt_d12_stateobj, t_ok);
+    INIT_VT(g_vt_d12_soprops, t_ok);
     #undef INIT_VT
+
+    g_vt_d12_stateobj[0] = rt_alloc_dynamic_thunk("ID3D12StateObject::QueryInterface", stateobj_QueryInterface, NULL);
+    g_vt_d12_soprops[3]  = rt_alloc_dynamic_thunk("ID3D12StateObjectProperties::GetShaderIdentifier", soprops_GetShaderIdentifier, NULL);
+    g_vt_d12_soprops[4]  = rt_alloc_dynamic_thunk("ID3D12StateObjectProperties::GetShaderStackSize", soprops_GetShaderStackSize, NULL);
+    g_vt_d12_soprops[5]  = rt_alloc_dynamic_thunk("ID3D12StateObjectProperties::GetPipelineStackSize", soprops_GetPipelineStackSize, NULL);
+    g_vt_d12_soprops[6]  = rt_alloc_dynamic_thunk("ID3D12StateObjectProperties::SetPipelineStackSize", soprops_SetPipelineStackSize, NULL);
 
     /* ID3DBlob */
     g_vt_d12_blob[3] = rt_alloc_dynamic_thunk("ID3DBlob::GetBufferPointer", blob_GetBufferPointer, NULL);
@@ -1996,6 +2907,9 @@ static void init_d3d12_vtables(void) {
     g_vt_d12_dev[36] = rt_alloc_dynamic_thunk("ID3D12Device::CreateFence", dev12_CreateFence, NULL);
     g_vt_d12_dev[38] = rt_alloc_dynamic_thunk("ID3D12Device::GetCopyableFootprints", dev12_GetCopyableFootprints, NULL);
     g_vt_d12_dev[43] = rt_alloc_dynamic_thunk("ID3D12Device::GetAdapterLuid", dev12_GetAdapterLuid, NULL);
+    g_vt_d12_dev[47] = rt_alloc_dynamic_thunk("ID3D12Device2::CreatePipelineState", dev12_CreatePipelineState, NULL);
+    g_vt_d12_dev[62] = rt_alloc_dynamic_thunk("ID3D12Device5::CreateStateObject", dev12_CreateStateObject, NULL);
+    g_vt_d12_dev[63] = rt_alloc_dynamic_thunk("ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo", dev12_GetRTASPrebuildInfo, NULL);
 
     /* ID3D12CommandQueue */
     g_vt_d12_queue[10] = rt_alloc_dynamic_thunk("ID3D12CommandQueue::ExecuteCommandLists", queue_ExecuteCommandLists, NULL);
@@ -2052,6 +2966,10 @@ static void init_d3d12_vtables(void) {
     g_vt_d12_cmdlist[46] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::OMSetRenderTargets", cl_OMSetRenderTargets, NULL);
     g_vt_d12_cmdlist[47] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::ClearDepthStencilView", cl_ClearDepthStencilView, NULL);
     g_vt_d12_cmdlist[48] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::ClearRenderTargetView", cl_ClearRenderTargetView, NULL);
+    g_vt_d12_cmdlist[72] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList4::BuildRaytracingAccelerationStructure", cl_BuildRaytracingAccelerationStructure, NULL);
+    g_vt_d12_cmdlist[75] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList4::SetPipelineState1", cl_SetPipelineState1, NULL);
+    g_vt_d12_cmdlist[76] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList4::DispatchRays", cl_DispatchRays, NULL);
+    g_vt_d12_cmdlist[79] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList6::DispatchMesh", cl_DispatchMesh, NULL);
 
     /* IDXGISwapChain3 for D3D12 */
     g_vt_d12_sc3[8]  = rt_alloc_dynamic_thunk("D3D12SwapChain::Present", d12_sc_Present, NULL);

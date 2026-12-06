@@ -211,6 +211,87 @@ static void build_dxbc_compute(DxbcBlob *out) {
 
 typedef struct { float x, y, z, w; float r, g, b, a; } Vertex;
 
+static __attribute__((noinline)) int test_dxr_mesh(
+    ComObj *dev, ComObj *queue, ComObj *alloc, ComObj *cl, ComObj *fence, ComObj *vb_res,
+    const GUID *iid, uint32_t *out_rt, uint32_t *out_mesh) {
+    typedef HRESULT (*FnCheckFeat)(void *, uint32_t, void *, uint32_t);
+    typedef HRESULT (*FnCreateRes)(void *, const D3D12_HEAP_PROPERTIES *, uint32_t, const D3D12_RESOURCE_DESC *, uint32_t, const void *, const GUID *, void **);
+    typedef uint64_t (*FnGetVA)(void *);
+    typedef void (*FnGetPrebuild)(void *, const void *, void *);
+    typedef HRESULT (*FnCreateSO)(void *, const void *, const GUID *, void **);
+    typedef HRESULT (*FnQI)(void *, const GUID *, void **);
+    typedef void *(*FnGetId)(void *, const uint16_t *);
+    typedef HRESULT (*FnResetCL)(void *, void *, void *);
+    typedef HRESULT (*FnClose)(void *);
+    typedef void (*FnExec)(void *, uint32_t, void **);
+    typedef HRESULT (*FnSignal)(void *, void *, uint64_t);
+    typedef uint64_t (*FnCompleted)(void *);
+    typedef void (*FnBuildRTAS)(void *, const void *, uint32_t, const void *);
+    typedef void (*FnSetPSO1)(void *, void *);
+    typedef void (*FnDispatchRays)(void *, const void *);
+    typedef void (*FnDispatchMesh)(void *, uint32_t, uint32_t, uint32_t);
+
+    uint32_t opt5[4] = {0}, opt7[2] = {0};
+    ((FnCheckFeat)dev->vtbl[13])(dev, 27 /* OPTIONS5 */, opt5, sizeof(opt5));
+    ((FnCheckFeat)dev->vtbl[13])(dev, 32 /* OPTIONS7 */, opt7, sizeof(opt7));
+    *out_rt = opt5[2]; *out_mesh = opt7[0];
+    int dxr_ok = (opt5[2] >= 10 && opt7[0] >= 10);
+
+    uint8_t geom[56]; memset(geom, 0, sizeof(geom));
+    w32(geom + 0, 0); w32(geom + 20, 6); w32(geom + 28, 3);
+    w64(geom + 40, ((FnGetVA)vb_res->vtbl[11])(vb_res));
+    w64(geom + 48, sizeof(Vertex));
+    uint8_t rtas_in[32]; memset(rtas_in, 0, sizeof(rtas_in));
+    w32(rtas_in + 0, 1); w32(rtas_in + 8, 1); w64(rtas_in + 16, (uint64_t)(size_t)geom);
+    uint64_t prebuild[3] = {0, 0, 0};
+    ((FnGetPrebuild)dev->vtbl[63])(dev, rtas_in, prebuild);
+    if (prebuild[0] < 256 || prebuild[1] < 256) dxr_ok = 0;
+
+    uint16_t hg_name[] = { 'H','i','t','G','r','p', 0 };
+    uint64_t hg_desc[4] = { (uint64_t)(size_t)hg_name, 0, 0, 0 };
+    uint64_t subobj[2] = { 11 /* HIT_GROUP */, (uint64_t)(size_t)hg_desc };
+    uint64_t so_desc[2] = { 3ULL | (1ULL << 32), (uint64_t)(size_t)subobj };
+    ComObj *so = NULL, *soprops = NULL;
+    if (((FnCreateSO)dev->vtbl[62])(dev, so_desc, iid, (void **)&so) != 0 || !so) dxr_ok = 0;
+    GUID iid_props; memset(&iid_props, 0, sizeof(iid_props));
+    w32((uint8_t *)&iid_props, 0xde5fa827U);
+    if (!so || ((FnQI)so->vtbl[0])(so, &iid_props, (void **)&soprops) != 0 || !soprops) dxr_ok = 0;
+    if (soprops) {
+        const uint8_t *sid = (const uint8_t *)((FnGetId)soprops->vtbl[3])(soprops, hg_name);
+        if (!sid || sid[0] != 'D' || sid[1] != 'I' || sid[2] != 'T' || sid[3] != 'R') dxr_ok = 0;
+    }
+
+    D3D12_HEAP_PROPERTIES hp_def = { 1, 0, 0, 1, 1 };
+    ComObj *blas_res = NULL, *scratch_res = NULL;
+    D3D12_RESOURCE_DESC as_desc; memset(&as_desc, 0, sizeof(as_desc));
+    as_desc.Dimension = 1; as_desc.Width = prebuild[0]; as_desc.Height = 1;
+    as_desc.DepthOrArraySize = 1; as_desc.MipLevels = 1; as_desc.SampleCount = 1; as_desc.Layout = 1; as_desc.Flags = 4;
+    ((FnCreateRes)dev->vtbl[27])(dev, &hp_def, 0, &as_desc, 0, NULL, iid, (void **)&blas_res);
+    as_desc.Width = prebuild[1];
+    ((FnCreateRes)dev->vtbl[27])(dev, &hp_def, 0, &as_desc, 0, NULL, iid, (void **)&scratch_res);
+    if (blas_res && scratch_res) {
+        uint8_t build_desc[56]; memset(build_desc, 0, sizeof(build_desc));
+        w64(build_desc + 0, ((FnGetVA)blas_res->vtbl[11])(blas_res));
+        for (size_t i = 0; i < 32; i++) build_desc[8 + i] = rtas_in[i];
+        w64(build_desc + 48, ((FnGetVA)scratch_res->vtbl[11])(scratch_res));
+        uint8_t rays_desc[104]; memset(rays_desc, 0, sizeof(rays_desc));
+        w32(rays_desc + 88, 8); w32(rays_desc + 92, 8); w32(rays_desc + 96, 1);
+        ((FnResetCL)cl->vtbl[10])(cl, alloc, NULL);
+        ((FnBuildRTAS)cl->vtbl[72])(cl, build_desc, 0, NULL);
+        ((FnSetPSO1)cl->vtbl[75])(cl, so);
+        ((FnDispatchRays)cl->vtbl[76])(cl, rays_desc);
+        ((FnDispatchMesh)cl->vtbl[79])(cl, 1, 1, 1);
+        ((FnClose)cl->vtbl[9])(cl);
+        void *lists[1] = { cl };
+        ((FnExec)queue->vtbl[10])(queue, 1, lists);
+        ((FnSignal)queue->vtbl[14])(queue, fence, 3);
+        if (((FnCompleted)fence->vtbl[8])(fence) < 3) dxr_ok = 0;
+    } else {
+        dxr_ok = 0;
+    }
+    return dxr_ok;
+}
+
 int main(void) {
     GUID iid; memset(&iid, 0, sizeof(iid));
     ComObj *fac = NULL, *adapter = NULL, *dev = NULL;
@@ -457,9 +538,13 @@ int main(void) {
         if (uav_ptr[i] != i * 3u + 7u) cs_ok = 0;
     }
 
-    printf("D3D12_SMOKE64 %s gpu='%s' uma=%u sm=0x%x sc=%u->%u clear=(%u,%u,%u) tri=(%u,%u,%u) cs=(%u,%u,%u)\n",
-           (clear_ok && tri_ok && cs_ok) ? "PASS" : "FAIL", gpu, arch[2], sm, bb0, bb1,
-           c_px[0], c_px[1], c_px[2], t_px[0], t_px[1], t_px[2], uav_ptr[0], uav_ptr[5], uav_ptr[15]);
-    ExitProcess((clear_ok && tri_ok && cs_ok) ? 0 : 23);
+    uint32_t rt_tier = 0, mesh_tier = 0;
+    int dxr_ok = test_dxr_mesh(dev, queue, alloc, cl, fence, vb_res, &iid, &rt_tier, &mesh_tier);
+
+    printf("D3D12_SMOKE64 %s gpu='%s' uma=%u sm=0x%x sc=%u->%u clear=(%u,%u,%u) tri=(%u,%u,%u) cs=(%u,%u,%u) dxr=%u mesh=%u\n",
+           (clear_ok && tri_ok && cs_ok && dxr_ok) ? "PASS" : "FAIL", gpu, arch[2], sm, bb0, bb1,
+           c_px[0], c_px[1], c_px[2], t_px[0], t_px[1], t_px[2], uav_ptr[0], uav_ptr[5], uav_ptr[15],
+           rt_tier, mesh_tier);
+    ExitProcess((clear_ok && tri_ok && cs_ok && dxr_ok) ? 0 : 23);
     return 0;
 }
