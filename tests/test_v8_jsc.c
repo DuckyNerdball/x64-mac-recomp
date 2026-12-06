@@ -614,6 +614,72 @@ int main(void) {
         free(dt.msl_source);
     }
 
+    /* DirectInput8 + event-driven WASAPI (SetEventHandle + IAudioClock) + XAudio2.9 multi-voice test */
+    {
+        #define call_vt(fn, a0, a1, a2, a3, a4) (g_cpu.rax = rt_invoke_win64(&g_cpu, (fn), (a0), (a1), (a2), (a3), (a4), 0))
+        uint64_t di8 = 0, kb = 0, pad = 0;
+        uint8_t iid_di8w[16] = { 0x31, 0x80, 0x79, 0xBF };
+        call_shim("DirectInput8Create", 0, 0x0800, (uint64_t)(uintptr_t)iid_di8w, (uint64_t)(uintptr_t)&di8, 0);
+        assert(g_cpu.rax == 0 && di8 != 0);
+        uint64_t vt = R64(di8);
+        uint8_t g_kb[16] = { 0x61, 0x2B, 0x1D, 0x6F };
+        uint8_t g_pad[16] = { 0x00, 0x00, 0x00, 0xD1 };
+        call_vt(R64(vt + 3 * 8), di8, (uint64_t)(uintptr_t)g_kb, (uint64_t)(uintptr_t)&kb, 0, 0);
+        assert(g_cpu.rax == 0 && kb != 0);
+        call_vt(R64(vt + 3 * 8), di8, (uint64_t)(uintptr_t)g_pad, (uint64_t)(uintptr_t)&pad, 0, 0);
+        assert(g_cpu.rax == 0 && pad != 0);
+        uint64_t dvt = R64(pad);
+        call_vt(R64(dvt + 7 * 8), pad, 0, 0, 0, 0); /* Acquire */
+        assert(g_cpu.rax == 0);
+        call_vt(R64(dvt + 25 * 8), pad, 0, 0, 0, 0); /* Poll */
+        assert(g_cpu.rax == 0);
+        uint8_t jst[80]; memset(jst, 0, sizeof(jst));
+        call_vt(R64(dvt + 9 * 8), pad, sizeof(jst), (uint64_t)(uintptr_t)jst, 0, 0); /* GetDeviceState */
+        assert(g_cpu.rax == 0 && R32((uint64_t)(uintptr_t)jst) == 32768U);
+
+        /* Event-driven WASAPI: CoCreateInstance(MMDeviceEnumerator) -> IAudioClient -> SetEventHandle + IAudioClock */
+        uint8_t clsid_mm[16] = { 0x95,0x03,0xDE,0xBC, 0x2F,0xE5,0x7C,0x46, 0x8E,0x3D,0xC4,0x57,0x92,0x91,0x69,0x2E };
+        uint8_t iid_ac[16]   = { 0x4C,0xAD,0xB9,0x1C, 0xFA,0xDB,0x32,0x4C, 0xB1,0x78,0xC2,0xF5,0x68,0xA7,0x03,0xB2 };
+        uint8_t iid_clk[16]  = { 0x4F,0x31,0x63,0xCD, 0xBA,0x3F,0x1B,0x4A, 0x81,0x2C,0xEF,0x96,0x35,0x87,0x28,0xE7 };
+        uint64_t mme = 0, mmdev = 0, ac = 0, clk = 0;
+        call_shim("CoCreateInstance", (uint64_t)(uintptr_t)clsid_mm, 0, 1, 0, (uint64_t)(uintptr_t)&mme);
+        assert(g_cpu.rax == 0 && mme != 0);
+        call_vt(R64(R64(mme) + 4 * 8), mme, 0, 0, (uint64_t)(uintptr_t)&mmdev, 0);
+        assert(g_cpu.rax == 0 && mmdev != 0);
+        call_vt(R64(R64(mmdev) + 3 * 8), mmdev, (uint64_t)(uintptr_t)iid_ac, 1, 0, (uint64_t)(uintptr_t)&ac);
+        assert(g_cpu.rax == 0 && ac != 0);
+        uint64_t ac_vt = R64(ac);
+        call_vt(R64(ac_vt + 3 * 8), ac, 0, 0x40000, 100000, 0); /* Initialize */
+        assert(g_cpu.rax == 0);
+        uint64_t lat = 0;
+        call_vt(R64(ac_vt + 5 * 8), ac, (uint64_t)(uintptr_t)&lat, 0, 0, 0); /* GetStreamLatency */
+        assert(g_cpu.rax == 0 && lat == 100000ULL);
+        call_shim("CreateEventW", 0, 0, 0, 0, 0);
+        uint64_t hev = g_cpu.rax;
+        assert(hev != 0);
+        call_vt(R64(ac_vt + 13 * 8), ac, hev, 0, 0, 0); /* SetEventHandle */
+        assert(g_cpu.rax == 0);
+        call_vt(R64(ac_vt + 10 * 8), ac, 0, 0, 0, 0); /* Start */
+        assert(g_cpu.rax == 0);
+        call_shim("WaitForSingleObject", hev, 500, 0, 0, 0);
+        assert(g_cpu.rax == 0); /* Event signaled by WASAPI! */
+        call_vt(R64(ac_vt + 11 * 8), ac, 0, 0, 0, 0); /* Stop */
+        call_vt(R64(ac_vt + 14 * 8), ac, (uint64_t)(uintptr_t)iid_clk, (uint64_t)(uintptr_t)&clk, 0, 0);
+        assert(g_cpu.rax == 0 && clk != 0);
+        uint64_t freq = 0;
+        call_vt(R64(R64(clk) + 3 * 8), clk, (uint64_t)(uintptr_t)&freq, 0, 0, 0);
+        assert(g_cpu.rax == 0 && freq == 48000ULL);
+        call_shim("CloseHandle", hev, 0, 0, 0, 0);
+
+        /* XAudio2.9 alias + CreateSubmixVoice */
+        uint64_t xa9 = 0, sub = 0;
+        call_shim("xaudio2_9.dll!#1", (uint64_t)(uintptr_t)&xa9, 0, 1, 0, 0);
+        assert(g_cpu.rax == 0 && xa9 != 0);
+        call_vt(R64(R64(xa9) + 6 * 8), xa9, (uint64_t)(uintptr_t)&sub, 2, 48000, 0);
+        assert(g_cpu.rax == 0 && sub != 0);
+        #undef call_vt
+    }
+
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");
     return 0;
 }

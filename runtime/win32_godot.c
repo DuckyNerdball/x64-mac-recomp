@@ -836,7 +836,8 @@ static void w_XInputSetState(CPU64 *c, void *ud) {
     SDL_GameController *gc = xinput_get_pad((uint32_t)c->rcx);
     if (!gc || !c->rdx) { c->rax = 1167; return; }
     uint16_t lo = R16(c->rdx), hi = R16(c->rdx + 2);
-    SDL_GameControllerRumble(gc, lo, hi, 250);
+    Uint32 dur = (lo == 0 && hi == 0) ? 0U : 60000U;
+    SDL_GameControllerRumble(gc, lo, hi, dur);
     c->rax = 0;
 }
 
@@ -847,7 +848,242 @@ static void w_XInputGetCapabilities(CPU64 *c, void *ud) {
     memset((void *)(uintptr_t)c->r8, 0, 20);
     W8(c->r8 + 0, 1); /* XINPUT_DEVTYPE_GAMEPAD */
     W8(c->r8 + 1, 1); /* XINPUT_DEVSUBTYPE_GAMEPAD */
+    W16(c->r8 + 2, 0x0004); /* XINPUT_CAPS_FFB_SUPPORTED */
     W16(c->r8 + 4, 0xFFFF);
+    W16(c->r8 + 16, 0xFFFF); /* Vibration.wLeftMotorSpeed */
+    W16(c->r8 + 18, 0xFFFF); /* Vibration.wRightMotorSpeed */
+    c->rax = 0;
+}
+
+static void w_XInputGetBatteryInformation(CPU64 *c, void *ud) {
+    (void)ud;
+    SDL_GameController *gc = xinput_get_pad((uint32_t)c->rcx);
+    if (!gc || !c->r8) { c->rax = 1167; return; }
+    W8(c->r8 + 0, 1); /* BATTERY_TYPE_WIRED */
+    W8(c->r8 + 1, 3); /* BATTERY_LEVEL_FULL */
+    c->rax = 0;
+}
+
+/* ---- DirectInput 8 (dinput8.dll) COM -> SDL2 Keyboard / Mouse / Gamepad ---- */
+typedef struct {
+    const uint64_t *lpVtbl;
+    int             is_wide;
+    int32_t         refcount;
+} DI8Obj;
+
+typedef struct {
+    const uint64_t *lpVtbl;
+    int             kind; /* 0=gamepad, 1=keyboard, 2=mouse */
+    int             pad_idx;
+    int             acquired;
+    int32_t         refcount;
+} DI8DevObj;
+
+static uint64_t g_vt_di8[12];
+static uint64_t g_vt_di8_dev[34];
+static int      g_di8_vt_ready = 0;
+
+static void di8_qi(CPU64 *c, void *ud)  { (void)ud; if (c->r8) W64(c->r8, c->rcx); c->rax = 0; }
+static void di8_add(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
+static void di8_rel(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
+static void di8_ok(CPU64 *c, void *ud)  { (void)ud; c->rax = 0; }
+
+static void di8_CreateDevice(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t rguid = c->rdx, pp_dev = c->r8;
+    if (!pp_dev) { c->rax = 0x80070057ULL; return; }
+    DI8DevObj *d = (DI8DevObj *)calloc(1, sizeof(DI8DevObj));
+    d->lpVtbl = g_vt_di8_dev;
+    d->refcount = 1;
+    uint32_t g0 = rguid ? R32(rguid) : 0;
+    if (g0 == 0x6F1D2B61U)      d->kind = 1; /* GUID_SysKeyboard */
+    else if (g0 == 0x6F1D2B60U) d->kind = 2; /* GUID_SysMouse */
+    else {
+        d->kind = 0;
+        d->pad_idx = (rguid && g0 >= 0xD1000000U && g0 < 0xD1000004U) ? (int)(g0 - 0xD1000000U) : 0;
+    }
+    W64(pp_dev, (uint64_t)(uintptr_t)d);
+    c->rax = 0;
+}
+
+static void di8_EnumDevices(CPU64 *c, void *ud) {
+    (void)ud;
+    DI8Obj *di = (DI8Obj *)(uintptr_t)c->rcx;
+    uint32_t dev_type = (uint32_t)c->rdx;
+    uint64_t cb_va = c->r8, ctx_va = c->r9;
+    if (!cb_va) { c->rax = 0; return; }
+    if (!getenv("ELF64_HEADLESS")) {
+        if (!SDL_WasInit(SDL_INIT_GAMECONTROLLER)) SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+        SDL_GameControllerUpdate();
+    }
+    int want_pad = (dev_type == 0 || (dev_type & 0xFF) == 4 /* DI8DEVCLASS_GAMECTRL */ || (dev_type & 0xFF) == 0x15);
+    if (!want_pad) { c->rax = 0; return; }
+    int n = getenv("ELF64_HEADLESS") ? 0 : SDL_NumJoysticks();
+    int pad_i = 0;
+    for (int i = 0; i < n && pad_i < 4; i++) {
+        if (!SDL_IsGameController(i)) continue;
+        /* DIDEVICEINSTANCEA (580B) / DIDEVICEINSTANCEW (1100B) */
+        uint8_t inst[1120];
+        memset(inst, 0, sizeof(inst));
+        uint32_t sz = (di && di->is_wide) ? 1096U : 580U;
+        memcpy(inst + 0, &sz, 4);
+        uint32_t guid0 = 0xD1000000U + (uint32_t)pad_i;
+        memcpy(inst + 4,  &guid0, 4); /* guidInstance */
+        memcpy(inst + 20, &guid0, 4); /* guidProduct */
+        uint32_t dtype = 0x00010215U; /* DI8DEVTYPE_GAMEPAD */
+        memcpy(inst + 36, &dtype, 4);
+        const char *nm = SDL_GameControllerNameForIndex(i);
+        if (!nm) nm = "Gamepad";
+        if (di && di->is_wide) {
+            for (int k = 0; nm[k] && k < 259; k++) {
+                uint16_t ch = (uint8_t)nm[k];
+                memcpy(inst + 40 + k * 2, &ch, 2);
+                memcpy(inst + 560 + k * 2, &ch, 2);
+            }
+        } else {
+            strncpy((char *)(inst + 40), nm, 259);
+            strncpy((char *)(inst + 300), nm, 259);
+        }
+        uint64_t cont = rt_invoke_win64(c, cb_va, (uint64_t)(uintptr_t)inst, ctx_va, 0, 0, 0, 0);
+        pad_i++;
+        if (cont == 0) break; /* DIENUM_STOP */
+    }
+    c->rax = 0;
+}
+
+static void di8dev_GetCapabilities(CPU64 *c, void *ud) {
+    (void)ud;
+    DI8DevObj *d = (DI8DevObj *)(uintptr_t)c->rcx;
+    uint64_t caps = c->rdx;
+    if (d && caps) {
+        W32(caps + 4, 0x00000001U); /* DIDC_ATTACHED */
+        W32(caps + 8, d->kind == 1 ? 0x13U : (d->kind == 2 ? 0x12U : 0x15U));
+        W32(caps + 12, d->kind == 0 ? 6U : (d->kind == 2 ? 3U : 0U)); /* dwAxes */
+        W32(caps + 16, d->kind == 1 ? 128U : (d->kind == 2 ? 5U : 16U)); /* dwButtons */
+        W32(caps + 20, d->kind == 0 ? 1U : 0U); /* dwPOVs */
+    }
+    c->rax = 0;
+}
+static void di8dev_Acquire(CPU64 *c, void *ud) {
+    (void)ud;
+    DI8DevObj *d = (DI8DevObj *)(uintptr_t)c->rcx;
+    if (d) d->acquired = 1;
+    c->rax = 0;
+}
+static void di8dev_Unacquire(CPU64 *c, void *ud) {
+    (void)ud;
+    DI8DevObj *d = (DI8DevObj *)(uintptr_t)c->rcx;
+    if (d) d->acquired = 0;
+    c->rax = 0;
+}
+static void di8dev_Poll(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!getenv("ELF64_HEADLESS") && SDL_WasInit(SDL_INIT_GAMECONTROLLER)) SDL_GameControllerUpdate();
+    c->rax = 0;
+}
+static void di8dev_GetDeviceData(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->r9) W32(c->r9, 0); /* 0 buffered events */
+    c->rax = 0;
+}
+static void di8dev_GetDeviceState(CPU64 *c, void *ud) {
+    (void)ud;
+    DI8DevObj *d = (DI8DevObj *)(uintptr_t)c->rcx;
+    uint32_t cb = (uint32_t)c->rdx;
+    uint64_t out = c->r8;
+    if (!d || !out || cb == 0) { c->rax = 0x80070057ULL; return; }
+    memset((void *)(uintptr_t)out, 0, cb);
+    if (d->kind == 1 && cb >= 256) {
+        /* Keyboard: 256-byte DIK state array */
+        int nkeys = 0;
+        const Uint8 *ks = getenv("ELF64_HEADLESS") ? NULL : SDL_GetKeyboardState(&nkeys);
+        if (ks) {
+            static const struct { SDL_Scancode sc; uint8_t dik; } kmap[] = {
+                { SDL_SCANCODE_ESCAPE, 0x01 }, { SDL_SCANCODE_RETURN, 0x1C }, { SDL_SCANCODE_SPACE, 0x39 },
+                { SDL_SCANCODE_W, 0x11 }, { SDL_SCANCODE_A, 0x1E }, { SDL_SCANCODE_S, 0x1F }, { SDL_SCANCODE_D, 0x20 },
+                { SDL_SCANCODE_UP, 0xC8 }, { SDL_SCANCODE_DOWN, 0xD0 }, { SDL_SCANCODE_LEFT, 0xCB }, { SDL_SCANCODE_RIGHT, 0xCD },
+                { SDL_SCANCODE_LSHIFT, 0x2A }, { SDL_SCANCODE_LCTRL, 0x1D },
+            };
+            for (size_t i = 0; i < sizeof(kmap) / sizeof(kmap[0]); i++) {
+                if ((int)kmap[i].sc < nkeys && ks[kmap[i].sc]) W8(out + kmap[i].dik, 0x80);
+            }
+        }
+    } else if (d->kind == 2 && cb >= 16) {
+        /* DIMOUSESTATE / DIMOUSESTATE2 */
+        if (!getenv("ELF64_HEADLESS")) {
+            int dx = 0, dy = 0;
+            Uint32 mb = SDL_GetRelativeMouseState(&dx, &dy);
+            W32(out + 0, (uint32_t)dx);
+            W32(out + 4, (uint32_t)dy);
+            if (mb & SDL_BUTTON(1)) W8(out + 12, 0x80);
+            if (mb & SDL_BUTTON(3)) W8(out + 13, 0x80);
+            if (mb & SDL_BUTTON(2)) W8(out + 14, 0x80);
+        }
+    } else if (d->kind == 0 && cb >= 80) {
+        /* DIJOYSTATE (80B) / DIJOYSTATE2 (272B): axes centered at 32768, POV centered at -1 */
+        W32(out + 0, 32768); W32(out + 4, 32768); W32(out + 8, 32768);
+        W32(out + 12, 32768); W32(out + 16, 32768); W32(out + 20, 32768);
+        W32(out + 32, 0xFFFFFFFFU); W32(out + 36, 0xFFFFFFFFU);
+        W32(out + 40, 0xFFFFFFFFU); W32(out + 44, 0xFFFFFFFFU);
+        SDL_GameController *gc = xinput_get_pad((uint32_t)d->pad_idx);
+        if (gc) {
+            W32(out + 0,  (uint32_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX) + 32768));
+            W32(out + 4,  (uint32_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY) + 32768));
+            W32(out + 8,  (uint32_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX) + 32768));
+            W32(out + 20, (uint32_t)(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY) + 32768));
+            uint32_t pov = 0xFFFFFFFFU;
+            if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_UP))    pov = 0;
+            else if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) pov = 9000;
+            else if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_DOWN))  pov = 18000;
+            else if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_DPAD_LEFT))  pov = 27000;
+            W32(out + 32, pov);
+            static const SDL_GameControllerButton bmap[12] = {
+                SDL_CONTROLLER_BUTTON_A, SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_X, SDL_CONTROLLER_BUTTON_Y,
+                SDL_CONTROLLER_BUTTON_LEFTSHOULDER, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER,
+                SDL_CONTROLLER_BUTTON_BACK, SDL_CONTROLLER_BUTTON_START,
+                SDL_CONTROLLER_BUTTON_LEFTSTICK, SDL_CONTROLLER_BUTTON_RIGHTSTICK,
+                SDL_CONTROLLER_BUTTON_GUIDE, SDL_CONTROLLER_BUTTON_MISC1
+            };
+            for (int i = 0; i < 12; i++) {
+                if (SDL_GameControllerGetButton(gc, bmap[i])) W8(out + 48 + (uint64_t)i, 0x80);
+            }
+        }
+    }
+    c->rax = 0;
+}
+
+static void init_di8_vtables(void) {
+    if (g_di8_vt_ready) return;
+    g_di8_vt_ready = 1;
+    uint64_t t_qi = rt_alloc_dynamic_thunk("DI8::QI", di8_qi, NULL);
+    uint64_t t_add = rt_alloc_dynamic_thunk("DI8::AddRef", di8_add, NULL);
+    uint64_t t_rel = rt_alloc_dynamic_thunk("DI8::Release", di8_rel, NULL);
+    uint64_t t_ok = rt_alloc_dynamic_thunk("DI8::OK", di8_ok, NULL);
+    for (int i = 0; i < 12; i++) g_vt_di8[i] = t_ok;
+    for (int i = 0; i < 34; i++) g_vt_di8_dev[i] = t_ok;
+    g_vt_di8[0] = t_qi; g_vt_di8[1] = t_add; g_vt_di8[2] = t_rel;
+    g_vt_di8[3] = rt_alloc_dynamic_thunk("IDirectInput8::CreateDevice", di8_CreateDevice, NULL);
+    g_vt_di8[4] = rt_alloc_dynamic_thunk("IDirectInput8::EnumDevices", di8_EnumDevices, NULL);
+    g_vt_di8_dev[0] = t_qi; g_vt_di8_dev[1] = t_add; g_vt_di8_dev[2] = t_rel;
+    g_vt_di8_dev[3] = rt_alloc_dynamic_thunk("IDirectInputDevice8::GetCapabilities", di8dev_GetCapabilities, NULL);
+    g_vt_di8_dev[7] = rt_alloc_dynamic_thunk("IDirectInputDevice8::Acquire", di8dev_Acquire, NULL);
+    g_vt_di8_dev[8] = rt_alloc_dynamic_thunk("IDirectInputDevice8::Unacquire", di8dev_Unacquire, NULL);
+    g_vt_di8_dev[9] = rt_alloc_dynamic_thunk("IDirectInputDevice8::GetDeviceState", di8dev_GetDeviceState, NULL);
+    g_vt_di8_dev[10] = rt_alloc_dynamic_thunk("IDirectInputDevice8::GetDeviceData", di8dev_GetDeviceData, NULL);
+    g_vt_di8_dev[25] = rt_alloc_dynamic_thunk("IDirectInputDevice8::Poll", di8dev_Poll, NULL);
+}
+
+static void w_DirectInput8Create(CPU64 *c, void *ud) {
+    (void)ud;
+    init_di8_vtables();
+    uint64_t riid = c->r8, ppv = c->r9;
+    if (!ppv) { c->rax = 0x80070057ULL; return; }
+    DI8Obj *di = (DI8Obj *)calloc(1, sizeof(DI8Obj));
+    di->lpVtbl = g_vt_di8;
+    di->refcount = 1;
+    /* IID_IDirectInput8W starts with 0xBF798031 (vs 8A = 0xBF798030) */
+    di->is_wide = (riid && R32(riid) == 0xBF798031U) ? 1 : 0;
+    W64(ppv, (uint64_t)(uintptr_t)di);
     c->rax = 0;
 }
 
@@ -1051,10 +1287,13 @@ void rt_register_win32_godot(void) {
     REG("AvSetMmThreadCharacteristicsW", w_gd_ret1); REG("AvSetMmThreadPriority", w_gd_ret1);
     REG("DWriteCreateFactory", w_gd_ret_enoif);
     REG("RoOriginateLanguageException", w_gd_ret0); REG("RoGetActivationFactory", w_gd_ret_enoif);
-    /* XInput (SDL2 GameController) */
+    /* XInput & DirectInput8 (SDL2 GameController / Keyboard / Mouse) */
     REG("XInputGetState", w_XInputGetState); REG("XInputGetStateEx", w_XInputGetState);
     REG("xinput1_4.dll!#100", w_XInputGetState); REG("xinput1_3.dll!#100", w_XInputGetState);
+    REG("xinput9_1_0.dll!#100", w_XInputGetState);
     REG("XInputSetState", w_XInputSetState); REG("XInputGetCapabilities", w_XInputGetCapabilities);
-    REG("XInputEnable", w_gd_ret0); REG("XInputGetBatteryInformation", w_gd_ret0);
+    REG("XInputEnable", w_gd_ret0); REG("XInputGetBatteryInformation", w_XInputGetBatteryInformation);
+    REG("DirectInput8Create", w_DirectInput8Create);
+    REG("dinput8.dll!#1", w_DirectInput8Create);
     #undef REG
 }
