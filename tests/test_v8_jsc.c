@@ -12,6 +12,9 @@
 #include <unistd.h>
 
 static void guest_add_cb(CPU64 *c);
+static void guest_steam_cb_run1(CPU64 *c);
+static uint64_t g_steam_cb_game_id = 0;
+static int32_t  g_steam_cb_eresult = 0;
 
 /* Minimal manifest symbols required by runtime64.c */
 const RTModuleSpec g_rt_modules[1] = { {0} };
@@ -28,8 +31,11 @@ const uint64_t     g_rt_init_array[1] = { 0 };
 const size_t       g_rt_init_array_count = 0;
 const RTExportSpec g_rt_exports[1] = { {0} };
 const size_t       g_rt_export_count = 0;
-const RTFuncEntry  g_rt_funcs[1] = { {0x70001000ULL, guest_add_cb, 0} };
-const size_t       g_rt_func_count = 1;
+const RTFuncEntry  g_rt_funcs[2] = {
+    {0x70001000ULL, guest_add_cb, 0},
+    {0x70002000ULL, guest_steam_cb_run1, 0},
+};
+const size_t       g_rt_func_count = 2;
 const RTDllInit    g_rt_dll_inits[1] = { {0} };
 const size_t       g_rt_dll_init_count = 0;
 const uint64_t     g_rt_entry_addr = 0;
@@ -75,6 +81,16 @@ static void guest_add_cb(CPU64 *c) {
               (uint64_t)(uintptr_t)&sret_num, iso, (uint64_t)(uint32_t)sum, 0, 0);
     /* Write tagged Address into FunctionCallbackInfo ReturnValue slot (implicit_args[3]) */
     W64(imp + 0x18, R64(sret_num));
+    c->rip = pop64(c);
+}
+
+/* Lifted-style guest CCallbackBase::Run(void *pvParam) for UserStatsReceived_t */
+static void guest_steam_cb_run1(CPU64 *c) {
+    uint64_t pv = c->rdx;
+    if (pv) {
+        g_steam_cb_game_id = R64(pv + 0);
+        g_steam_cb_eresult = (int32_t)R32(pv + 8);
+    }
     c->rip = pop64(c);
 }
 
@@ -844,6 +860,78 @@ int main(void) {
         assert(g_cpu.rax == 1);
         call_shim("MessageBoxA", 0, (uint64_t)(uintptr_t)"ok", (uint64_t)(uintptr_t)"cap", 0, 0);
         assert(g_cpu.rax == 1);
+
+        /* Dual-mode Native SteamAPI: CCallbackBase bridge, Cloud saves, persistent Stats/Achievements, ManualDispatch, Flat C API */
+        const char *st_dir = "/tmp/elf64_recomp_steam_test";
+        setenv("ELF64_STEAM_OFFLINE", "1", 1);
+        setenv("ELF64_STEAM_DIR", st_dir, 1);
+        setenv("SteamAppId", "730", 1);
+        call_shim("SteamAPI_InitFlat", 0, 0, 0, 0, 0);
+        assert(g_cpu.rax == 0); /* k_ESteamAPIInitResult_OK */
+
+        call_shim("SteamUser", 0, 0, 0, 0, 0);
+        uint64_t s_user = g_cpu.rax;
+        assert(s_user != 0);
+        /* MSVC sret ISteamUser::GetSteamID (slot 2) */
+        uint64_t sid_out = 0;
+        rt_invoke_win64(&g_cpu, R64(R64(s_user) + 2 * 8), s_user, (uint64_t)(uintptr_t)&sid_out, 0, 0, 0, 0);
+        assert(sid_out == 76561198000000001ULL);
+
+        /* Persistent Cloud Save: FileWrite -> FileExists -> GetFileSize -> FileRead -> FileDelete */
+        call_shim("SteamRemoteStorage", 0, 0, 0, 0, 0);
+        uint64_t s_rs = g_cpu.rax;
+        const char *save_payload = "SAVE_SLOT_1_HP=100";
+        uint64_t rs_vt = R64(s_rs);
+        assert(rt_invoke_win64(&g_cpu, R64(rs_vt + 0 * 8), s_rs, (uint64_t)(uintptr_t)"slot1.sav",
+                               (uint64_t)(uintptr_t)save_payload, strlen(save_payload), 0, 0) == 1);
+        assert(rt_invoke_win64(&g_cpu, R64(rs_vt + 9 * 8), s_rs, (uint64_t)(uintptr_t)"slot1.sav", 0, 0, 0, 0) == 1);
+        assert(rt_invoke_win64(&g_cpu, R64(rs_vt + 11 * 8), s_rs, (uint64_t)(uintptr_t)"slot1.sav", 0, 0, 0, 0) == strlen(save_payload));
+        char save_rd[64] = {0};
+        assert(rt_invoke_win64(&g_cpu, R64(rs_vt + 1 * 8), s_rs, (uint64_t)(uintptr_t)"slot1.sav",
+                               (uint64_t)(uintptr_t)save_rd, sizeof(save_rd), 0, 0) == strlen(save_payload));
+        assert(strcmp(save_rd, save_payload) == 0);
+        assert(rt_invoke_win64(&g_cpu, R64(rs_vt + 5 * 8), s_rs, (uint64_t)(uintptr_t)"slot1.sav", 0, 0, 0, 0) == 1);
+
+        /* Async CCallbackBase bridge + Persistent Achievements & Stats */
+        uint64_t guest_cb_vt[3] = { 0, 0x70002000ULL /* MSVC slot 1: Run(pvParam) */, 0 };
+        struct { uint64_t lpVtbl; uint8_t flags; uint8_t pad[3]; int32_t iCb; } guest_cb = {
+            (uint64_t)(uintptr_t)guest_cb_vt, 0, {0, 0, 0}, 0
+        };
+        call_shim("SteamAPI_RegisterCallback", (uint64_t)(uintptr_t)&guest_cb, 1101 /* UserStatsReceived_t */, 0, 0, 0);
+        call_shim("SteamUserStats", 0, 0, 0, 0, 0);
+        uint64_t s_us = g_cpu.rax;
+        uint64_t us_vt = R64(s_us);
+        assert(rt_invoke_win64(&g_cpu, R64(us_vt + 0 * 8), s_us, 0, 0, 0, 0, 0) == 1);
+        call_shim("SteamAPI_RunCallbacks", 0, 0, 0, 0, 0);
+        assert(g_steam_cb_game_id == 730ULL && g_steam_cb_eresult == 1);
+
+        assert(rt_invoke_win64(&g_cpu, R64(us_vt + 7 * 8), s_us, (uint64_t)(uintptr_t)"ACH_FIRST_WIN", 0, 0, 0, 0) == 1);
+        assert(rt_invoke_win64(&g_cpu, R64(us_vt + 4 * 8), s_us, (uint64_t)(uintptr_t)"KILLS", 42, 0, 0, 0) == 1);
+        assert(rt_invoke_win64(&g_cpu, R64(us_vt + 10 * 8), s_us, 0, 0, 0, 0, 0) == 1);
+        uint8_t ach_got = 0;
+        int32_t kills_got = 0;
+        assert(rt_invoke_win64(&g_cpu, R64(us_vt + 6 * 8), s_us, (uint64_t)(uintptr_t)"ACH_FIRST_WIN", (uint64_t)(uintptr_t)&ach_got, 0, 0, 0) == 1);
+        assert(rt_invoke_win64(&g_cpu, R64(us_vt + 1 * 8), s_us, (uint64_t)(uintptr_t)"KILLS", (uint64_t)(uintptr_t)&kills_got, 0, 0, 0) == 1);
+        assert(ach_got == 1 && kills_got == 42);
+
+        /* SteamAPI_ManualDispatch picks up UserStatsStored_t (1102) queued by StoreStats */
+        uint8_t cb_msg[24] = {0};
+        call_shim("SteamAPI_ManualDispatch_GetNextCallback", 1, (uint64_t)(uintptr_t)cb_msg, 0, 0, 0);
+        assert(g_cpu.rax == 1 && R32((uint64_t)(uintptr_t)cb_msg + 4) == 1102U);
+        call_shim("SteamAPI_ManualDispatch_FreeLastCallback", 1, 0, 0, 0, 0);
+
+        /* Flat C API (Unity Steamworks.NET / GodotSteam) */
+        call_shim("SteamUtils", 0, 0, 0, 0, 0);
+        call_shim("SteamAPI_ISteamUtils_GetAppID", g_cpu.rax, 0, 0, 0, 0);
+        assert(g_cpu.rax == 730ULL);
+        call_shim("SteamAPI_ISteamUser_GetSteamID", s_user, 0, 0, 0, 0);
+        assert(g_cpu.rax == 76561198000000001ULL);
+        call_shim("SteamAPI_UnregisterCallback", (uint64_t)(uintptr_t)&guest_cb, 0, 0, 0, 0);
+        call_shim("SteamAPI_Shutdown", 0, 0, 0, 0, 0);
+        unlink("/tmp/elf64_recomp_steam_test/730/stats.tsv");
+        unsetenv("ELF64_STEAM_OFFLINE");
+        unsetenv("ELF64_STEAM_DIR");
+        unsetenv("SteamAppId");
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");

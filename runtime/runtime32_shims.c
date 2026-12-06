@@ -659,6 +659,76 @@ static void w32_ret1_1(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->r
 static void w32_ret0_6(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 6); c->rax = 0; }
 static void w32_ret0_9(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 9); c->rax = 0; }
 
+/* ---- 32-bit SteamAPI (steam_api.dll cdecl + MSVC thiscall interfaces) ---- */
+static uint32_t g_steam32_vt = 0;
+static uint32_t g_steam32_objs[8];
+static uint32_t g_steam32_persona_va = 0;
+static uint32_t g_steam32_lang_va = 0;
+
+static void steam32_thiscall_vcall(CPU64 *c, void *ud) {
+    size_t slot = (size_t)(uintptr_t)ud;
+    uint32_t obj = (uint32_t)c->rcx; /* MSVC 32-bit thiscall passes 'this' in ECX */
+    uint32_t kind = obj ? R32(obj + 4U) : 0;
+    if (kind == 1U /* User */) {
+        if (slot == 1) { c->rax = 1; return; } /* BLoggedOn */
+        if (slot == 2) { /* GetSteamID(hidden sret at [esp+4], cleans 1 arg) */
+            uint32_t sret = x86_arg(c, 0);
+            stdcall_clean(c, 1);
+            if (sret) { W32(sret, 0x00000001U); W32(sret + 4U, 0x01100001U); }
+            c->rax = sret;
+            return;
+        }
+    } else if (kind == 2U /* Friends */ && slot == 0) {
+        if (!g_steam32_persona_va) {
+            g_steam32_persona_va = rt_alloc32(64);
+            const char *u = getenv("USER");
+            snprintf((char *)RT_PTR(g_steam32_persona_va), 64, "%s", (u && u[0]) ? u : "Player");
+        }
+        c->rax = g_steam32_persona_va;
+        return;
+    } else if (kind == 3U /* Apps */) {
+        if (slot == 0 || slot == 6 || slot == 7) { if (slot >= 6) stdcall_clean(c, 1); c->rax = 1; return; }
+        if (slot == 4) {
+            if (!g_steam32_lang_va) { g_steam32_lang_va = rt_alloc32(32); strcpy((char *)RT_PTR(g_steam32_lang_va), "english"); }
+            c->rax = g_steam32_lang_va;
+            return;
+        }
+    } else if (kind == 4U /* Utils */ && slot == 8) {
+        const char *aid = getenv("SteamAppId");
+        c->rax = (aid && aid[0]) ? (uint32_t)strtoul(aid, NULL, 10) : 480U;
+        return;
+    } else if (kind == 5U /* UserStats */ && (slot == 0 || slot == 10)) {
+        c->rax = 1;
+        return;
+    }
+    c->rax = 0;
+}
+
+static uint32_t steam32_get_obj(uint32_t kind) {
+    if (!g_steam32_vt) {
+        RTShimFn fns[32];
+        for (int i = 0; i < 32; i++) fns[i] = steam32_thiscall_vcall;
+        g_steam32_vt = rt_alloc32(32U * 4U);
+        for (size_t i = 0; i < 32; i++) {
+            W32(g_steam32_vt + (uint32_t)i * 4U,
+                (uint32_t)rt_alloc_dynamic_thunk("ISteam32::vcall", steam32_thiscall_vcall, (void *)(uintptr_t)i));
+        }
+        (void)fns;
+    }
+    if (kind < 8U && !g_steam32_objs[kind]) {
+        g_steam32_objs[kind] = com32_alloc_obj(g_steam32_vt, kind, 0x5732U);
+    }
+    return (kind < 8U) ? g_steam32_objs[kind] : 0;
+}
+static void s32_steam_ret1(CPU64 *c, void *ud)     { (void)ud; c->rax = 1; }
+static void s32_steam_ret0(CPU64 *c, void *ud)     { (void)ud; c->rax = 0; }
+static void s32_SteamUser(CPU64 *c, void *ud)      { (void)ud; c->rax = steam32_get_obj(1U); }
+static void s32_SteamFriends(CPU64 *c, void *ud)   { (void)ud; c->rax = steam32_get_obj(2U); }
+static void s32_SteamApps(CPU64 *c, void *ud)      { (void)ud; c->rax = steam32_get_obj(3U); }
+static void s32_SteamUtils(CPU64 *c, void *ud)     { (void)ud; c->rax = steam32_get_obj(4U); }
+static void s32_SteamUserStats(CPU64 *c, void *ud) { (void)ud; c->rax = steam32_get_obj(5U); }
+static void s32_SteamRemote(CPU64 *c, void *ud)    { (void)ud; c->rax = steam32_get_obj(6U); }
+
 void rt_register_x86_32(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
     /* cdecl libc / CRT (with and without Mach-O leading '_') */
@@ -771,6 +841,24 @@ void rt_register_x86_32(void) {
     REG("InterlockedDecrement", w32_InterlockedDec);
     REG("InterlockedExchange", w32_InterlockedXchg);
     REG("InterlockedCompareExchange", w32_InterlockedCmpXchg);
+    /* 32-bit SteamAPI */
+    REG("SteamAPI_Init", s32_steam_ret1);
+    REG("SteamAPI_InitSafe", s32_steam_ret1);
+    REG("SteamAPI_InitFlat", s32_steam_ret0);
+    REG("SteamAPI_Shutdown", s32_steam_ret0);
+    REG("SteamAPI_RunCallbacks", s32_steam_ret0);
+    REG("SteamAPI_IsSteamRunning", s32_steam_ret1);
+    REG("SteamAPI_RestartAppIfNecessary", s32_steam_ret0);
+    REG("SteamAPI_RegisterCallback", s32_steam_ret0);
+    REG("SteamAPI_UnregisterCallback", s32_steam_ret0);
+    REG("SteamAPI_RegisterCallResult", s32_steam_ret0);
+    REG("SteamAPI_UnregisterCallResult", s32_steam_ret0);
+    REG("SteamUser", s32_SteamUser);
+    REG("SteamFriends", s32_SteamFriends);
+    REG("SteamApps", s32_SteamApps);
+    REG("SteamUtils", s32_SteamUtils);
+    REG("SteamUserStats", s32_SteamUserStats);
+    REG("SteamRemoteStorage", s32_SteamRemote);
     #undef REG
     rt_register_win32_ui32();
     rt_register_ddraw32();
