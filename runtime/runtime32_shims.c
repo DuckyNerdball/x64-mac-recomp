@@ -588,12 +588,50 @@ static void w32_OutputDebugStringA(CPU64 *c, void *ud) {
     stdcall_clean(c, 1);
     if (s && getenv("ELF64_TRACE")) fprintf(stderr, "[dbg32] %s", s);
 }
-static void w32_MessageBoxA(CPU64 *c, void *ud) {
+static void w32_RaiseException(CPU64 *c, void *ud) {
     (void)ud;
-    const char *msg = x86_cstr(x86_arg(c, 1)), *cap = x86_cstr(x86_arg(c, 2));
+    uint32_t code = x86_arg(c, 0), flags = x86_arg(c, 1);
+    uint32_t nargs = x86_arg(c, 2), args_va = x86_arg(c, 3);
     stdcall_clean(c, 4);
-    fprintf(stderr, "[MessageBoxA32] %s: %s\n", cap ? cap : "", msg ? msg : "");
-    c->rax = 1;
+    if (code == 0x406D1388U) return; /* SetThreadName */
+    if (nargs > 15U) nargs = 15U;
+    uint32_t er = rt_alloc32(80U);
+    uint32_t ctx = rt_alloc32(716U);
+    uint32_t disp = rt_alloc32(16U);
+    W32(er + 0U, code);
+    W32(er + 4U, flags);
+    W32(er + 12U, R32((uint32_t)c->rsp));
+    W32(er + 16U, nargs);
+    for (uint32_t i = 0; i < nargs && args_va; i++) W32(er + 20U + i * 4U, R32(args_va + i * 4U));
+    /* Populate i386 CONTEXT register fields (+0x9C..+0xC4). */
+    W32(ctx + 0x00U, 0x00010007U);
+    W32(ctx + 0x9CU, (uint32_t)c->rdi);
+    W32(ctx + 0xA0U, (uint32_t)c->rsi);
+    W32(ctx + 0xA4U, (uint32_t)c->rbx);
+    W32(ctx + 0xA8U, (uint32_t)c->rdx);
+    W32(ctx + 0xACU, (uint32_t)c->rcx);
+    W32(ctx + 0xB0U, (uint32_t)c->rax);
+    W32(ctx + 0xB4U, (uint32_t)c->rbp);
+    W32(ctx + 0xB8U, R32((uint32_t)c->rsp));
+    W32(ctx + 0xC4U, (uint32_t)c->rsp + 4U);
+    /* Walk 32-bit FS:[0] EXCEPTION_REGISTRATION_RECORD chain: [0]=Next, [4]=Handler. */
+    uint32_t node = c->fs_base ? R32((uint32_t)c->fs_base) : 0xFFFFFFFFU;
+    for (int depth = 0; depth < 64 && node && node != 0xFFFFFFFFU; depth++) {
+        uint32_t next = R32(node + 0U);
+        uint32_t hdl  = R32(node + 4U);
+        if (hdl && rt_is_lifted_code((uint64_t)hdl)) {
+            uint32_t hargs[4] = { er, node, ctx, disp };
+            uint32_t d = rt_invoke_x86(c, hdl, 4, hargs);
+            if (d == 0U /* ExceptionContinueExecution */) {
+                c->rax = R32(ctx + 0xB0U);
+                c->rcx = R32(ctx + 0xACU);
+                c->rdx = R32(ctx + 0xA8U);
+                c->rbx = R32(ctx + 0xA4U);
+                return;
+            }
+        }
+        node = next;
+    }
 }
 static void w32_InterlockedInc(CPU64 *c, void *ud) {
     (void)ud;
@@ -618,7 +656,6 @@ static void w32_InterlockedCmpXchg(CPU64 *c, void *ud) {
 static void w32_ret0_0(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
 static void w32_ret0_1(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 0; }
 static void w32_ret1_1(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 1; }
-static void w32_ret0_4(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 4); c->rax = 0; }
 static void w32_ret0_6(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 6); c->rax = 0; }
 static void w32_ret0_9(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 9); c->rax = 0; }
 
@@ -729,8 +766,7 @@ void rt_register_x86_32(void) {
     REG("GetVersionExW", w32_GetVersionEx);
     REG("OutputDebugStringA", w32_OutputDebugStringA);
     REG("OutputDebugStringW", w32_ret0_1);
-    REG("MessageBoxA", w32_MessageBoxA);
-    REG("RaiseException", w32_ret0_4);
+    REG("RaiseException", w32_RaiseException);
     REG("InterlockedIncrement", w32_InterlockedInc);
     REG("InterlockedDecrement", w32_InterlockedDec);
     REG("InterlockedExchange", w32_InterlockedXchg);

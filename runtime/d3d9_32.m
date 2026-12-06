@@ -10,9 +10,11 @@
 
 /* ---- 32-bit Direct3D 9 (d3d9.dll) -> Native Apple Metal backend ---- */
 
-#define D3D9_MAX_BUFS  128
-#define D3D9_MAX_TEXS  128
-#define D3D9_MAX_SURFS 64
+#define D3D9_MAX_BUFS    128
+#define D3D9_MAX_TEXS    128
+#define D3D9_MAX_SURFS   64
+#define D3D9_MAX_SHADERS 128
+#define D3D9_MAX_PSOS    64
 
 #define D3DFVF_XYZ       0x002U
 #define D3DFVF_XYZRHW    0x004U
@@ -63,6 +65,20 @@ typedef struct {
 } D3D9Surf;
 
 typedef struct {
+    int                     used;
+    int                     is_ps;
+    __strong id<MTLFunction> mtl_fn;
+} D3D9Shader;
+
+typedef struct {
+    int                                 used;
+    uint32_t                            vs_id;
+    uint32_t                            ps_id;
+    int                                 blend;
+    __strong id<MTLRenderPipelineState> pso;
+} D3D9PsoCache;
+
+typedef struct {
     int                          ready;
     uint32_t                     hwnd;
     int                          w, h;
@@ -72,7 +88,11 @@ typedef struct {
     uint32_t                     stream0_stride;
     uint32_t                     index_buf;
     uint32_t                     bound_tex0;
+    uint32_t                     bound_vs;
+    uint32_t                     bound_ps;
     uint32_t                     render_states[256];
+    float                        vs_consts[256][4];
+    float                        ps_consts[64][4];
     float                        mat_world[16];
     float                        mat_view[16];
     float                        mat_proj[16];
@@ -81,17 +101,21 @@ typedef struct {
     __strong id<MTLDevice>              mtl_dev;
     __strong id<MTLCommandQueue>        mtl_q;
     __strong id<MTLTexture>             mtl_rt;
+    __strong id<MTLFunction>            mtl_default_vs;
+    __strong id<MTLFunction>            mtl_default_fs;
     __strong id<MTLRenderPipelineState> mtl_pso;
     __strong id<MTLRenderPipelineState> mtl_pso_blend;
     __strong id<MTLSamplerState>        mtl_samp;
 } D3D9State;
 
-static D3D9State g_d3d9;
-static D3D9Buf   g_d3d9_bufs[D3D9_MAX_BUFS];
-static D3D9Tex   g_d3d9_texs[D3D9_MAX_TEXS];
-static D3D9Surf  g_d3d9_surfs[D3D9_MAX_SURFS];
+static D3D9State    g_d3d9;
+static D3D9Buf      g_d3d9_bufs[D3D9_MAX_BUFS];
+static D3D9Tex      g_d3d9_texs[D3D9_MAX_TEXS];
+static D3D9Surf     g_d3d9_surfs[D3D9_MAX_SURFS];
+static D3D9Shader   g_d3d9_shaders[D3D9_MAX_SHADERS];
+static D3D9PsoCache g_d3d9_psos[D3D9_MAX_PSOS];
 
-static uint32_t g_vt_d3d9 = 0, g_vt_dev9 = 0, g_vt_buf9 = 0, g_vt_tex9 = 0, g_vt_surf9 = 0;
+static uint32_t g_vt_d3d9 = 0, g_vt_dev9 = 0, g_vt_buf9 = 0, g_vt_tex9 = 0, g_vt_surf9 = 0, g_vt_shd9 = 0;
 static uint32_t g_d3d9_obj = 0, g_dev9_obj = 0;
 
 static const char *k_d3d9_msl =
@@ -164,9 +188,11 @@ static void d3d9_ensure_metal(int w, int h) {
             id<MTLLibrary> lib = [g_d3d9.mtl_dev newLibraryWithSource:[NSString stringWithUTF8String:k_d3d9_msl]
                                                               options:nil error:&err];
             if (lib) {
+                g_d3d9.mtl_default_vs = [lib newFunctionWithName:@"d3d9_vs"];
+                g_d3d9.mtl_default_fs = [lib newFunctionWithName:@"d3d9_fs"];
                 MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
-                pd.vertexFunction = [lib newFunctionWithName:@"d3d9_vs"];
-                pd.fragmentFunction = [lib newFunctionWithName:@"d3d9_fs"];
+                pd.vertexFunction = g_d3d9.mtl_default_vs;
+                pd.fragmentFunction = g_d3d9.mtl_default_fs;
                 pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
                 g_d3d9.mtl_pso = [g_d3d9.mtl_dev newRenderPipelineStateWithDescriptor:pd error:&err];
                 pd.colorAttachments[0].blendingEnabled = YES;
@@ -625,6 +651,328 @@ static void d9_unpack_vertex(const uint8_t *src, uint32_t fvf, D3D9MtlVert *out)
     }
 }
 
+/* ---- Native D3D9 SM 1.1 / 2.0 / 3.0 Bytecode -> Metal Shading Language (MSL) Compiler ---- */
+static void d9_fmt_reg(char *buf, size_t cap, uint32_t tok, int is_ps, int is_dst) {
+    uint32_t rnum = tok & 0x7FFU;
+    uint32_t rtype = ((tok >> 28) & 0x7U) | ((tok >> 8) & 0x18U);
+    const char *base = "r[0]";
+    char tmp[32];
+    switch (rtype) {
+        case 0: snprintf(tmp, sizeof(tmp), "r[%u]", rnum & 31U); base = tmp; break;
+        case 1: /* D3DSPR_INPUT */
+            if (!is_ps) {
+                if (rnum == 0) base = "in_v0";
+                else if (rnum == 1) base = "in_v1";
+                else base = "in_v2";
+            } else {
+                base = (rnum == 0) ? "in.color" : "float4(in.uv, 0.0f, 1.0f)";
+            }
+            break;
+        case 2: snprintf(tmp, sizeof(tmp), "c[%u]", is_ps ? (rnum & 63U) : (rnum & 255U)); base = tmp; break;
+        case 3: base = is_ps ? "float4(in.uv, 0.0f, 1.0f)" : "r[0]"; break;
+        case 4: base = "oPos"; break;
+        case 5: base = "oD0"; break;
+        case 6: base = (rnum == 0 && !is_ps) ? "oT0" : "oD0"; break;
+        case 8: base = "oC0"; break;
+        default: base = "r[0]"; break;
+    }
+    if (is_dst) {
+        uint32_t mask = (tok >> 16) & 0xFU;
+        if (mask == 0 || mask == 0xFU) snprintf(buf, cap, "%s", base);
+        else {
+            char sw[6] = ".";
+            int k = 1;
+            if (mask & 1U) sw[k++] = 'x';
+            if (mask & 2U) sw[k++] = 'y';
+            if (mask & 4U) sw[k++] = 'z';
+            if (mask & 8U) sw[k++] = 'w';
+            sw[k] = '\0';
+            snprintf(buf, cap, "%s%s", base, sw);
+        }
+        return;
+    }
+    static const char ch[4] = {'x', 'y', 'z', 'w'};
+    uint32_t sw = (tok >> 16) & 0xFFU;
+    uint32_t mod = (tok >> 24) & 0xFU;
+    char sws[6];
+    if (sw == 0xE4U) sws[0] = '\0';
+    else {
+        sws[0] = '.';
+        sws[1] = ch[sw & 3U];
+        sws[2] = ch[(sw >> 2) & 3U];
+        sws[3] = ch[(sw >> 4) & 3U];
+        sws[4] = ch[(sw >> 6) & 3U];
+        sws[5] = '\0';
+    }
+    if (mod == 1U) snprintf(buf, cap, "(-(%s%s))", base, sws);
+    else if (mod == 11U) snprintf(buf, cap, "abs(%s%s)", base, sws);
+    else if (mod == 12U) snprintf(buf, cap, "(-abs(%s%s))", base, sws);
+    else snprintf(buf, cap, "%s%s", base, sws);
+}
+
+static const char *d9_mask_swiz(uint32_t dst_tok) {
+    uint32_t m = (dst_tok >> 16) & 0xFU;
+    if (m == 0 || m == 0xFU) return "";
+    static const char *const k_tbl[16] = {
+        "", ".x", ".y", ".xy", ".z", ".xz", ".yz", ".xyz",
+        ".w", ".xw", ".yw", ".xyw", ".zw", ".xzw", ".yzw", ""
+    };
+    return k_tbl[m];
+}
+
+static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps) {
+    if (!bc || !g_d3d9.mtl_dev) return nil;
+    uint32_t ver = bc[0];
+    int is_ps = ((ver >> 16) == 0xFFFFU);
+    int is_vs = ((ver >> 16) == 0xFFFEU);
+    if (!is_ps && !is_vs) return nil;
+    if (expect_ps != is_ps) return nil;
+
+    size_t cap = 32768, pos = 0;
+    char *src = (char *)malloc(cap);
+    if (!src) return nil;
+    #define EMIT(...) do { \
+        if (pos + 256 < cap) pos += (size_t)snprintf(src + pos, cap - pos, __VA_ARGS__); \
+    } while (0)
+
+    EMIT("#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct VIn { float4 pos; float4 color; float2 uv; float2 pad; };\n"
+         "struct Uniforms { float4x4 mvp; float4 info; };\n"
+         "struct VOut { float4 pos [[position]]; float4 color; float2 uv; };\n");
+    if (!is_ps) {
+        EMIT("vertex VOut d3d9_user_vs(uint vid [[vertex_id]],\n"
+             "                         constant VIn *verts [[buffer(0)]],\n"
+             "                         constant Uniforms &u [[buffer(1)]],\n"
+             "                         constant float4 *c [[buffer(2)]]) {\n"
+             "    VIn v = verts[vid];\n"
+             "    float4 r[32]; for (int i=0;i<32;i++) r[i]=float4(0.0f);\n"
+             "    float4 in_v0 = float4(v.pos.xyz, 1.0f);\n"
+             "    float4 in_v1 = v.color;\n"
+             "    float4 in_v2 = float4(v.uv, 0.0f, 1.0f);\n"
+             "    float4 oPos = float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
+             "    float4 oD0 = v.color;\n"
+             "    float4 oT0 = float4(v.uv, 0.0f, 1.0f);\n");
+    } else {
+        EMIT("fragment float4 d3d9_user_fs(VOut in [[stage_in]],\n"
+             "                             constant Uniforms &u [[buffer(1)]],\n"
+             "                             constant float4 *c [[buffer(3)]],\n"
+             "                             texture2d<float> tex0 [[texture(0)]],\n"
+             "                             sampler samp0 [[sampler(0)]]) {\n"
+             "    float4 r[32]; for (int i=0;i<32;i++) r[i]=float4(0.0f);\n"
+             "    float4 oC0 = in.color;\n");
+    }
+
+    size_t idx = 1;
+    for (int guard = 0; guard < 4096; guard++) {
+        uint32_t tok = bc[idx++];
+        uint32_t op = tok & 0xFFFFU;
+        if (op == 0xFFFFU /* D3DSIO_END */) break;
+        if (op == 0xFFFEU /* D3DSIO_COMMENT */) {
+            idx += (tok >> 16) & 0x7FFFU;
+            continue;
+        }
+        uint32_t nparam = (tok >> 24) & 0xFU;
+        if (op == 81U /* D3DSIO_DEF */) {
+            uint32_t dst = bc[idx++];
+            float f[4];
+            memcpy(f, &bc[idx], 16);
+            idx += 4;
+            uint32_t rnum = dst & 0x7FFU;
+            if ((dst & 0x70000000U) == 0x20000000U) {
+                /* Shader-embedded constant def c# */
+                EMIT("    /* def c%u */ float4 def_c%u = float4(%.7gf, %.7gf, %.7gf, %.7gf);\n",
+                     rnum, rnum, f[0], f[1], f[2], f[3]);
+                (void)rnum;
+            }
+            continue;
+        }
+        if (op == 31U /* D3DSIO_DCL */) {
+            idx += (nparam ? nparam : 2U);
+            continue;
+        }
+        if (op == 0U /* NOP */) continue;
+        if (nparam == 0 || nparam > 6U) break;
+        uint32_t p[6] = {0};
+        for (uint32_t k = 0; k < nparam; k++) p[k] = bc[idx++];
+        char dst[64], s0[64] = "float4(0.0f)", s1[64] = "float4(0.0f)", s2[64] = "float4(0.0f)";
+        d9_fmt_reg(dst, sizeof(dst), p[0], is_ps, 1);
+        if (nparam > 1) d9_fmt_reg(s0, sizeof(s0), p[1], is_ps, 0);
+        if (nparam > 2) d9_fmt_reg(s1, sizeof(s1), p[2], is_ps, 0);
+        if (nparam > 3) d9_fmt_reg(s2, sizeof(s2), p[3], is_ps, 0);
+        const char *ms = d9_mask_swiz(p[0]);
+        int sat = ((p[0] >> 20) & 1U) != 0;
+        char rhs[256] = "float4(0.0f)";
+        switch (op) {
+            case 1:  snprintf(rhs, sizeof(rhs), "(%s)", s0); break;
+            case 2:  snprintf(rhs, sizeof(rhs), "((%s) + (%s))", s0, s1); break;
+            case 3:  snprintf(rhs, sizeof(rhs), "((%s) - (%s))", s0, s1); break;
+            case 4:  snprintf(rhs, sizeof(rhs), "((%s) * (%s) + (%s))", s0, s1, s2); break;
+            case 5:  snprintf(rhs, sizeof(rhs), "((%s) * (%s))", s0, s1); break;
+            case 6:  snprintf(rhs, sizeof(rhs), "(1.0f / (%s))", s0); break;
+            case 7:  snprintf(rhs, sizeof(rhs), "rsqrt(%s)", s0); break;
+            case 8:  snprintf(rhs, sizeof(rhs), "float4(dot((%s).xyz, (%s).xyz))", s0, s1); break;
+            case 9:  snprintf(rhs, sizeof(rhs), "float4(dot((%s), (%s)))", s0, s1); break;
+            case 10: snprintf(rhs, sizeof(rhs), "min((%s), (%s))", s0, s1); break;
+            case 11: snprintf(rhs, sizeof(rhs), "max((%s), (%s))", s0, s1); break;
+            case 12: snprintf(rhs, sizeof(rhs), "step((%s), (%s) - 1e-6f)", s0, s1); break;
+            case 13: snprintf(rhs, sizeof(rhs), "step((%s), (%s))", s1, s0); break;
+            case 18: snprintf(rhs, sizeof(rhs), "mix((%s), (%s), (%s))", s2, s1, s0); break;
+            case 19: snprintf(rhs, sizeof(rhs), "fract(%s)", s0); break;
+            case 35: snprintf(rhs, sizeof(rhs), "abs(%s)", s0); break;
+            case 36: snprintf(rhs, sizeof(rhs), "float4(normalize((%s).xyz), 0.0f)", s0); break;
+            case 66: snprintf(rhs, sizeof(rhs), "tex0.sample(samp0, (%s).xy)", s0); break;
+            default: continue;
+        }
+        if (sat) EMIT("    { float4 _t = saturate(%s); %s = _t%s; }\n", rhs, dst, ms);
+        else     EMIT("    { float4 _t = (%s); %s = _t%s; }\n", rhs, dst, ms);
+    }
+
+    if (!is_ps) {
+        EMIT("    VOut o; o.pos = oPos; o.color = oD0; o.uv = oT0.xy; return o;\n}\n");
+    } else {
+        EMIT("    return oC0;\n}\n");
+    }
+    #undef EMIT
+
+    id<MTLFunction> fn = nil;
+    @autoreleasepool {
+        NSError *err = nil;
+        id<MTLLibrary> lib = [g_d3d9.mtl_dev newLibraryWithSource:[NSString stringWithUTF8String:src]
+                                                          options:nil error:&err];
+        if (lib) fn = [lib newFunctionWithName:(is_ps ? @"d3d9_user_fs" : @"d3d9_user_vs")];
+    }
+    free(src);
+    return fn;
+}
+
+static id<MTLRenderPipelineState> d9_get_active_pso(void) {
+    int blend = g_d3d9.render_states[27 /* D3DRS_ALPHABLENDENABLE */] != 0;
+    if (!g_d3d9.bound_vs && !g_d3d9.bound_ps) {
+        return (blend && g_d3d9.mtl_pso_blend) ? g_d3d9.mtl_pso_blend : g_d3d9.mtl_pso;
+    }
+    for (int i = 0; i < D3D9_MAX_PSOS; i++) {
+        if (g_d3d9_psos[i].used && g_d3d9_psos[i].vs_id == g_d3d9.bound_vs &&
+            g_d3d9_psos[i].ps_id == g_d3d9.bound_ps && g_d3d9_psos[i].blend == blend) {
+            return g_d3d9_psos[i].pso;
+        }
+    }
+    id<MTLFunction> vfn = (g_d3d9.bound_vs && g_d3d9.bound_vs < D3D9_MAX_SHADERS && g_d3d9_shaders[g_d3d9.bound_vs].mtl_fn)
+                          ? g_d3d9_shaders[g_d3d9.bound_vs].mtl_fn : g_d3d9.mtl_default_vs;
+    id<MTLFunction> ffn = (g_d3d9.bound_ps && g_d3d9.bound_ps < D3D9_MAX_SHADERS && g_d3d9_shaders[g_d3d9.bound_ps].mtl_fn)
+                          ? g_d3d9_shaders[g_d3d9.bound_ps].mtl_fn : g_d3d9.mtl_default_fs;
+    if (!vfn || !ffn) return g_d3d9.mtl_pso;
+    @autoreleasepool {
+        NSError *err = nil;
+        MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor alloc] init];
+        pd.vertexFunction = vfn;
+        pd.fragmentFunction = ffn;
+        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (blend) {
+            pd.colorAttachments[0].blendingEnabled = YES;
+            pd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            pd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            pd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            pd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        }
+        id<MTLRenderPipelineState> pso = [g_d3d9.mtl_dev newRenderPipelineStateWithDescriptor:pd error:&err];
+        if (!pso) return g_d3d9.mtl_pso;
+        for (int i = 0; i < D3D9_MAX_PSOS; i++) {
+            if (!g_d3d9_psos[i].used) {
+                g_d3d9_psos[i].used = 1;
+                g_d3d9_psos[i].vs_id = g_d3d9.bound_vs;
+                g_d3d9_psos[i].ps_id = g_d3d9.bound_ps;
+                g_d3d9_psos[i].blend = blend;
+                g_d3d9_psos[i].pso = pso;
+                break;
+            }
+        }
+        return pso;
+    }
+}
+
+static void d9d_CreateShaderCommon(CPU64 *c, int is_ps) {
+    uint32_t fn_va = x86_arg(c, 1), out = x86_arg(c, 2);
+    stdcall_clean(c, 3);
+    if (!fn_va || !out) { c->rax = 0x80070057U; return; }
+    for (int i = 1; i < D3D9_MAX_SHADERS; i++) {
+        if (!g_d3d9_shaders[i].used) {
+            g_d3d9_shaders[i].used = 1;
+            g_d3d9_shaders[i].is_ps = is_ps;
+            g_d3d9_shaders[i].mtl_fn = d9_compile_bytecode((const uint32_t *)RT_PTR(fn_va), is_ps);
+            W32(out, com32_alloc_obj(g_vt_shd9, (uint32_t)i, is_ps ? 0xD907U : 0xD906U));
+            c->rax = 0;
+            return;
+        }
+    }
+    c->rax = 0x8007000EU;
+}
+static void d9d_CreateVertexShader(CPU64 *c, void *ud) { (void)ud; d9d_CreateShaderCommon(c, 0); }
+static void d9d_CreatePixelShader(CPU64 *c, void *ud)  { (void)ud; d9d_CreateShaderCommon(c, 1); }
+static void d9d_SetVertexShader(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t sh = x86_arg(c, 1); stdcall_clean(c, 2);
+    g_d3d9.bound_vs = sh ? R32(sh + 4U) : 0U;
+    c->rax = 0;
+}
+static void d9d_GetVertexShader(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (out) W32(out, 0);
+    c->rax = 0;
+}
+static void d9d_SetPixelShader(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t sh = x86_arg(c, 1); stdcall_clean(c, 2);
+    g_d3d9.bound_ps = sh ? R32(sh + 4U) : 0U;
+    c->rax = 0;
+}
+static void d9d_GetPixelShader(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (out) W32(out, 0);
+    c->rax = 0;
+}
+static void d9d_SetVSConstF(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
+    stdcall_clean(c, 4);
+    if (data && start < 256U) {
+        if (start + cnt > 256U) cnt = 256U - start;
+        memcpy(g_d3d9.vs_consts[start], RT_PTR(data), cnt * 16U);
+    }
+    c->rax = 0;
+}
+static void d9d_GetVSConstF(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
+    stdcall_clean(c, 4);
+    if (data && start < 256U) {
+        if (start + cnt > 256U) cnt = 256U - start;
+        memcpy(RT_PTR(data), g_d3d9.vs_consts[start], cnt * 16U);
+    }
+    c->rax = 0;
+}
+static void d9d_SetPSConstF(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
+    stdcall_clean(c, 4);
+    if (data && start < 64U) {
+        if (start + cnt > 64U) cnt = 64U - start;
+        memcpy(g_d3d9.ps_consts[start], RT_PTR(data), cnt * 16U);
+    }
+    c->rax = 0;
+}
+static void d9d_GetPSConstF(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t start = x86_arg(c, 1), data = x86_arg(c, 2), cnt = x86_arg(c, 3);
+    stdcall_clean(c, 4);
+    if (data && start < 64U) {
+        if (start + cnt > 64U) cnt = 64U - start;
+        memcpy(RT_PTR(data), g_d3d9.ps_consts[start], cnt * 16U);
+    }
+    c->rax = 0;
+}
+
 static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, uint32_t stride,
                            const uint8_t *idx_ptr, int idx_32, int base_v) {
     if (!g_d3d9.mtl_q || !g_d3d9.mtl_rt || !g_d3d9.mtl_pso || !vbase || stride == 0 || pcnt == 0) return;
@@ -669,15 +1017,16 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
         rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
         rp.colorAttachments[0].storeAction = MTLStoreActionStore;
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
-        id<MTLRenderPipelineState> pso = (g_d3d9.render_states[27 /* D3DRS_ALPHABLENDENABLE */] && g_d3d9.mtl_pso_blend)
-                                         ? g_d3d9.mtl_pso_blend : g_d3d9.mtl_pso;
+        id<MTLRenderPipelineState> pso = d9_get_active_pso();
         [enc setRenderPipelineState:pso];
         id<MTLBuffer> vbuf = [g_d3d9.mtl_dev newBufferWithBytes:verts
                                                          length:nverts * sizeof(D3D9MtlVert)
                                                         options:MTLResourceStorageModeShared];
         [enc setVertexBuffer:vbuf offset:0 atIndex:0];
         [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
+        [enc setVertexBytes:g_d3d9.vs_consts length:sizeof(g_d3d9.vs_consts) atIndex:2];
         [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];
+        [enc setFragmentBytes:g_d3d9.ps_consts length:sizeof(g_d3d9.ps_consts) atIndex:3];
         if (tex) [enc setFragmentTexture:tex atIndex:0];
         if (g_d3d9.mtl_samp) [enc setFragmentSamplerState:g_d3d9.mtl_samp atIndex:0];
         [enc drawPrimitives:mt vertexStart:0 vertexCount:nverts];
@@ -820,10 +1169,10 @@ static void d3d9_init_vtables(void) {
         d9d_DrawPrimitive, d9d_DrawIndexedPrimitive,        /* 81..82 */
         d9d_DrawPrimitiveUP, d9d_DrawIndexedPrimitiveUP,    /* 83..84 */
         d9_ok_7, d9_ok_3, d9_ok_2, d9_ok_2, d9d_SetFVF, d9d_GetFVF, /* 85..90 */
-        d9_ok_3, d9_ok_2, d9_ok_2,                          /* 91..93 */
-        d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_4, /* 94..99 */
+        d9d_CreateVertexShader, d9d_SetVertexShader, d9d_GetVertexShader, /* 91..93 */
+        d9d_SetVSConstF, d9d_GetVSConstF, d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_4, /* 94..99 */
         d9d_SetStreamSource, d9_ok_5, d9_ok_3, d9_ok_3, d9d_SetIndices, d9_ok_2, /* 100..105 */
-        d9_ok_3, d9_ok_2, d9_ok_2, d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_4, /* 106..114 */
+        d9d_CreatePixelShader, d9d_SetPixelShader, d9d_GetPixelShader, d9d_SetPSConstF, d9d_GetPSConstF, d9_ok_4, d9_ok_4, d9_ok_4, d9_ok_4, /* 106..114 */
         d9_ok_4, d9_ok_4, d9_ok_2, d9_ok_3                  /* 115..118 */
     };
     static const RTShimFn buf_fns[14] = {
@@ -842,11 +1191,15 @@ static void d3d9_init_vtables(void) {
         d9_ok_2, d9_ok_5, d9_ok_4, d9_ok_2, d9_ok_2, d9_ok_1, d9_ok_1, d9_ok_1,
         d9_ok_3, d9s_GetDesc, d9s_LockRect, d9s_UnlockRect, d9_ok_2, d9_ok_2
     };
+    static const RTShimFn shd_fns[5] = {
+        d9_unk_QI, d9_unk_AddRef, d9_unk_Release, d9_ok_2, d9_ok_3
+    };
     g_vt_d3d9  = com32_build_vtable("IDirect3D9", d9_fns, 17);
     g_vt_dev9  = com32_build_vtable("IDirect3DDevice9", dev_fns, 119);
     g_vt_buf9  = com32_build_vtable("IDirect3DBuffer9", buf_fns, 14);
     g_vt_tex9  = com32_build_vtable("IDirect3DTexture9", tex_fns, 22);
     g_vt_surf9 = com32_build_vtable("IDirect3DSurface9", surf_fns, 17);
+    g_vt_shd9  = com32_build_vtable("IDirect3DShader9", shd_fns, 5);
 }
 
 static void s32_Direct3DCreate9(CPU64 *c, void *ud) {

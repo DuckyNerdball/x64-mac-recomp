@@ -346,6 +346,7 @@ def test_win32_smoke(tmp: str) -> None:
     k32_lib = _make_stdcall_lib32(lld_link, tmp, "kernel32.dll", [
         "_ExitProcess@4", "_GetProcessHeap@0", "_HeapAlloc@12", "_HeapFree@12",
         "_TlsAlloc@0", "_TlsSetValue@8", "_TlsGetValue@4", "_GetTickCount@0",
+        "_RaiseException@16",
     ])
     u32_lib = _make_stdcall_lib32(lld_link, tmp, "user32.dll", [
         "_RegisterClassA@4", "_CreateWindowExA@48", "_ShowWindow@8", "_DestroyWindow@4",

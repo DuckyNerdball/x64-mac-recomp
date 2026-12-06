@@ -249,6 +249,10 @@ static void msgq_push(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     g_msg_tail = next;
 }
 
+void win32_ui32_post_command(uint32_t hwnd, uint32_t cmd_id) {
+    msgq_push(hwnd, WM_COMMAND, cmd_id & 0xFFFFU, 0);
+}
+
 static int msgq_pop(Msg32 *out, int remove_flag) {
     if (g_msg_head == g_msg_tail) return 0;
     *out = g_msgq[g_msg_head];
@@ -673,11 +677,34 @@ static void u32_AppendMenuCommon(CPU64 *c, int wide) {
 static void u32_AppendMenuA(CPU64 *c, void *ud) { (void)ud; u32_AppendMenuCommon(c, 0); }
 static void u32_AppendMenuW(CPU64 *c, void *ud) { (void)ud; u32_AppendMenuCommon(c, 1); }
 static void u32_InsertModifyMenu(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 5); c->rax = 1; }
+static void ui32_sync_native_menu(uint32_t hwnd, uint32_t hm) {
+    Win32Menu *top = menu_from_hmenu(hm);
+    if (!top || win32_ui32_is_headless()) return;
+    const char *top_t[UI32_MAX_MENU_ITMS];
+    const char *itm_t[UI32_MAX_MENU_ITMS * 4];
+    uint32_t    itm_id[UI32_MAX_MENU_ITMS * 4];
+    int         itm_top[UI32_MAX_MENU_ITMS * 4];
+    int nt = 0, ni = 0;
+    for (int i = 0; i < top->count && nt < UI32_MAX_MENU_ITMS; i++) {
+        top_t[nt] = top->items[i].text[0] ? top->items[i].text : "Menu";
+        Win32Menu *sub = top->items[i].submenu ? menu_from_hmenu(top->items[i].submenu) : NULL;
+        if (sub) {
+            for (int j = 0; j < sub->count && ni < UI32_MAX_MENU_ITMS * 4; j++) {
+                itm_t[ni] = sub->items[j].text;
+                itm_id[ni] = sub->items[j].id;
+                itm_top[ni] = nt;
+                ni++;
+            }
+        }
+        nt++;
+    }
+    mac32_native_sync_win32_menu(hwnd, top_t, nt, itm_t, itm_id, itm_top, ni);
+}
 static void u32_SetMenu(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t hwnd = x86_arg(c, 0), hm = x86_arg(c, 1); stdcall_clean(c, 2);
     Win32Wnd *w = wnd_from_hwnd(hwnd);
-    if (w) w->hmenu = hm;
+    if (w) { w->hmenu = hm; ui32_sync_native_menu(hwnd, hm); }
     c->rax = w ? 1 : 0;
 }
 static void u32_GetMenu(CPU64 *c, void *ud) {
@@ -724,7 +751,13 @@ static void u32_GetMenuState(CPU64 *c, void *ud) {
     }
     c->rax = 0xFFFFFFFFU;
 }
-static void u32_DrawMenuBar(CPU64 *c, void *ud)    { (void)ud; stdcall_clean(c, 1); c->rax = 1; }
+static void u32_DrawMenuBar(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t hwnd = x86_arg(c, 0); stdcall_clean(c, 1);
+    Win32Wnd *w = wnd_from_hwnd(hwnd);
+    if (w && w->hmenu) ui32_sync_native_menu(hwnd, w->hmenu);
+    c->rax = 1;
+}
 static void u32_TrackPopupMenu(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 7); c->rax = 1; }
 
 /* ---- Dialogs ---- */
@@ -830,14 +863,21 @@ static void u32_IsDlgButtonChecked(CPU64 *c, void *ud) {
     c->rax = ct ? ct->checked : 0;
 }
 static void u32_SendDlgItemMessage(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 5); c->rax = 0; }
+static void u32_MessageBoxA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *msg = x86_cstr(x86_arg(c, 1)), *cap = x86_cstr(x86_arg(c, 2));
+    uint32_t type = x86_arg(c, 3);
+    stdcall_clean(c, 4);
+    c->rax = (uint32_t)mac32_native_alert(cap ? cap : "", msg ? msg : "", type);
+}
 static void u32_MessageBoxW(CPU64 *c, void *ud) {
     (void)ud;
     char msg[256], cap[128];
     x86_w16_to_u8(x86_arg(c, 1), msg, sizeof(msg));
     x86_w16_to_u8(x86_arg(c, 2), cap, sizeof(cap));
+    uint32_t type = x86_arg(c, 3);
     stdcall_clean(c, 4);
-    fprintf(stderr, "[MessageBoxW32] %s: %s\n", cap, msg);
-    c->rax = 1; /* IDOK */
+    c->rax = (uint32_t)mac32_native_alert(cap, msg, type);
 }
 
 /* ---- GDI32 (real ARGB8888 surfaces + DIBSection + Blit) ---- */
@@ -1189,7 +1229,7 @@ static const Shim32Entry k_win32_ui32_shims[] = {
     {"SetDlgItemInt", u32_SetDlgItemInt}, {"GetDlgItemInt", u32_GetDlgItemInt},
     {"CheckDlgButton", u32_CheckDlgButton}, {"IsDlgButtonChecked", u32_IsDlgButtonChecked},
     {"SendDlgItemMessageA", u32_SendDlgItemMessage}, {"SendDlgItemMessageW", u32_SendDlgItemMessage},
-    {"MessageBoxW", u32_MessageBoxW},
+    {"MessageBoxA", u32_MessageBoxA}, {"MessageBoxW", u32_MessageBoxW},
     /* GDI32 */
     {"GetDC", g32_GetDC}, {"ReleaseDC", g32_ReleaseDC},
     {"BeginPaint", g32_BeginPaint}, {"EndPaint", g32_EndPaint},

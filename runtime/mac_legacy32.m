@@ -79,6 +79,123 @@ static MacMemRec32       g_mems[MAC32_MAX_HNDLS];
 static uint32_t          g_cur_port = 0;
 static int               g_app_loop_quit = 0;
 
+/* ---- Native macOS AppKit Menu Action Target + NSAlert / NSMenu / Carbon NSWindow helpers ---- */
+@interface Mac32MenuTarget : NSObject
+- (void)onWin32MenuItem:(id)sender;
+@end
+
+@implementation Mac32MenuTarget
+- (void)onWin32MenuItem:(id)sender {
+    NSMenuItem *it = (NSMenuItem *)sender;
+    NSNumber *hwndNum = (NSNumber *)it.representedObject;
+    uint32_t hwnd = hwndNum ? [hwndNum unsignedIntValue] : 0U;
+    uint32_t cmd  = (uint32_t)it.tag;
+    win32_ui32_post_command(hwnd, cmd);
+}
+@end
+
+static Mac32MenuTarget *g_menu_target = nil;
+
+static void mac32_ensure_nsapp(void) {
+    if (win32_ui32_is_headless()) return;
+    @autoreleasepool {
+        if (!NSApp) {
+            [NSApplication sharedApplication];
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        }
+        if (!g_menu_target) g_menu_target = [[Mac32MenuTarget alloc] init];
+    }
+}
+
+int mac32_native_alert(const char *caption, const char *text, uint32_t mb_type) {
+    if (win32_ui32_is_headless()) {
+        fprintf(stderr, "[MessageBox32] %s: %s\n", caption ? caption : "", text ? text : "");
+        return 1; /* IDOK */
+    }
+    @autoreleasepool {
+        mac32_ensure_nsapp();
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithUTF8String:(caption && caption[0]) ? caption : "Notice"];
+        alert.informativeText = [NSString stringWithUTF8String:text ? text : ""];
+        uint32_t btns = mb_type & 0x0FU;
+        if (btns == 1U /* MB_OKCANCEL */) {
+            [alert addButtonWithTitle:@"OK"];
+            [alert addButtonWithTitle:@"Cancel"];
+            NSModalResponse r = [alert runModal];
+            return (r == NSAlertFirstButtonReturn) ? 1 : 2;
+        } else if (btns == 4U /* MB_YESNO */) {
+            [alert addButtonWithTitle:@"Yes"];
+            [alert addButtonWithTitle:@"No"];
+            NSModalResponse r = [alert runModal];
+            return (r == NSAlertFirstButtonReturn) ? 6 : 7;
+        }
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return 1;
+    }
+}
+
+void mac32_native_sync_win32_menu(uint32_t hwnd, const char **top_titles, int top_count,
+                                  const char **item_titles, const uint32_t *item_ids,
+                                  const int *item_top_idx, int item_count) {
+    if (win32_ui32_is_headless() || top_count <= 0) return;
+    @autoreleasepool {
+        mac32_ensure_nsapp();
+        NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
+        NSMenuItem *appHolder = [[NSMenuItem alloc] initWithTitle:@"App" action:nil keyEquivalent:@""];
+        NSMenu *appSub = [[NSMenu alloc] initWithTitle:@"App"];
+        [appSub addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+        appHolder.submenu = appSub;
+        [bar addItem:appHolder];
+
+        for (int t = 0; t < top_count; t++) {
+            NSString *tt = [NSString stringWithUTF8String:top_titles[t] ? top_titles[t] : "Menu"];
+            tt = [tt stringByReplacingOccurrencesOfString:@"&" withString:@""];
+            NSMenuItem *holder = [[NSMenuItem alloc] initWithTitle:tt action:nil keyEquivalent:@""];
+            NSMenu *sub = [[NSMenu alloc] initWithTitle:tt];
+            for (int j = 0; j < item_count; j++) {
+                if (item_top_idx[j] != t) continue;
+                const char *raw = item_titles[j];
+                if (!raw || !raw[0]) { [sub addItem:[NSMenuItem separatorItem]]; continue; }
+                NSString *it_t = [[NSString stringWithUTF8String:raw] stringByReplacingOccurrencesOfString:@"&" withString:@""];
+                NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:it_t
+                                                            action:@selector(onWin32MenuItem:)
+                                                     keyEquivalent:@""];
+                mi.target = g_menu_target;
+                mi.tag = (NSInteger)item_ids[j];
+                mi.representedObject = @(hwnd);
+                [sub addItem:mi];
+            }
+            holder.submenu = sub;
+            [bar addItem:holder];
+        }
+        [NSApp setMainMenu:bar];
+    }
+}
+
+static id mac32_unwrap_obj(uint32_t h);
+
+static void cwnd_sync_native_fb(CarbonWnd32 *w) {
+    if (!w || !w->fb || !w->ns_win_handle || win32_ui32_is_headless()) return;
+    @autoreleasepool {
+        NSWindow *nsw = (NSWindow *)mac32_unwrap_obj(w->ns_win_handle);
+        if (!nsw) return;
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, w->fb, (size_t)w->w * (size_t)w->h * 4U, NULL);
+        CGImageRef img = CGImageCreate((size_t)w->w, (size_t)w->h, 8, 32, (size_t)w->w * 4U, cs,
+                                       kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+                                       prov, NULL, false, kCGRenderingIntentDefault);
+        if (img) {
+            NSImage *nsi = [[NSImage alloc] initWithCGImage:img size:NSMakeSize(w->w, w->h)];
+            NSImageView *iv = (NSImageView *)nsw.contentView;
+            if ([iv isKindOfClass:[NSImageView class]]) iv.image = nsi;
+            CGImageRelease(img);
+        }
+        CGDataProviderRelease(prov);
+        CGColorSpaceRelease(cs);
+    }
+}
+
 /* ---- 32-bit <-> 64-bit native Cocoa/CF object bridge ---- */
 static uint32_t mac32_wrap_obj(id obj) {
     if (!obj) return 0;
@@ -290,6 +407,21 @@ static uint32_t cwnd_create(int16_t top, int16_t left, int16_t bottom, int16_t r
                 for (int k = 0; k < w->w * w->h; k++) w->fb[k] = 0xFFFFFFFFU;
             }
             if (title) snprintf(w->title, sizeof(w->title), "%s", title);
+            if (!win32_ui32_is_headless()) {
+                @autoreleasepool {
+                    mac32_ensure_nsapp();
+                    NSRect rc = NSMakeRect(left, top, w->w, w->h);
+                    NSWindow *nsw = [[NSWindow alloc] initWithContentRect:rc
+                                                                styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
+                                                                  backing:NSBackingStoreBuffered
+                                                                    defer:NO];
+                    nsw.title = [NSString stringWithUTF8String:w->title[0] ? w->title : "Carbon Window"];
+                    NSImageView *iv = [[NSImageView alloc] initWithFrame:NSMakeRect(0, 0, w->w, w->h)];
+                    iv.imageScaling = NSImageScaleAxesIndependently;
+                    nsw.contentView = iv;
+                    w->ns_win_handle = mac32_wrap_obj(nsw);
+                }
+            }
             uint32_t ref = MAC32_WND_BASE + (uint32_t)i;
             if (!g_cur_port) g_cur_port = ref;
             return ref;
@@ -336,12 +468,26 @@ static void m32_DisposeWindow(CPU64 *c, void *ud) {
 static void m32_ShowWindow(CPU64 *c, void *ud) {
     (void)ud;
     CarbonWnd32 *w = cwnd_from_ref(x86_arg(c, 0));
-    if (w) w->visible = 1;
+    if (w) {
+        w->visible = 1;
+        if (w->ns_win_handle && !win32_ui32_is_headless()) {
+            @autoreleasepool {
+                NSWindow *nsw = (NSWindow *)mac32_unwrap_obj(w->ns_win_handle);
+                [nsw makeKeyAndOrderFront:nil];
+                cwnd_sync_native_fb(w);
+            }
+        }
+    }
 }
 static void m32_HideWindow(CPU64 *c, void *ud) {
     (void)ud;
     CarbonWnd32 *w = cwnd_from_ref(x86_arg(c, 0));
-    if (w) w->visible = 0;
+    if (w) {
+        w->visible = 0;
+        if (w->ns_win_handle && !win32_ui32_is_headless()) {
+            @autoreleasepool { [(NSWindow *)mac32_unwrap_obj(w->ns_win_handle) orderOut:nil]; }
+        }
+    }
 }
 static void m32_SelectWindow(CPU64 *c, void *ud) { (void)c; (void)ud; }
 static void m32_SetWindowTitleWithCFString(CPU64 *c, void *ud) {
@@ -350,6 +496,11 @@ static void m32_SetWindowTitleWithCFString(CPU64 *c, void *ud) {
     CFTypeRef s = mac32_unwrap_cf(x86_arg(c, 1));
     if (w && s && CFGetTypeID(s) == CFStringGetTypeID()) {
         CFStringGetCString((CFStringRef)s, w->title, sizeof(w->title), kCFStringEncodingUTF8);
+        if (w->ns_win_handle && !win32_ui32_is_headless()) {
+            @autoreleasepool {
+                [(NSWindow *)mac32_unwrap_obj(w->ns_win_handle) setTitle:[NSString stringWithUTF8String:w->title]];
+            }
+        }
     }
     c->rax = 0;
 }
@@ -489,7 +640,11 @@ static void m32_LineTo(CPU64 *c, void *ud) {
     CarbonWnd32 *w = cwnd_from_ref(g_cur_port);
     if (w) { w->pen_x = (int16_t)x86_arg(c, 0); w->pen_y = (int16_t)x86_arg(c, 1); }
 }
-static void m32_QDFlushPortBuffer(CPU64 *c, void *ud) { (void)c; (void)ud; }
+static void m32_QDFlushPortBuffer(CPU64 *c, void *ud) {
+    (void)ud;
+    CarbonWnd32 *w = cwnd_from_ref(x86_arg(c, 0) ? x86_arg(c, 0) : g_cur_port);
+    if (w) cwnd_sync_native_fb(w);
+}
 
 /* Carbon Menus */
 static void m32_CreateNewMenu(CPU64 *c, void *ud) {
@@ -540,6 +695,29 @@ static void m32_SetMenuItemCommandID(CPU64 *c, void *ud) {
     int idx = (int)(uint16_t)x86_arg(c, 1) - 1;
     if (m && idx >= 0 && idx < m->item_count) { m->cmd_ids[idx] = x86_arg(c, 2); c->rax = 0; }
     else c->rax = (uint32_t)-50;
+}
+static void m32_DrawMenuBar(CPU64 *c, void *ud) {
+    (void)c; (void)ud;
+    if (win32_ui32_is_headless()) return;
+    @autoreleasepool {
+        mac32_ensure_nsapp();
+        NSMenu *bar = [[NSMenu alloc] initWithTitle:@""];
+        for (int i = 1; i < MAC32_MAX_MENUS; i++) {
+            if (!g_cmenus[i].used) continue;
+            NSString *mt = [NSString stringWithUTF8String:g_cmenus[i].title[0] ? g_cmenus[i].title : "Menu"];
+            NSMenuItem *holder = [[NSMenuItem alloc] initWithTitle:mt action:nil keyEquivalent:@""];
+            NSMenu *sub = [[NSMenu alloc] initWithTitle:mt];
+            for (int j = 0; j < g_cmenus[i].item_count; j++) {
+                NSString *it = [NSString stringWithUTF8String:g_cmenus[i].items[j]];
+                NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:it action:nil keyEquivalent:@""];
+                mi.tag = (NSInteger)g_cmenus[i].cmd_ids[j];
+                [sub addItem:mi];
+            }
+            holder.submenu = sub;
+            [bar addItem:holder];
+        }
+        if (bar.numberOfItems > 0) [NSApp setMainMenu:bar];
+    }
 }
 static void m32_noop_0(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
 
@@ -792,20 +970,103 @@ static void m32_objc_msgSend(CPU64 *c, void *ud) {
             c->rax = mac32_wrap_obj(res);
             return;
         }
-        /* Generic zero-arg fallback if receiver responds to selector */
+        /* Generic dynamic NSInvocation bridge for ANY native Cocoa selector & arguments! */
         if ([recv respondsToSelector:sel]) {
             NSMethodSignature *sig = [recv methodSignatureForSelector:sel];
-            if (sig && sig.numberOfArguments == 2) {
-                const char *rt = sig.methodReturnType;
-                if (rt && rt[0] == '@') {
-                    c->rax = mac32_wrap_obj(((id (*)(id, SEL))objc_msgSend)(recv, sel));
-                } else if (rt && rt[0] == 'v') {
-                    ((void (*)(id, SEL))objc_msgSend)(recv, sel);
-                    c->rax = 0;
-                } else {
-                    c->rax = (uint32_t)((NSUInteger (*)(id, SEL))objc_msgSend)(recv, sel);
+            if (sig) {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setTarget:recv];
+                [inv setSelector:sel];
+                int slot = 2;
+                NSUInteger nargs = sig.numberOfArguments;
+                /* Hold strong refs for bridged objects across [inv invoke]. */
+                id tmp_objs[16] = {nil};
+                int ntmp = 0;
+                int ok = 1;
+                for (NSUInteger i = 2; i < nargs && ok; i++) {
+                    const char *at = [sig getArgumentTypeAtIndex:i];
+                    while (at && (*at == 'r' || *at == 'n' || *at == 'N' || *at == 'o' || *at == 'O' || *at == 'R' || *at == 'V')) at++;
+                    if (!at) { ok = 0; break; }
+                    char ch = at[0];
+                    if (ch == '@' || ch == '#') {
+                        id arg = mac32_unwrap_obj(x86_arg(c, slot++));
+                        if (ntmp < 16) tmp_objs[ntmp++] = arg;
+                        [inv setArgument:&arg atIndex:(NSInteger)i];
+                    } else if (ch == ':') {
+                        SEL sarg = mac32_unwrap_sel(x86_arg(c, slot++));
+                        [inv setArgument:&sarg atIndex:(NSInteger)i];
+                    } else if (ch == '*') {
+                        const char *cs = x86_cstr(x86_arg(c, slot++));
+                        [inv setArgument:&cs atIndex:(NSInteger)i];
+                    } else if (ch == 'c' || ch == 'B') {
+                        BOOL b = x86_arg(c, slot++) != 0;
+                        [inv setArgument:&b atIndex:(NSInteger)i];
+                    } else if (ch == 's' || ch == 'S') {
+                        int16_t v = (int16_t)x86_arg(c, slot++);
+                        [inv setArgument:&v atIndex:(NSInteger)i];
+                    } else if (ch == 'i' || ch == 'I') {
+                        int32_t v = (int32_t)x86_arg(c, slot++);
+                        [inv setArgument:&v atIndex:(NSInteger)i];
+                    } else if (ch == 'l' || ch == 'q') {
+                        int64_t v = (int64_t)(int32_t)x86_arg(c, slot++);
+                        [inv setArgument:&v atIndex:(NSInteger)i];
+                    } else if (ch == 'L' || ch == 'Q') {
+                        uint64_t v = (uint64_t)x86_arg(c, slot++);
+                        [inv setArgument:&v atIndex:(NSInteger)i];
+                    } else if (ch == 'f') {
+                        float fv = x86_arg_f32(c, slot++);
+                        [inv setArgument:&fv atIndex:(NSInteger)i];
+                    } else if (ch == 'd') {
+                        uint64_t bits = (uint64_t)x86_arg(c, slot) | ((uint64_t)x86_arg(c, slot + 1) << 32);
+                        slot += 2;
+                        double dv = 0.0; memcpy(&dv, &bits, 8);
+                        [inv setArgument:&dv atIndex:(NSInteger)i];
+                    } else if (ch == '{' && strstr(at, "CGRect")) {
+                        NSRect rc = NSMakeRect(x86_arg_f32(c, slot), x86_arg_f32(c, slot + 1),
+                                               x86_arg_f32(c, slot + 2), x86_arg_f32(c, slot + 3));
+                        slot += 4;
+                        [inv setArgument:&rc atIndex:(NSInteger)i];
+                    } else if (ch == '{' && (strstr(at, "CGPoint") || strstr(at, "CGSize"))) {
+                        NSPoint pt = NSMakePoint(x86_arg_f32(c, slot), x86_arg_f32(c, slot + 1));
+                        slot += 2;
+                        [inv setArgument:&pt atIndex:(NSInteger)i];
+                    } else {
+                        uintptr_t pv = (uintptr_t)RT_PTR(x86_arg(c, slot++));
+                        [inv setArgument:&pv atIndex:(NSInteger)i];
+                    }
                 }
-                return;
+                if (ok) {
+                    [inv invoke];
+                    const char *rt = sig.methodReturnType;
+                    while (rt && (*rt == 'r' || *rt == 'V')) rt++;
+                    if (rt && (rt[0] == '@' || rt[0] == '#')) {
+                        __unsafe_unretained id res = nil;
+                        [inv getReturnValue:&res];
+                        c->rax = mac32_wrap_obj(res);
+                    } else if (rt && rt[0] == '*') {
+                        const char *cs = NULL;
+                        [inv getReturnValue:&cs];
+                        c->rax = mac32_alloc_cstr(cs);
+                    } else if (rt && rt[0] == 'v') {
+                        c->rax = 0;
+                    } else if (rt && (rt[0] == 'c' || rt[0] == 'B')) {
+                        BOOL bv = NO;
+                        [inv getReturnValue:&bv];
+                        c->rax = bv ? 1U : 0U;
+                    } else if (rt && (rt[0] == 'q' || rt[0] == 'Q' || rt[0] == 'l' || rt[0] == 'L')) {
+                        uint64_t rv = 0;
+                        [inv getReturnValue:&rv];
+                        c->rax = (uint32_t)rv;
+                    } else if (rt && (rt[0] == 'i' || rt[0] == 'I' || rt[0] == 's' || rt[0] == 'S')) {
+                        uint32_t rv = 0;
+                        [inv getReturnValue:&rv];
+                        c->rax = rv;
+                    } else {
+                        c->rax = 0;
+                    }
+                    (void)tmp_objs;
+                    return;
+                }
             }
         }
     }
@@ -862,7 +1123,7 @@ static const Shim32Entry k_mac_legacy32_shims[] = {
     {"_CountMenuItems", m32_CountMenuItems},
     {"_GetMenuItemCommandID", m32_GetMenuItemCommandID},
     {"_SetMenuItemCommandID", m32_SetMenuItemCommandID},
-    {"_DeleteMenu", m32_noop_0}, {"_ClearMenuBar", m32_noop_0}, {"_DrawMenuBar", m32_noop_0},
+    {"_DeleteMenu", m32_noop_0}, {"_ClearMenuBar", m32_noop_0}, {"_DrawMenuBar", m32_DrawMenuBar},
     /* QuickDraw */
     {"_SetPort", m32_SetPort}, {"_GetPort", m32_GetPort},
     {"_RGBForeColor", m32_RGBForeColor}, {"_RGBBackColor", m32_RGBBackColor},

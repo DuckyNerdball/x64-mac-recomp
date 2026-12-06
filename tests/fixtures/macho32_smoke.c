@@ -129,13 +129,22 @@ int main(int argc, char **argv) {
                              sel_registerName("initWithTitle:action:keyEquivalent:"), s1, (void *)0, s2);
     objc_msgSend(nsm, sel_registerName("addItem:"), nsi);
 
+    /* Dynamic NSInvocation Cocoa selectors (not hardcoded in fast-path) */
+    int has_pfx = (int)(uintptr_t)objc_msgSend(s3, sel_registerName("hasPrefix:"), s1);
+    void *s_up  = objc_msgSend(s3, sel_registerName("uppercaseString"));
+    const char *up_str = (const char *)objc_msgSend(s_up, sel_registerName("UTF8String"));
+    void *cls_data = objc_getClass("NSData");
+    void *dat = objc_msgSend(cls_data, sel_registerName("dataWithBytes:length:"), "ABCD", 4);
+    int dat_len = (int)(uintptr_t)objc_msgSend(dat, sel_registerName("length"));
+
     int ok = (acc == 360 && sq == 91 &&
               cf_len == 8 && strcmp(tbuf, "Carbon32") == 0 &&
               (qd_px.red >> 8) == 0xE5U && (qd_px.green >> 8) == 0x33U && (qd_px.blue >> 8) == 0x1AU &&
               mcnt == 1 && mcmd == 0x71756974U && g_carbon_ev_fired == 99 && mem_ok &&
-              cocoa_str != 0 && strcmp(cocoa_str, "Cocoa32") == 0 && cocoa_val == 42 && nsm != 0);
-    printf("MACHO32_SMOKE %s acc=%d sq=%d carbon='%s' qd=(%x,%x,%x) ev=%d cocoa='%s':%d\n",
+              cocoa_str != 0 && strcmp(cocoa_str, "Cocoa32") == 0 && cocoa_val == 42 && nsm != 0 &&
+              has_pfx == 1 && up_str != 0 && strcmp(up_str, "COCOA32") == 0 && dat_len == 4);
+    printf("MACHO32_SMOKE %s acc=%d sq=%d carbon='%s' qd=(%x,%x,%x) ev=%d cocoa='%s':%d inv=('%s',%d)\n",
            ok ? "PASS" : "FAIL", acc, sq, tbuf, qd_px.red >> 8, qd_px.green >> 8, qd_px.blue >> 8,
-           g_carbon_ev_fired, cocoa_str ? cocoa_str : "", cocoa_val);
+           g_carbon_ev_fired, cocoa_str ? cocoa_str : "", cocoa_val, up_str ? up_str : "", dat_len);
     return ok ? 0 : 2;
 }

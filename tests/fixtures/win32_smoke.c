@@ -38,6 +38,7 @@ __declspec(dllimport) uint32_t __stdcall TlsAlloc(void);
 __declspec(dllimport) int      __stdcall TlsSetValue(uint32_t idx, void *val);
 __declspec(dllimport) void    *__stdcall TlsGetValue(uint32_t idx);
 __declspec(dllimport) uint32_t __stdcall GetTickCount(void);
+__declspec(dllimport) void     __stdcall RaiseException(uint32_t code, uint32_t flags, uint32_t nargs, const uint32_t *args);
 /* User32 */
 __declspec(dllimport) uint32_t __stdcall RegisterClassA(const WNDCLASSA32 *wc);
 __declspec(dllimport) uint32_t __stdcall CreateWindowExA(uint32_t ex, const char *cls, const char *title,
@@ -75,6 +76,13 @@ __declspec(dllimport) int      __cdecl   printf(const char *fmt, ...);
 
 static volatile int g_wm_create_seen = 0;
 static volatile int g_wm_cmd_seen = 0;
+static volatile uint32_t g_seh32_code = 0;
+
+static uint32_t __cdecl test_seh32_handler(uint32_t *er, void *frame, void *ctx, void *disp) {
+    (void)frame; (void)ctx; (void)disp;
+    if (er) g_seh32_code = er[0];
+    return 0U; /* ExceptionContinueExecution */
+}
 
 static uint32_t __stdcall test_wndproc(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
     if (msg == 0x0001U) { g_wm_create_seen = 1; return 0; }
@@ -120,6 +128,9 @@ typedef int32_t (__stdcall *D9D_PresentFn)(void *, void *, void *, uint32_t, voi
 typedef int32_t (__stdcall *D9D_GetBBFn)(void *, uint32_t, uint32_t, uint32_t, void **);
 typedef int32_t (__stdcall *D9S_LockFn)(void *, D3DLOCKED_RECT32 *, void *, uint32_t);
 typedef int32_t (__stdcall *D9S_UnlockFn)(void *);
+typedef int32_t (__stdcall *D9D_CreateShdFn)(void *, const uint32_t *, void **);
+typedef int32_t (__stdcall *D9D_SetShdFn)(void *, void *);
+typedef int32_t (__stdcall *D9D_SetConstFFn)(void *, uint32_t, const float *, uint32_t);
 
 int __cdecl main(void) {
     /* 1. Core Win32 kernel32/TLS/TEB */
@@ -194,10 +205,10 @@ int __cdecl main(void) {
         }
     }
 
-    /* 4. Direct3D 9 -> Apple Metal Clear + DrawPrimitiveUP + GPU Readback */
+    /* 4. Direct3D 9 -> Apple Metal Clear + DrawPrimitiveUP + SM3.0 Shader + GPU Readback */
     void *d3d9 = Direct3DCreate9(32U);
     uint32_t *d9_vt = d3d9 ? *(uint32_t **)d3d9 : 0;
-    uint32_t d9_bg = 0, d9_tri = 0;
+    uint32_t d9_bg = 0, d9_tri = 0, d9_shd = 0;
     char gpu_name[64] = "";
     if (d9_vt) {
         static uint8_t ident[1100];
@@ -232,19 +243,50 @@ int __cdecl main(void) {
                     d9_tri = *(const uint32_t *)(px + 64 * lr.Pitch + 64 * 4);
                 }
                 ((D9S_UnlockFn)(uintptr_t)bv[14])(bb);
+
+                /* Now compile & execute real D3D9 SM3.0 VS+PS bytecode natively on Apple Metal */
+                static const uint32_t vs3_bc[] = { 0xFFFE0300U, 0x02000001U, 0xC00F0000U, 0x90E40000U, 0x0000FFFFU };
+                static const uint32_t ps3_bc[] = { 0xFFFF0300U, 0x02000001U, 0x800F0800U, 0xA0E40000U, 0x0000FFFFU };
+                void *vs3 = 0, *ps3 = 0;
+                ((D9D_CreateShdFn)(uintptr_t)dv[91])(dev, vs3_bc, &vs3);
+                ((D9D_CreateShdFn)(uintptr_t)dv[106])(dev, ps3_bc, &ps3);
+                ((D9D_SetShdFn)(uintptr_t)dv[92])(dev, vs3);
+                ((D9D_SetShdFn)(uintptr_t)dv[107])(dev, ps3);
+                const float c0[4] = { 0.2f, 0.8f, 0.4f, 1.0f }; /* -> 0x33CC66 */
+                ((D9D_SetConstFFn)(uintptr_t)dv[109])(dev, 0, c0, 1);
+                ((D9D_SetFvfFn)(uintptr_t)dv[89])(dev, 0x02U /* D3DFVF_XYZ */);
+                const float fs_tri[9] = { -1.0f, -1.0f, 0.0f,  3.0f, -1.0f, 0.0f,  -1.0f, 3.0f, 0.0f };
+                ((D9D_DrawUpFn)(uintptr_t)dv[83])(dev, 4U, 1U, fs_tri, 12U);
+                ((D9S_LockFn)(uintptr_t)bv[13])(bb, &lr, 0, 0);
+                if (lr.pBits) {
+                    const uint8_t *px = (const uint8_t *)(uintptr_t)lr.pBits;
+                    d9_shd = *(const uint32_t *)(px + 64 * lr.Pitch + 64 * 4);
+                }
+                ((D9S_UnlockFn)(uintptr_t)bv[14])(bb);
             }
         }
     }
+
+    /* 5. Real 32-bit FS:[0] SEH exception chain dispatch */
+    uint32_t prev_seh = 0;
+    __asm__ volatile("mov %%fs:0, %0" : "=r"(prev_seh));
+    uint32_t seh_node[2] = { prev_seh, (uint32_t)(uintptr_t)test_seh32_handler };
+    uint32_t node_va = (uint32_t)(uintptr_t)seh_node;
+    __asm__ volatile("mov %0, %%fs:0" : : "r"(node_va));
+    RaiseException(0xE0001234U, 0, 0, 0);
+    __asm__ volatile("mov %0, %%fs:0" : : "r"(prev_seh));
+
     DestroyWindow(hwnd);
 
     int ok = (sum == 1256U && tls_v == 0x1234ABCDU && teb_self != 0 && f10 == 55 && tick != 0 &&
               atom != 0 && g_wm_create_seen == 1 && g_wm_cmd_seen == 1 && cmd_ret == 42U &&
               menu_ok && dlg_res == 77 && gdi_px == 0x00448822U &&
-              dd_px == 0x00112233U &&
-              (d9_bg & 0x00FFFFFFU) == 0x001A33CCU && (d9_tri & 0x00FFFFFFU) == 0x00E5CC1AU);
-    printf("WIN32_SMOKE %s sum=%u fib10=%d tls=0x%x teb=0x%x dlg=%d gdi=0x%x ddraw=0x%x d3d9=(%06x,%06x) gpu='%s'\n",
+              dd_px == 0x00112233U && g_seh32_code == 0xE0001234U &&
+              (d9_bg & 0x00FFFFFFU) == 0x001A33CCU && (d9_tri & 0x00FFFFFFU) == 0x00E5CC1AU &&
+              (d9_shd & 0x00FFFFFFU) == 0x0033CC66U);
+    printf("WIN32_SMOKE %s sum=%u fib10=%d tls=0x%x teb=0x%x dlg=%d gdi=0x%x ddraw=0x%x d3d9=(%06x,%06x,sm3=%06x) seh=0x%x gpu='%s'\n",
            ok ? "PASS" : "FAIL", sum, f10, tls_v, teb_self, dlg_res, gdi_px, dd_px,
-           d9_bg & 0xFFFFFFU, d9_tri & 0xFFFFFFU, gpu_name);
+           d9_bg & 0xFFFFFFU, d9_tri & 0xFFFFFFU, d9_shd & 0xFFFFFFU, g_seh32_code, gpu_name);
     ExitProcess(ok ? 0 : 2);
     return 0;
 }
