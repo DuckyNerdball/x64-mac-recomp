@@ -344,8 +344,6 @@ def package_app(
             subprocess.check_call(["codesign", "--force", "--sign", "-", fp], stderr=subprocess.DEVNULL)
     subprocess.check_call(["codesign", "--force", "--sign", "-", bin_dst], stderr=subprocess.DEVNULL)
     subprocess.check_call(["codesign", "--force", "--sign", "-", launcher_bin], stderr=subprocess.DEVNULL)
-    # Sign bundle metadata before cloning multi-GB game assets so ad-hoc signing completes in <1s.
-    subprocess.check_call(["codesign", "--force", "--sign", "-", app_path], stderr=subprocess.DEVNULL)
 
     n_dotnet = 0
     if dotnet_dir and os.path.isdir(dotnet_dir):
@@ -359,6 +357,8 @@ def package_app(
                 n_dotnet += clone_tree_deref(sp, os.path.join(rt_dst, sub), set())
 
     n_game = clone_tree_deref(game_root, game_dir, {os.path.normpath(p) for p in skip_rel})
+    # Sign the completed bundle after staging resources so _CodeSignature/CodeResources stays sealed.
+    subprocess.check_call(["codesign", "--force", "--sign", "-", app_path], stderr=subprocess.DEVNULL)
 
     print(
         f"package_macos_app: built {app_path} "

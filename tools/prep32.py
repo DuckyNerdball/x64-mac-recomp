@@ -194,7 +194,12 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
                 oi = struct.unpack_from("<H", mem, ord_rva + i * 2)[0]
                 if oi < nfuncs:
                     frva = struct.unpack_from("<I", mem, fn_rva + oi * 4)[0]
-                    exports[read_cstr(mem, nrva)] = base + frva
+                    ename = read_cstr(mem, nrva)
+                    exports[ename] = base + frva
+                    if "@" in ename and not ename.startswith("?"):
+                        head, tail = ename.rsplit("@", 1)
+                        if tail.isdigit():
+                            exports.setdefault(head.lstrip("_"), base + frva)
 
         # TLS callbacks (PE32: 4-byte VA pointers at TLS dir + 12)
         tls_rva, tls_sz = data_dirs[9]

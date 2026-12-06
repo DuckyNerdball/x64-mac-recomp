@@ -1281,7 +1281,8 @@ static void d12_bind_draw_state(D12DeviceObj *dev, D12ExecState *st, id<MTLRende
         NSMutableArray *keep = [NSMutableArray array];
         if (st->pso->vs_ir.is_ir) {
             size_t sz = d12_build_ir_argbuf(dev, &st->pso->vs_ir, st, 0, ab, sizeof(ab), nil, enc, keep);
-            [enc setVertexBytes:ab length:(NSUInteger)sz atIndex:2]; /* kIRArgumentBufferBindPoint */
+            if (st->pso->is_mesh_pso) [enc setMeshBytes:ab length:(NSUInteger)sz atIndex:2];
+            else                      [enc setVertexBytes:ab length:(NSUInteger)sz atIndex:2];
         }
         if (st->pso->ps_ir.is_ir) {
             size_t sz = d12_build_ir_argbuf(dev, &st->pso->ps_ir, st, 0, ab, sizeof(ab), nil, enc, keep);
@@ -1826,6 +1827,19 @@ typedef struct {
     uint32_t tg_size[3];
 } D12IrVersionedCSInfo;
 typedef struct {
+    uint32_t version;
+    uint32_t max_verts;
+    uint32_t max_prims;
+    uint32_t prim_topo;
+    uint32_t max_payload;
+    uint32_t num_threads[3];
+} D12IrVersionedMSInfo;
+typedef struct {
+    uint32_t version;
+    uint32_t num_threads[3];
+    uint32_t max_payload;
+} D12IrVersionedASInfo;
+typedef struct {
     uint32_t resourceType;
     uint32_t space;
     uint32_t slot;
@@ -1854,6 +1868,10 @@ typedef void  (*FnIRShaderReflectionDestroy)(void *);
 typedef bool  (*FnIRObjectGetReflection)(const void *, int, void *);
 typedef bool  (*FnIRShaderReflectionCopyComputeInfo)(const void *, int, D12IrVersionedCSInfo *);
 typedef bool  (*FnIRShaderReflectionReleaseComputeInfo)(D12IrVersionedCSInfo *);
+typedef bool  (*FnIRShaderReflectionCopyMeshInfo)(const void *, int, D12IrVersionedMSInfo *);
+typedef bool  (*FnIRShaderReflectionReleaseMeshInfo)(D12IrVersionedMSInfo *);
+typedef bool  (*FnIRShaderReflectionCopyAmpInfo)(const void *, int, D12IrVersionedASInfo *);
+typedef bool  (*FnIRShaderReflectionReleaseAmpInfo)(D12IrVersionedASInfo *);
 typedef size_t (*FnIRShaderReflectionGetResourceCount)(const void *);
 typedef void  (*FnIRShaderReflectionGetResourceLocations)(const void *, D12IrResourceLocation *);
 
@@ -1883,6 +1901,10 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
     static FnIRObjectGetReflection f_gr = NULL;
     static FnIRShaderReflectionCopyComputeInfo f_cci = NULL;
     static FnIRShaderReflectionReleaseComputeInfo f_rci = NULL;
+    static FnIRShaderReflectionCopyMeshInfo f_cmi = NULL;
+    static FnIRShaderReflectionReleaseMeshInfo f_rmi = NULL;
+    static FnIRShaderReflectionCopyAmpInfo f_cai = NULL;
+    static FnIRShaderReflectionReleaseAmpInfo f_rai = NULL;
     static FnIRShaderReflectionGetResourceCount f_grc = NULL;
     static FnIRShaderReflectionGetResourceLocations f_grl = NULL;
     if (!probed) {
@@ -1917,6 +1939,10 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
             f_gr   = (FnIRObjectGetReflection)dlsym(libh, "IRObjectGetReflection");
             f_cci  = (FnIRShaderReflectionCopyComputeInfo)dlsym(libh, "IRShaderReflectionCopyComputeInfo");
             f_rci  = (FnIRShaderReflectionReleaseComputeInfo)dlsym(libh, "IRShaderReflectionReleaseComputeInfo");
+            f_cmi  = (FnIRShaderReflectionCopyMeshInfo)dlsym(libh, "IRShaderReflectionCopyMeshInfo");
+            f_rmi  = (FnIRShaderReflectionReleaseMeshInfo)dlsym(libh, "IRShaderReflectionReleaseMeshInfo");
+            f_cai  = (FnIRShaderReflectionCopyAmpInfo)dlsym(libh, "IRShaderReflectionCopyAmplificationInfo");
+            f_rai  = (FnIRShaderReflectionReleaseAmpInfo)dlsym(libh, "IRShaderReflectionReleaseAmplificationInfo");
             f_grc  = (FnIRShaderReflectionGetResourceCount)dlsym(libh, "IRShaderReflectionGetResourceCount");
             f_grl  = (FnIRShaderReflectionGetResourceLocations)dlsym(libh, "IRShaderReflectionGetResourceLocations");
         }
@@ -1990,6 +2016,24 @@ static id<MTLFunction> d12_try_metal_ir_converter(id<MTLDevice> mdev, const void
                         out_tg[1] = csi.tg_size[1];
                         out_tg[2] = csi.tg_size[2];
                         if (f_rci) f_rci(&csi);
+                    }
+                } else if (stage == 3 && out_tg && f_cmi) {
+                    D12IrVersionedMSInfo msi;
+                    memset(&msi, 0, sizeof(msi));
+                    if (f_cmi(refl, 1, &msi)) {
+                        out_tg[0] = msi.num_threads[0];
+                        out_tg[1] = msi.num_threads[1];
+                        out_tg[2] = msi.num_threads[2];
+                        if (f_rmi) f_rmi(&msi);
+                    }
+                } else if (stage == 4 && out_tg && f_cai) {
+                    D12IrVersionedASInfo asi;
+                    memset(&asi, 0, sizeof(asi));
+                    if (f_cai(refl, 1, &asi)) {
+                        out_tg[0] = asi.num_threads[0];
+                        out_tg[1] = asi.num_threads[1];
+                        out_tg[2] = asi.num_threads[2];
+                        if (f_rai) f_rai(&asi);
                     }
                 }
                 if (out_layout && f_grc && f_grl) {
@@ -2595,8 +2639,11 @@ static void dev12_CreatePipelineState(CPU64 *c, void *ud) {
 
     if (ms_bc && ms_sz >= 32) {
         pso->is_mesh_pso = 1;
-        id<MTLFunction> as_fn = as_bc ? d12_try_metal_ir_converter(dev->mtl_dev, as_bc, as_sz, 4, pso->root_sig, NULL, NULL) : nil;
-        id<MTLFunction> ms_fn = d12_try_metal_ir_converter(dev->mtl_dev, ms_bc, ms_sz, 3, pso->root_sig, &pso->vs_ir, NULL);
+        uint32_t as_tg[3] = {0, 0, 0}, ms_tg[3] = {0, 0, 0};
+        id<MTLFunction> as_fn = as_bc ? d12_try_metal_ir_converter(dev->mtl_dev, as_bc, as_sz, 4, pso->root_sig, NULL, as_tg) : nil;
+        id<MTLFunction> ms_fn = d12_try_metal_ir_converter(dev->mtl_dev, ms_bc, ms_sz, 3, pso->root_sig, &pso->vs_ir, ms_tg);
+        if (as_tg[0]) { pso->as_threads[0] = as_tg[0]; pso->as_threads[1] = as_tg[1]; pso->as_threads[2] = as_tg[2]; }
+        if (ms_tg[0]) { pso->ms_threads[0] = ms_tg[0]; pso->ms_threads[1] = ms_tg[1]; pso->ms_threads[2] = ms_tg[2]; }
         DxbcTranslated ps_info; memset(&ps_info, 0, sizeof(ps_info));
         id<MTLFunction> ps_fn = ps_bc ? d12_compile_shader(dev->mtl_dev, ps_bc, ps_sz, 1, pso->root_sig, &ps_info, &pso->ps_ir) : nil;
         if (ms_fn) {
@@ -2608,6 +2655,9 @@ static void dev12_CreatePipelineState(CPU64 *c, void *ud) {
             if (pso->dsv_fmt) mpd.depthAttachmentPixelFormat = pso->dsv_fmt;
             NSError *err = nil;
             pso->mtl_pso = [dev->mtl_dev newRenderPipelineStateWithMeshDescriptor:mpd options:MTLPipelineOptionNone reflection:nil error:&err];
+            if (!pso->mtl_pso && getenv("ELF64_D3D12_TRACE")) {
+                fprintf(stderr, "[d3d12] Mesh PSO error: %s\n", [[err localizedDescription] UTF8String]);
+            }
             D12_RELEASE(mpd);
         }
         free(ps_info.msl_source);

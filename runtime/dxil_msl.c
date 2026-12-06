@@ -219,10 +219,11 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         return;
     }
     if (block_id == 8 /* MODULE_BLOCK */) {
-        if (code == 8 /* MODULE_CODE_FUNCTION */ && m->nvals < DXIL_MAX_VALS) {
+        if ((code == 7 /* GLOBALVAR */ || code == 8 /* FUNCTION */ || code == 9 /* ALIAS */) &&
+            m->nvals < DXIL_MAX_VALS) {
             DxilVal *v = &m->vals[m->nvals++];
             memset(v, 0, sizeof(*v));
-            v->kind = DV_FUNC;
+            v->kind = (code == 8) ? DV_FUNC : DV_INT;
             m->global_end = m->nvals;
         }
         return;
@@ -246,7 +247,7 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             return;
         }
         if (m->nvals >= DXIL_MAX_VALS) return;
-        if (code == 2 /* NULL */) {
+        if (code == 2 /* NULL */ || code == 3 /* UNDEF */) {
             DxilVal *v = &m->vals[m->nvals++];
             memset(v, 0, sizeof(*v));
             v->kind = m->cur_type_is_fp ? DV_FLOAT : DV_INT;
@@ -264,6 +265,12 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             v->is_const = 1;
             uint32_t bits = (uint32_t)ops[0];
             memcpy(&v->fval, &bits, 4);
+        } else {
+            /* Keep LLVM ValueList index aligned for aggregate/data/CE constants */
+            DxilVal *v = &m->vals[m->nvals++];
+            memset(v, 0, sizeof(*v));
+            v->kind = m->cur_type_is_fp ? DV_FLOAT : DV_INT;
+            v->is_const = 1;
         }
         return;
     }
@@ -540,6 +547,12 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
             dv->kind = DV_FLOAT4;
             snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
             dxil_emit_assign(m, "float4", dst, "cb0[(%s)]", dxil_val_expr(m, reg_vid, br));
+        } else if ((dxop == 57 || strncmp(fname, "dx.op.createHandle", 18) == 0) && m->nvals < DXIL_MAX_VALS) {
+            /* Handle token occupies a ValueList slot without emitting runtime code */
+            DxilVal *dv = &m->vals[m->nvals++];
+            memset(dv, 0, sizeof(*dv));
+            dv->kind = DV_INT;
+            dv->is_const = 1;
         }
     }
 }
@@ -549,9 +562,12 @@ static void parse_llvm_bitstream(const uint8_t *bc, size_t bc_sz, DxilMod *mod, 
     if (bc[0] != 'B' || bc[1] != 'C' || bc[2] != 0xC0 || bc[3] != 0xDE) return;
 
     BitReader r = { bc, bc_sz * 8, 32 }; /* skip 4-byte BC magic */
-    BlockFrame stack[16];
+    BlockFrame *stack = (BlockFrame *)calloc(16, sizeof(BlockFrame));
+    AbbrevDef (*bi_abbrevs)[64] = (AbbrevDef (*)[64])calloc(32, sizeof(*bi_abbrevs));
+    int bi_nabbrevs[32] = {0};
+    uint32_t bi_target_bid = 0;
+    if (!stack || !bi_abbrevs) { free(stack); free(bi_abbrevs); return; }
     int sp = 0;
-    memset(&stack[0], 0, sizeof(stack[0]));
     stack[0].abbrev_len = 2;
 
     uint64_t rec[128];
@@ -568,14 +584,18 @@ static void parse_llvm_bitstream(const uint8_t *bc, size_t bc_sz, DxilMod *mod, 
             br_align32(&r);
             uint32_t blen_words = (uint32_t)br_read(&r, 32);
             size_t end_bit = r.pos + (size_t)blen_words * 32;
-            if (bid == 0 || bid == 15 || bid == 16 || sp + 1 >= 16) {
-                /* Skip BLOCKINFO / METADATA / unsupported deep blocks cleanly */
+            if (bid == 15 || bid == 16 || sp + 1 >= 16) {
+                /* Skip METADATA / unsupported deep blocks cleanly */
                 r.pos = (end_bit <= r.size_bits) ? end_bit : r.size_bits;
             } else {
                 sp++;
                 memset(&stack[sp], 0, sizeof(stack[sp]));
                 stack[sp].block_id = bid;
                 stack[sp].abbrev_len = new_ab ? new_ab : 2;
+                if (bid > 0 && bid < 32 && bi_nabbrevs[bid] > 0) {
+                    stack[sp].nabbrevs = bi_nabbrevs[bid];
+                    memcpy(stack[sp].abbrevs, bi_abbrevs[bid], (size_t)bi_nabbrevs[bid] * sizeof(AbbrevDef));
+                }
             }
         } else if (abbrev_id == 2 /* DEFINE_ABBREV */) {
             uint32_t nops = (uint32_t)br_vbr(&r, 5);
@@ -594,7 +614,12 @@ static void parse_llvm_bitstream(const uint8_t *bc, size_t bc_sz, DxilMod *mod, 
                 }
                 if (def.nops < 32) def.ops[def.nops++] = op;
             }
-            if (cur->nabbrevs < 64) cur->abbrevs[cur->nabbrevs++] = def;
+            if (cur->block_id == 0 /* BLOCKINFO */) {
+                if (bi_target_bid < 32 && bi_nabbrevs[bi_target_bid] < 64)
+                    bi_abbrevs[bi_target_bid][bi_nabbrevs[bi_target_bid]++] = def;
+            } else if (cur->nabbrevs < 64) {
+                cur->abbrevs[cur->nabbrevs++] = def;
+            }
         } else if (abbrev_id == 3 /* UNABBREV_RECORD */) {
             uint32_t code = (uint32_t)br_vbr(&r, 6);
             uint32_t nops = (uint32_t)br_vbr(&r, 6);
@@ -603,7 +628,11 @@ static void parse_llvm_bitstream(const uint8_t *bc, size_t bc_sz, DxilMod *mod, 
                 uint64_t v = br_vbr(&r, 6);
                 if (n < 128) rec[n++] = v;
             }
-            dxil_handle_record(mod, cur->block_id, code, rec, n, sig);
+            if (cur->block_id == 0 /* BLOCKINFO */) {
+                if (code == 1 /* SETBID */ && n >= 1) bi_target_bid = (uint32_t)rec[0];
+            } else {
+                dxil_handle_record(mod, cur->block_id, code, rec, n, sig);
+            }
         } else {
             int idx = (int)abbrev_id - 4;
             if (idx < 0 || idx >= cur->nabbrevs) break;
@@ -642,6 +671,8 @@ static void parse_llvm_bitstream(const uint8_t *bc, size_t bc_sz, DxilMod *mod, 
             if (n >= 1) dxil_handle_record(mod, cur->block_id, (uint32_t)rec[0], rec + 1, n - 1, sig);
         }
     }
+    free(stack);
+    free(bi_abbrevs);
 }
 
 static void dxil_emit_function_body(DxilSB *sb, const DxilMod *mod) {

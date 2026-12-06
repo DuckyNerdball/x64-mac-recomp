@@ -2357,10 +2357,10 @@ def lift_insn(
         return "{ uint32_t _sp=(uint32_t)c->rsp; push32(c,(uint32_t)c->rax); push32(c,(uint32_t)c->rcx); push32(c,(uint32_t)c->rdx); push32(c,(uint32_t)c->rbx); push32(c,_sp); push32(c,(uint32_t)c->rbp); push32(c,(uint32_t)c->rsi); push32(c,(uint32_t)c->rdi); }"
     if m in ("popad", "popa"):
         return "{ c->rdi=pop32(c); c->rsi=pop32(c); c->rbp=pop32(c); (void)pop32(c); c->rbx=pop32(c); c->rdx=pop32(c); c->rcx=pop32(c); c->rax=pop32(c); }"
-    if m in ("pushfd", "pushf"):
-        return "push32(c, (uint32_t)pack_rflags(c));"
-    if m in ("popfd", "popf"):
-        return "unpack_rflags(c, (uint64_t)pop32(c));"
+    if m == "pushfd" or (m == "pushf" and is_arch32):
+        return "push32(c, (uint32_t)((c->cf&1) | 2 | ((c->pf&1)<<2) | ((c->af&1)<<4) | ((c->zf&1)<<6) | ((c->sf&1)<<7) | ((c->df&1)<<10) | ((c->of&1)<<11)));"
+    if m == "popfd" or (m == "popf" and is_arch32):
+        return "{ uint32_t _f = pop32(c); c->cf=_f&1; c->pf=(_f>>2)&1; c->af=(_f>>4)&1; c->zf=(_f>>6)&1; c->sf=(_f>>7)&1; c->df=(_f>>10)&1; c->of=(_f>>11)&1; }"
     if m in ("fxsave", "fxsave64", "xsave", "xsave64", "xsaveopt", "xsaveopt64", "xsavec", "xsavec64"):
         mm = parse_mem(ops[0], nr)
         return (
@@ -2948,7 +2948,8 @@ def lift_insn(
         return fpu_code
 
     unimpl.append(f"0x{insn.addr:x}: {insn.text}")
-    return f'fprintf(stderr, "elf64-recomp: UNIMPLEMENTED x86_64 insn at 0x{insn.addr:x}: {insn.text.replace(chr(34), chr(39))}\\n"); abort();'
+    _safe = insn.text.replace("\\", "\\\\").replace('"', "'")
+    return f'fputs("elf64-recomp: UNIMPLEMENTED x86_64 insn at 0x{insn.addr:x}: {_safe}\\n", stderr); abort();'
 
 
 def _is_msvc_setjmp(func: LiftedFunc) -> bool:
@@ -3086,17 +3087,26 @@ def emit_function_c(
             stmt = lift_insn(ins, local_addrs, has_ind_jmp, unimpl, flags_dead=dead_flags[i], direct_addrs=direct_addrs, is_arch32=is_arch32)
         except (KeyError, ValueError):
             unimpl.append(f"0x{ins.addr:x}: {ins.text}")
-            stmt = f'fprintf(stderr, "elf64-recomp: UNIMPLEMENTED x86_64 insn at 0x{ins.addr:x}: {ins.text.replace(chr(34), chr(39))}\\n"); abort();'
+            _safe = ins.text.replace("\\", "\\\\").replace('"', "'")
+            stmt = f'fputs("elf64-recomp: UNIMPLEMENTED x86_64 insn at 0x{ins.addr:x}: {_safe}\\n", stderr); abort();'
         body_lines.append(f"    {stmt}")
 
     # Fall-through out of function (e.g. tail block aligned into next function).
+    # Skip trailing unlabeled alignment NOPs so leaf functions ending in `ret; nop`
+    # do not get a dead fallthrough call that would block leaf GPR promotion.
     if func.insns:
-        last = func.insns[-1]
-        if last.mnemonic not in ("ret", "jmp", "ud2", "hlt", "int3"):
-            if direct_addrs and last.next_addr in direct_addrs:
-                body_lines.append(f"    fn_{last.next_addr:x}(c); return;")
+        last_real = None
+        for ins in reversed(func.insns):
+            if ins.mnemonic == "nop" and ins.addr not in labels:
+                continue
+            last_real = ins
+            break
+        if last_real and last_real.mnemonic not in ("ret", "jmp", "ud2", "hlt", "int3"):
+            end_next = func.insns[-1].next_addr
+            if direct_addrs and end_next in direct_addrs:
+                body_lines.append(f"    fn_{end_next:x}(c); return;")
             else:
-                body_lines.append(f"    rt_tailcall(c, 0x{last.next_addr:x}ULL); return;")
+                body_lines.append(f"    rt_tailcall(c, 0x{end_next:x}ULL); return;")
 
     if has_ind_jmp:
         body_lines.append("L_ind_dispatch:")

@@ -412,15 +412,28 @@ class TestLift64(unittest.TestCase):
     def test_leaf_gpr_promotion(self):
         insns = []
         addr = 0x4000
-        for txt in ("xor eax, eax", "add eax, edi", "add eax, esi", "add eax, edi", "ret"):
+        for txt in ("xor eax, eax", "add eax, edi", "add eax, esi", "add eax, edi", "ret", "nop"):
             pfx, mnem, ops = lift64.parse_insn_text(txt)
             insns.append(lift64.Insn(addr, 2, txt, pfx, mnem, ops))
             addr += 2
         fn = lift64.LiftedFunc(0x4000, "leaf_sum", insns)
-        code = lift64.emit_function_c(fn, [])
+        code = lift64.emit_function_c(fn, [], direct_addrs={addr})
         self.assertIn("CPU64 * __restrict c", code)
         self.assertIn("uint64_t _r_rax = c->rax", code)
         self.assertIn("c->rax = _r_rax;", code)
+        self.assertNotIn(f"fn_{addr:x}(c)", code)
+
+        # Verify 64-bit pushf/popf, 32-bit pushfd/popfd, and format-safe unimplemented emission
+        self.assertIn("push64(c,", lift64.lift_insn(lift64.Insn(0x1000, 1, "pushf", [], "pushf", []), set(), False, []))
+        self.assertIn("pop64(c)", lift64.lift_insn(lift64.Insn(0x1000, 1, "popf", [], "popf", []), set(), False, []))
+        p32 = lift64.lift_insn(lift64.Insn(0x1000, 1, "pushfd", [], "pushfd", []), set(), False, [], is_arch32=True)
+        self.assertIn("push32(c,", p32)
+        self.assertNotIn("pack_rflags", p32)
+        un = []
+        fn_un = lift64.LiftedFunc(0x5000, "avx512_unimpl", [
+            lift64.Insn(0x5000, 4, "vpermq ymm0 {k7}, ymm1, 0", [], "vpermq", ["ymm0 {k7}", "ymm1", "0"]),
+        ])
+        self.assertIn("fputs(", lift64.emit_function_c(fn_un, un))
 
 
 class TestGenVulkan64(unittest.TestCase):

@@ -315,7 +315,7 @@ void rt_register_x86_32(void) {
     REG("strlen", s32_strlen);   REG("_strlen", s32_strlen);
     REG("strcmp", s32_strcmp);   REG("_strcmp", s32_strcmp);
     REG("write", s32_write);     REG("_write", s32_write);
-    REG("exit", s32_exit);       REG("_exit", s32_exit);
+    REG("exit", s32_exit);       REG("_exit", s32_exit);       REG("__exit", s32_exit);
     REG("atoi", s32_atoi);       REG("_atoi", s32_atoi);
     /* Win32 stdcall kernel32 */
     REG("ExitProcess", w32_ExitProcess);
