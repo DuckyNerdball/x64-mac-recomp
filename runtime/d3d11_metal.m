@@ -38,6 +38,7 @@ typedef enum {
     COM_PSHADER,
     COM_INPUT_LAYOUT,
     COM_GENERIC_STATE,
+    COM_DXGI_DEVICE,
 } ComKind;
 
 typedef struct ComBase {
@@ -246,12 +247,19 @@ typedef struct {
     ComBase        base;
 } DXGIFactoryObj;
 
+typedef struct {
+    ComBase         base;
+    D3D11DeviceObj *dev;
+    uint32_t        max_frame_latency;
+} DXGIDeviceObj;
+
 /* ---- Vtable storage (populated once via rt_alloc_dynamic_thunk) ---- */
 static uint64_t g_vt_device[48];
 static uint64_t g_vt_context[120];
 static uint64_t g_vt_swapchain[20];
 static uint64_t g_vt_factory[32];
 static uint64_t g_vt_adapter[16];
+static uint64_t g_vt_dxgi_device[16];
 static uint64_t g_vt_tex2d[16];
 static uint64_t g_vt_buffer[16];
 static uint64_t g_vt_generic[16];
@@ -437,8 +445,32 @@ static MTLPrimitiveType d3d_to_mtl_prim(uint32_t topo) {
 /* ---- IUnknown methods ---- */
 static void com_QueryInterface(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->r8) W64(c->r8, c->rcx);
     ComBase *b = (ComBase *)(uintptr_t)c->rcx;
+    uint32_t iid0 = c->rdx ? R32(c->rdx) : 0U;
+    /* IID_IDXGIDevice(54ec77fa) / 1(77db970f) / 2(05008617) / 3(6007896c) / 4(95b4f95f) */
+    if (b && b->kind == COM_DEVICE &&
+        (iid0 == 0x54ec77faU || iid0 == 0x77db970fU || iid0 == 0x05008617U ||
+         iid0 == 0x6007896cU || iid0 == 0x95b4f95fU)) {
+        DXGIDeviceObj *dd = (DXGIDeviceObj *)calloc(1, sizeof(DXGIDeviceObj));
+        dd->base.lpVtbl = g_vt_dxgi_device;
+        dd->base.kind = COM_DXGI_DEVICE;
+        dd->base.refcount = 1;
+        dd->dev = (D3D11DeviceObj *)b;
+        dd->max_frame_latency = 3;
+        if (c->r8) W64(c->r8, (uint64_t)(uintptr_t)dd);
+        c->rax = S_OK_HR;
+        return;
+    }
+    if (b && b->kind == COM_DXGI_DEVICE &&
+        (iid0 == 0xdb6f6ddbU || iid0 == 0xa04bfb29U || iid0 == 0x9d06dffaU)) {
+        /* QI back to ID3D11Device / Device1 / Device2 */
+        DXGIDeviceObj *dd = (DXGIDeviceObj *)b;
+        if (dd->dev) dd->dev->base.refcount++;
+        if (c->r8) W64(c->r8, (uint64_t)(uintptr_t)dd->dev);
+        c->rax = S_OK_HR;
+        return;
+    }
+    if (c->r8) W64(c->r8, c->rcx);
     if (b) b->refcount++;
     c->rax = S_OK_HR;
 }
@@ -2296,6 +2328,31 @@ static void factory_EnumAdapters(CPU64 *c, void *ud) {
     c->rax = S_OK_HR;
 }
 
+static void dxgidev_GetAdapter(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t out_va = c->rdx;
+    if (!out_va) { c->rax = E_INVALIDARG_H; return; }
+    DXGIAdapterObj *ad = (DXGIAdapterObj *)calloc(1, sizeof(DXGIAdapterObj));
+    ad->base.lpVtbl = g_vt_adapter; ad->base.kind = COM_ADAPTER; ad->base.refcount = 1;
+    ad->mtl_dev = MTLCreateSystemDefaultDevice();
+    W64(out_va, (uint64_t)(uintptr_t)ad);
+    c->rax = S_OK_HR;
+}
+
+static void dxgidev_SetMaxFrameLatency(CPU64 *c, void *ud) {
+    (void)ud;
+    DXGIDeviceObj *dd = (DXGIDeviceObj *)(uintptr_t)c->rcx;
+    if (dd) dd->max_frame_latency = (uint32_t)c->rdx;
+    c->rax = S_OK_HR;
+}
+
+static void dxgidev_GetMaxFrameLatency(CPU64 *c, void *ud) {
+    (void)ud;
+    DXGIDeviceObj *dd = (DXGIDeviceObj *)(uintptr_t)c->rcx;
+    if (c->rdx) W32(c->rdx, dd ? dd->max_frame_latency : 3U);
+    c->rax = S_OK_HR;
+}
+
 /* ---- Vtable initialization ---- */
 static void init_d3d11_vtables(void) {
     if (g_vt_ready) return;
@@ -2310,6 +2367,7 @@ static void init_d3d11_vtables(void) {
     for (size_t i = 0; i < 20; i++)  g_vt_swapchain[i] = t_ok;
     for (size_t i = 0; i < 32; i++)  g_vt_factory[i] = t_ok;
     for (size_t i = 0; i < 16; i++)  g_vt_adapter[i] = t_ok;
+    for (size_t i = 0; i < 16; i++)  g_vt_dxgi_device[i] = t_ok;
     for (size_t i = 0; i < 16; i++)  g_vt_output[i]  = t_ok;
     for (size_t i = 0; i < 16; i++)  g_vt_tex2d[i]   = t_ok;
     for (size_t i = 0; i < 16; i++)  g_vt_buffer[i]  = t_ok;
@@ -2317,7 +2375,7 @@ static void init_d3d11_vtables(void) {
 
     #define SET_IUNK(vt) do { (vt)[0]=t_qi; (vt)[1]=t_add; (vt)[2]=t_rel; } while(0)
     SET_IUNK(g_vt_device); SET_IUNK(g_vt_context); SET_IUNK(g_vt_swapchain);
-    SET_IUNK(g_vt_factory); SET_IUNK(g_vt_adapter); SET_IUNK(g_vt_output);
+    SET_IUNK(g_vt_factory); SET_IUNK(g_vt_adapter); SET_IUNK(g_vt_dxgi_device); SET_IUNK(g_vt_output);
     SET_IUNK(g_vt_tex2d); SET_IUNK(g_vt_buffer); SET_IUNK(g_vt_generic);
     #undef SET_IUNK
     g_vt_tex2d[7]  = rt_alloc_dynamic_thunk("ID3D11Texture2D::GetType", tex2d_GetType, NULL);
@@ -2396,6 +2454,10 @@ static void init_d3d11_vtables(void) {
     g_vt_adapter[7]   = rt_alloc_dynamic_thunk("IDXGIAdapter::EnumOutputs", adapter_EnumOutputs, NULL);
     g_vt_adapter[8]   = rt_alloc_dynamic_thunk("IDXGIAdapter::GetDesc", adapter_GetDesc, NULL);
     g_vt_adapter[10]  = rt_alloc_dynamic_thunk("IDXGIAdapter1::GetDesc1", adapter_GetDesc, NULL);
+    g_vt_dxgi_device[6]  = t_get_parent;
+    g_vt_dxgi_device[7]  = rt_alloc_dynamic_thunk("IDXGIDevice::GetAdapter", dxgidev_GetAdapter, NULL);
+    g_vt_dxgi_device[12] = rt_alloc_dynamic_thunk("IDXGIDevice1::SetMaximumFrameLatency", dxgidev_SetMaxFrameLatency, NULL);
+    g_vt_dxgi_device[13] = rt_alloc_dynamic_thunk("IDXGIDevice1::GetMaximumFrameLatency", dxgidev_GetMaxFrameLatency, NULL);
     g_vt_output[7]    = rt_alloc_dynamic_thunk("IDXGIOutput::GetDesc", output_GetDesc, NULL);
     g_vt_output[8]    = rt_alloc_dynamic_thunk("IDXGIOutput::GetDisplayModeList", output_GetDisplayModeList, NULL);
     g_vt_output[9]    = rt_alloc_dynamic_thunk("IDXGIOutput::FindClosestMatchingMode", output_FindClosestMatchingMode, NULL);

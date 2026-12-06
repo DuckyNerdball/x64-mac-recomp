@@ -202,6 +202,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
                             exports.setdefault(head.lstrip("_"), base + frva)
 
         # TLS callbacks (PE32: 4-byte VA pointers at TLS dir + 12)
+        tls_cbs: List[int] = []
         tls_rva, tls_sz = data_dirs[9]
         if tls_rva and tls_sz and tls_rva + 24 <= len(mem):
             cb_va = struct.unpack_from("<I", mem, tls_rva + 12)[0]
@@ -212,6 +213,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
                     if fn == 0:
                         break
                     init_order.append(fn)
+                    tls_cbs.append(fn)
                     rva += 4
 
         loaded.append({
@@ -227,6 +229,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
             "reloc_raw": reloc_raw,
             "data_dirs": data_dirs,
             "exports": exports,
+            "tls_cbs": tls_cbs,
             "exec_ranges": exec_ranges,
         })
         if idx == 0:
@@ -277,6 +280,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
         if m["entry"]:
             roots.append(m["entry"])
         roots.extend(m["exports"].values())
+        roots.extend(m["tls_cbs"])
         if m["is_dll"] and m["entry"]:
             dll_inits.append({"name": m["name"], "entry": m["entry"], "hmodule": m["base"]})
 

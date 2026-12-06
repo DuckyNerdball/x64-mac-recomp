@@ -23,6 +23,7 @@ RUNTIME_DIR = os.path.join(REPO_ROOT, "runtime")
 sys.path.insert(0, TOOLS_DIR)
 import lift64  # noqa: E402
 import peprep64  # noqa: E402
+import prep32  # noqa: E402
 
 
 def collect_implemented_shims() -> Set[str]:
@@ -70,7 +71,11 @@ def audit_target(target: str, main_exe: str | None = None, lift_audit: bool = Fa
     impl_shims = collect_implemented_shims()
 
     with tempfile.TemporaryDirectory(prefix="pe64_audit_") as tmp:
-        layout = peprep64.prepare_pe_modules(pes, tmp)
+        is_pe32 = prep32.detect_binary_kind(pes[0]) == "pe32"
+        if is_pe32:
+            layout = prep32.prepare_pe32_modules(pes, tmp)
+        else:
+            layout = peprep64.prepare_pe_modules(pes, tmp)
         by_dll = collections.defaultdict(list)
         missing_by_dll = collections.defaultdict(list)
         for imp in layout["imports"]:
@@ -94,6 +99,7 @@ def audit_target(target: str, main_exe: str | None = None, lift_audit: bool = Fa
                 unimpl_counts[mnem] += 1
 
         return {
+            "format": "PE32" if is_pe32 else "PE64",
             "modules": len(layout["modules"]),
             "total_imports": len(layout["imports"]),
             "missing_imports": sum(len(v) for v in missing_by_dll.values()),
@@ -113,7 +119,7 @@ def main() -> int:
 
     rep = audit_target(args.target, main_exe=args.main, lift_audit=args.lift)
     covered = rep["total_imports"] - rep["missing_imports"]
-    print(f"PE64 Audit: {rep['modules']} module(s), {rep['total_imports']} host import(s) ({covered} covered, {rep['missing_imports']} missing)")
+    print(f"{rep['format']} Audit: {rep['modules']} module(s), {rep['total_imports']} host import(s) ({covered} covered, {rep['missing_imports']} missing)")
     print("\nMissing host imports by DLL:")
     for dll, syms in sorted(rep["missing_by_dll"].items(), key=lambda kv: -len(kv[1])):
         preview = ", ".join(syms[:12]) + (f", ... (+{len(syms) - 12})" if len(syms) > 12 else "")

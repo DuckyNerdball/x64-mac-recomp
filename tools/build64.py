@@ -172,6 +172,10 @@ def build_elf64(
     lifted_sources = [lifted["manifest"]] + lifted["shards"]
 
     workers = jobs or max(1, os.cpu_count() or 4)
+    if not jobs:
+        max_shard = max((os.path.getsize(p) for p in lifted_sources if os.path.isfile(p)), default=0)
+        if max_shard > 32 * 1024 * 1024:
+            workers = min(workers, 4)
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [pool.submit(compile_one, src, obj_dir, rt_cflags, extra_inc_dir, True) for src in rt_sources]
         futs += [pool.submit(compile_one, src, obj_dir, cflags, extra_inc_dir, False) for src in lifted_sources]

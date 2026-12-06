@@ -429,8 +429,31 @@ static void ps_GetValue(CPU64 *c, void *ud) {
     (void)ud;
     if (c->r8) {
         memset((void *)(uintptr_t)c->r8, 0, 24);
-        W16(c->r8 + 0, 31 /* VT_LPWSTR */);
-        W64(c->r8 + 8, alloc_utf16_ascii("Apple Silicon Audio"));
+        uint32_t fmt0 = c->rdx ? R32(c->rdx) : 0U;
+        /* PKEY_AudioEngine_DeviceFormat = {F19F064D-082C-4E27-BC73-6882A1BB8E4C}, pid=0 */
+        if (fmt0 == 0xF19F064DU) {
+            uint8_t *wfx = (uint8_t *)calloc(1, 40);
+            /* WAVEFORMATEXTENSIBLE: 48000 Hz stereo float32 */
+            W16((uint64_t)(uintptr_t)(wfx + 0), 0xFFFE);
+            W16((uint64_t)(uintptr_t)(wfx + 2), 2);
+            W32((uint64_t)(uintptr_t)(wfx + 4), 48000);
+            W32((uint64_t)(uintptr_t)(wfx + 8), 48000 * 8);
+            W16((uint64_t)(uintptr_t)(wfx + 12), 8);
+            W16((uint64_t)(uintptr_t)(wfx + 14), 32);
+            W16((uint64_t)(uintptr_t)(wfx + 16), 22);
+            W16((uint64_t)(uintptr_t)(wfx + 18), 32);
+            W32((uint64_t)(uintptr_t)(wfx + 20), 3); /* SPEAKER_FRONT_LEFT | RIGHT */
+            static const uint8_t k_ieee[16] = {
+                0x03,0x00,0x00,0x00, 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0xAA,0x00,0x38,0x9B,0x71
+            };
+            memcpy(wfx + 24, k_ieee, 16);
+            W16(c->r8 + 0, 65 /* VT_BLOB */);
+            W32(c->r8 + 8, 40);
+            W64(c->r8 + 16, (uint64_t)(uintptr_t)wfx);
+        } else {
+            W16(c->r8 + 0, 31 /* VT_LPWSTR */);
+            W64(c->r8 + 8, alloc_utf16_ascii("Apple Silicon Audio"));
+        }
     }
     c->rax = 0;
 }
@@ -812,8 +835,12 @@ static void w_XAudio2Create(CPU64 *c, void *ud) {
 static void w_PropVariantClear(CPU64 *c, void *ud) {
     (void)ud;
     if (c->rcx) {
-        if (R16(c->rcx) == 31 /* VT_LPWSTR */) {
+        uint16_t vt = R16(c->rcx);
+        if (vt == 31 /* VT_LPWSTR */) {
             uint64_t p = R64(c->rcx + 8);
+            if (p) free((void *)(uintptr_t)p);
+        } else if (vt == 65 /* VT_BLOB */) {
+            uint64_t p = R64(c->rcx + 16);
             if (p) free((void *)(uintptr_t)p);
         }
         memset((void *)(uintptr_t)c->rcx, 0, 24);
@@ -857,7 +884,18 @@ void rt_register_win32_audio(void) {
     REG("waveOutOpen", w_waveOutOpen); REG("waveOutPrepareHeader", w_waveOutPrepareHeader);
     REG("waveOutWrite", w_waveOutWrite); REG("waveOutUnprepareHeader", w_aud_ret0);
     REG("waveOutReset", w_aud_ret0); REG("waveOutClose", w_aud_ret0);
-    REG("waveOutGetPosition", w_waveOutGetPosition); REG("PlaySoundA", w_aud_ret1);
+    REG("waveOutGetPosition", w_waveOutGetPosition); REG("waveOutGetDevCapsA", w_aud_ret_err2); REG("waveOutGetDevCapsW", w_aud_ret_err2);
+    REG("waveOutGetErrorTextW", w_aud_ret0);
+    REG("waveInGetNumDevs", w_aud_ret0); REG("waveInGetDevCapsA", w_aud_ret_err2); REG("waveInGetDevCapsW", w_aud_ret_err2);
+    REG("waveInOpen", w_aud_ret_err2); REG("waveInClose", w_aud_ret0); REG("waveInReset", w_aud_ret0);
+    REG("waveInStart", w_aud_ret0); REG("waveInStop", w_aud_ret0);
+    REG("waveInPrepareHeader", w_aud_ret0); REG("waveInUnprepareHeader", w_aud_ret0); REG("waveInAddBuffer", w_aud_ret0);
+    REG("midiOutGetNumDevs", w_aud_ret0); REG("midiOutGetDevCapsA", w_aud_ret_err2); REG("midiOutGetDevCapsW", w_aud_ret_err2);
+    REG("midiOutGetErrorTextW", w_aud_ret0); REG("midiInGetErrorTextW", w_aud_ret0);
+    REG("midiOutSetVolume", w_aud_ret0); REG("midiStreamOpen", w_aud_ret_err2); REG("midiStreamClose", w_aud_ret0);
+    REG("midiStreamOut", w_aud_ret0); REG("midiStreamPause", w_aud_ret0); REG("midiStreamProperty", w_aud_ret0);
+    REG("midiStreamRestart", w_aud_ret0); REG("midiStreamStop", w_aud_ret0);
+    REG("PlaySoundA", w_aud_ret1);
     REG("joyGetNumDevs", w_aud_ret0); REG("joyGetDevCapsA", w_aud_ret_err2); REG("joyGetPosEx", w_aud_ret_err2);
     REG("mixerGetNumDevs", w_aud_ret0); REG("mixerOpen", w_aud_ret_err2); REG("mixerClose", w_aud_ret0);
     REG("mixerGetDevCapsA", w_aud_ret_err2); REG("mixerGetLineInfoA", w_aud_ret_err2);

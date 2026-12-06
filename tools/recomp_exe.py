@@ -60,7 +60,7 @@ HOST_SHIMMED_DLLS: Set[str] = {
     "uiautomationcore.dll", "uxtheme.dll", "psapi.dll", "setupapi.dll",
     "comdlg32.dll", "comctl32.dll", "dinput8.dll", "d3dcompiler_47.dll",
     "d3dcompiler_43.dll", "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll",
-    "xaudio2_9.dll", "xaudio2_8.dll", "xaudio2_7.dll", "sdl2.dll", "openal32.dll",
+    "xaudio2_9.dll", "xaudio2_8.dll", "xaudio2_7.dll", "openal32.dll",
     "steam_api64.dll", "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll",
     "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
     "concrt140.dll", "vcomp140.dll", "coreclr.dll", "clrjit.dll",
@@ -412,7 +412,8 @@ def analyze_exe(exe_path: str) -> ExePlan:
             if not os.path.isfile(full):
                 continue
             dinfo = inspect_pe(full)
-            if dinfo.is_pe64 and not dinfo.is_managed_il:
+            arch_ok = dinfo.is_pe32 if plan.is_pe32 else dinfo.is_pe64
+            if arch_ok and not dinfo.is_managed_il:
                 plan.guest_dlls.append(full)
                 seen_dlls.add(low)
 

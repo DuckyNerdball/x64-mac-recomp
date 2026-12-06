@@ -1563,6 +1563,10 @@ void rt_register_win32_compat(void) {
     REG("?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", w_c_ret0);
     REG("?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", w_c_ret0);
     REG("?uncaught_exception@std@@YA_NXZ", w_c_ret0);
+    REG("?set_new_handler@std@@YAP6AXXZP6AXXZ@Z", w_c_ret0);
+    REG("GetLocaleInfoA", w_c_ret0);
+    REG("CM_Locate_DevNodeA", w_c_ret0);
+    REG("ExtractIconExW", w_c_ret0);
     rt_register_shim("?_Xbad_alloc@std@@YAXXZ", w_msvcp_throw_fatal, (void *)"_Xbad_alloc");
     rt_register_shim("?_Xbad_function_call@std@@YAXXZ", w_msvcp_throw_fatal, (void *)"_Xbad_function_call");
     rt_register_shim("?_Xinvalid_argument@std@@YAXPEBD@Z", w_msvcp_throw_fatal, (void *)"_Xinvalid_argument");
