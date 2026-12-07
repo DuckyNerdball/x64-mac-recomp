@@ -1276,6 +1276,7 @@ void rt_register_win32_godot(void) {
     REG("midiInGetNumDevs", w_gd_ret0); REG("midiInGetDevCapsA", w_gd_ret_err2);
     REG("midiInGetErrorTextA", w_gd_ret0); REG("midiInOpen", w_gd_ret_err2);
     REG("midiInStart", w_gd_ret0); REG("midiInStop", w_gd_ret0); REG("midiInClose", w_gd_ret0);
+    REG("midiInGetID", w_gd_ret_err2);
     REG("UiaGetReservedMixedAttributeValue", w_gd_ret_enoif); REG("UiaGetReservedNotSupportedValue", w_gd_ret_enoif);
     REG("UiaHostProviderFromHwnd", w_gd_ret_enoif); REG("UiaLookupId", w_gd_ret0);
     REG("UiaRaiseAutomationEvent", w_gd_ret0); REG("UiaRaiseAutomationPropertyChangedEvent", w_gd_ret0);

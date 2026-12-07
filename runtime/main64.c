@@ -25,6 +25,25 @@ int main(int argc, char **argv, char **envp) {
             rt_invoke_x86(&cpu, (uint32_t)g_rt_init_array[i], 3, tls_args);
             if (cpu.halted) return cpu.exit_code;
         }
+        /* Run guest 32-bit DllMain(hModule, DLL_PROCESS_ATTACH=1, NULL) for each loaded DLL.
+         * Initialize foundational runtime DLLs (tier0/vstdlib) first if present. */
+        uint8_t dll_done[256] = {0};
+        for (int pass = 0; pass < 3; pass++) {
+            for (size_t i = 0; i < g_rt_dll_init_count && i < 256; i++) {
+                if (dll_done[i]) continue;
+                const char *dn = g_rt_dll_inits[i].name ? g_rt_dll_inits[i].name : "";
+                if (pass == 0 && strcasecmp(dn, "tier0.dll") != 0) continue;
+                if (pass == 1 && strcasecmp(dn, "vstdlib.dll") != 0) continue;
+                dll_done[i] = 1;
+                uint32_t dll_args[3] = { (uint32_t)g_rt_dll_inits[i].hmodule, 1U, 0U };
+                if (getenv("ELF64_TRACE")) {
+                    fprintf(stderr, "[dllmain32] %s entry=0x%x hmod=0x%x\n",
+                            dn, (uint32_t)g_rt_dll_inits[i].entry, (uint32_t)g_rt_dll_inits[i].hmodule);
+                }
+                rt_invoke_x86(&cpu, (uint32_t)g_rt_dll_inits[i].entry, 3, dll_args);
+                if (cpu.halted) return cpu.exit_code;
+            }
+        }
     }
     uint32_t target32 = (uint32_t)(g_rt_main_addr ? g_rt_main_addr : g_rt_entry_addr);
     if (!target32) {

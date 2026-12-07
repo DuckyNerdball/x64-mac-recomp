@@ -659,6 +659,12 @@ static void w_GetFileAttributesW(CPU64 *c, void *ud) {
     w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     c->rax = posix_stat_attrs(u8);
 }
+static void w_PathFileExistsW(CPU64 *c, void *ud) {
+    (void)ud;
+    char u8[1024];
+    w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
+    c->rax = (posix_stat_attrs(u8) != 0xFFFFFFFFU) ? 1U : 0U;
+}
 static void w_GetFileAttributesExA(CPU64 *c, void *ud) {
     (void)ud;
     char px[1024];
@@ -2804,6 +2810,7 @@ void rt_register_win32_extra(void) {
     REG("GetCurrentDirectoryA", w_GetCurrentDirectoryA); REG("GetCurrentDirectoryW", w_GetCurrentDirectoryW);
     REG("SetCurrentDirectoryW", w_SetCurrentDirectoryW); REG("GetFullPathNameW", w_GetFullPathNameW);
     REG("GetFileAttributesA", w_GetFileAttributesA); REG("GetFileAttributesW", w_GetFileAttributesW);
+    REG("PathFileExistsW", w_PathFileExistsW);
     REG("GetFileAttributesExA", w_GetFileAttributesExA); REG("GetFileAttributesExW", w_GetFileAttributesExW);
     REG("CreateDirectoryA", w_CreateDirectoryA); REG("CreateDirectoryW", w_CreateDirectoryW);
     REG("GetTempPathA", w_GetTempPathA); REG("GetTempPathW", w_GetTempPathW);

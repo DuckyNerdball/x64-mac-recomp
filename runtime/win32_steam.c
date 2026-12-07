@@ -1105,6 +1105,7 @@ static const Win32ShimEntry k_win32_steam_shims[] = {
     {"SteamAPI_InitSafe", w_SteamAPI_InitSafe},
     {"SteamAPI_InitEx", w_SteamAPI_InitFlat},
     {"SteamAPI_InitFlat", w_SteamAPI_InitFlat},
+    {"SteamInternal_SteamAPI_Init", w_SteamAPI_InitFlat},
     {"SteamAPI_Shutdown", w_SteamAPI_Shutdown},
     {"SteamAPI_RunCallbacks", w_SteamAPI_RunCallbacks},
     {"SteamAPI_GetHSteamUser", w_SteamAPI_GetHSteamUser},

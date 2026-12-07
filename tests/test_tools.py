@@ -478,6 +478,37 @@ class TestLift64(unittest.TestCase):
         ])
         self.assertIn("fputs(", lift64.emit_function_c(fn_un, un))
 
+    def test_lifter_regressions(self):
+        # 1. Leaf GPR promotion must be skipped when SSE4.2 f_pcmp* mutates c->rcx directly.
+        insns = []
+        addr = 0x6000
+        for txt in ("pcmpistri xmm0, xmmword ptr [rax], 0x0c", "add rax, rcx", "add rax, rcx", "ret"):
+            pfx, mnem, ops = lift64.parse_insn_text(txt)
+            insns.append(lift64.Insn(addr, 4, txt, pfx, mnem, ops))
+            addr += 4
+        code = lift64.emit_function_c(lift64.LiftedFunc(0x6000, "pcmp_leaf", insns), [])
+        self.assertIn("f_pcmpistri(", code)
+        self.assertNotIn("_r_rcx", code)
+
+        # 2. bt/bts [mem], reg must compute signed floor-div byte offset rather than masking bit to 0..31.
+        for txt in ("bt dword ptr [rax], ecx", "bts qword ptr [rax], rcx"):
+            pfx, mnem, ops = lift64.parse_insn_text(txt)
+            ins = lift64.Insn(0x7000, 4, txt, pfx, mnem, ops)
+            unimpl = []
+            stmt = lift64.lift_insn(ins, {0x7000}, False, unimpl)
+            self.assertEqual(unimpl, [])
+            self.assertIn("_bo / 8", stmt)
+            self.assertIn("& 7U", stmt)
+
+        # 3. _is_msvc_setjmp must accept both GNU [rcx + 8] and Apple llvm-objdump [rcx + 0x8].
+        for off8 in ("[rcx + 8]", "[rcx + 0x8]"):
+            sj = [
+                lift64.Insn(0x8000, 3, "mov qword ptr [rcx], rdx", "", "mov", ["qword ptr [rcx]", "rdx"]),
+                lift64.Insn(0x8003, 4, f"mov qword ptr {off8}, rbx", "", "mov", [f"qword ptr {off8}", "rbx"]),
+                lift64.Insn(0x8007, 4, "mov qword ptr [rcx + 0x18], rbp", "", "mov", ["qword ptr [rcx + 0x18]", "rbp"]),
+            ] + [lift64.Insn(0x800b + i, 1, "nop", "", "nop", []) for i in range(10)]
+            self.assertTrue(lift64._is_msvc_setjmp(lift64.LiftedFunc(0x8000, "_setjmp", sj)))
+
 
 class TestGenVulkan64(unittest.TestCase):
     def test_vk_xml_parses_core_commands(self):

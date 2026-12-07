@@ -1030,6 +1030,11 @@ void rt_call(CPU64 *c, uint64_t target) {
             if (_v >= 0x7000000000ULL && _v < 0x7100000000ULL)
                 fprintf(stderr, "  stack[+0x%x] = 0x%llx\n", _i * 8, (unsigned long long)_v);
         }
+#else
+        if (c->rsp >= 0x10000U && c->rsp < 0x7F000000U) {
+            for (int _i = 0; _i < 8; _i++)
+                fprintf(stderr, "  stack32[+0x%x] = 0x%x\n", _i * 4, R32((uint32_t)c->rsp + (uint32_t)_i * 4U));
+        }
 #endif
         abort();
     }

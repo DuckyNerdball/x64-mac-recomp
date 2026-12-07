@@ -14,7 +14,8 @@
 #define UI32_MAX_MENUS     64
 #define UI32_MAX_MENU_ITMS 64
 #define UI32_MAX_CTRLS     64
-#define UI32_MAX_GDI       256
+#define UI32_MAX_GDI       8192
+#define UI32_MAX_DCS       1024
 #define UI32_MAX_MSGS      256
 
 #define UI32_HWND_BASE     0x41000000U
@@ -120,7 +121,7 @@ static WndClass32 g_classes[UI32_MAX_CLASSES];
 static Win32Wnd   g_wnds[UI32_MAX_WINDOWS];
 static Win32Menu  g_menus[UI32_MAX_MENUS];
 static Gdi32Obj   g_gdi[UI32_MAX_GDI];
-static Gdi32DC    g_dcs[UI32_MAX_WINDOWS * 2];
+static Gdi32DC    g_dcs[UI32_MAX_DCS];
 static Msg32      g_msgq[UI32_MAX_MSGS];
 static int        g_msg_head = 0, g_msg_tail = 0;
 static int        g_quit_posted = 0;
@@ -171,7 +172,7 @@ static Win32Menu *menu_from_hmenu(uint32_t hm) {
 }
 
 static Gdi32DC *dc_from_hdc(uint32_t hdc) {
-    if (hdc < UI32_HDC_BASE || hdc >= UI32_HDC_BASE + UI32_MAX_WINDOWS * 2) return NULL;
+    if (hdc < UI32_HDC_BASE || hdc >= UI32_HDC_BASE + UI32_MAX_DCS) return NULL;
     Gdi32DC *dc = &g_dcs[hdc - UI32_HDC_BASE];
     return dc->used ? dc : NULL;
 }
@@ -882,7 +883,7 @@ static void u32_MessageBoxW(CPU64 *c, void *ud) {
 
 /* ---- GDI32 (real ARGB8888 surfaces + DIBSection + Blit) ---- */
 static uint32_t dc_alloc(uint32_t hwnd) {
-    for (int i = 1; i < UI32_MAX_WINDOWS * 2; i++) {
+    for (int i = 1; i < UI32_MAX_DCS; i++) {
         if (!g_dcs[i].used) {
             memset(&g_dcs[i], 0, sizeof(g_dcs[i]));
             g_dcs[i].used = 1;
@@ -1334,6 +1335,134 @@ static void g32_GetDIBits(CPU64 *c, void *ud) {
     c->rax = copied;
 }
 
+static void u32_CallWindowProc(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t fn = x86_arg(c, 0), hwnd = x86_arg(c, 1), msg = x86_arg(c, 2), wp = x86_arg(c, 3), lp = x86_arg(c, 4);
+    stdcall_clean(c, 5);
+    if (fn && rt_is_lifted_code((uint64_t)fn)) {
+        uint32_t args[4] = { hwnd, msg, wp, lp };
+        c->rax = rt_invoke_x86(c, fn, 4, args);
+    } else c->rax = 0;
+}
+static void u32_GetParent(CPU64 *c, void *ud) {
+    (void)ud;
+    Win32Wnd *w = wnd_from_hwnd(x86_arg(c, 0)); stdcall_clean(c, 1);
+    c->rax = w ? w->parent : 0;
+}
+static void u32_GetWindowThreadProcessId(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t ppid = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (ppid) W32(ppid, 1000U);
+    c->rax = 1U;
+}
+static void u32_GetMonitorInfoA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t mi = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (mi) {
+        W32(mi + 4, 0); W32(mi + 8, 0); W32(mi + 12, 1920U); W32(mi + 16, 1080U);
+        W32(mi + 20, 0); W32(mi + 24, 0); W32(mi + 28, 1920U); W32(mi + 32, 1080U);
+        W32(mi + 36, 1U /* MONITORINFOF_PRIMARY */);
+    }
+    c->rax = 1;
+}
+static void u32_SetRect(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t rc = x86_arg(c, 0);
+    uint32_t l = x86_arg(c, 1), t = x86_arg(c, 2), r = x86_arg(c, 3), b = x86_arg(c, 4);
+    stdcall_clean(c, 5);
+    if (rc) { W32(rc, l); W32(rc + 4, t); W32(rc + 8, r); W32(rc + 12, b); }
+    c->rax = 1;
+}
+static uint32_t g_regmsg_next = 0xC100U;
+static void u32_RegisterWindowMessageA(CPU64 *c, void *ud) {
+    (void)ud; stdcall_clean(c, 1); c->rax = g_regmsg_next++;
+}
+static uint32_t g_clip32_data = 0;
+static void u32_SetClipboardData(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t h = x86_arg(c, 1); stdcall_clean(c, 2);
+    g_clip32_data = h;
+    c->rax = h;
+}
+static void u32_GetClipboardData(CPU64 *c, void *ud) {
+    (void)ud; stdcall_clean(c, 1); c->rax = g_clip32_data;
+}
+static void u32_SetActiveWindow(CPU64 *c, void *ud) {
+    (void)ud; uint32_t h = x86_arg(c, 0); stdcall_clean(c, 1);
+    uint32_t prev = g_active_hwnd; if (h) g_active_hwnd = h; c->rax = prev;
+}
+static void u32_WindowFromPoint(CPU64 *c, void *ud) {
+    (void)ud; stdcall_clean(c, 2); c->rax = g_active_hwnd;
+}
+static void u32_ret0_2(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 2); c->rax = 0; }
+static void u32_ret0_3(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 3); c->rax = 0; }
+static void u32_ret0_4(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 4); c->rax = 0; }
+static void u32_ret0_5(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 5); c->rax = 0; }
+static void u32_ret0_7(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 7); c->rax = 0; }
+static void u32_ret0_9(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 9); c->rax = 0; }
+static void u32_ret1_3(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 3); c->rax = 1; }
+static void u32_ret1_5(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 5); c->rax = 1; }
+static void u32_EnumDisplaySettingsA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t mode = x86_arg(c, 1), dm = x86_arg(c, 2); stdcall_clean(c, 3);
+    if (mode != 0xFFFFFFFFU && mode != 0xFFFFFFFEU && mode > 0U) { c->rax = 0; return; }
+    if (dm) {
+        W16(dm + 36, 156); W32(dm + 40, 0x001C0000U);
+        W32(dm + 104, 32U); W32(dm + 108, 1280U); W32(dm + 112, 720U); W32(dm + 120, 60U);
+    }
+    c->rax = 1;
+}
+static void g32_CreateBitmap(CPU64 *c, void *ud) {
+    (void)ud;
+    int w = (int)x86_arg(c, 0), h = (int)x86_arg(c, 1); stdcall_clean(c, 5);
+    if (w < 1) w = 1; if (h < 1) h = 1;
+    uint32_t hb = gdi_alloc_handle(GDI32_BITMAP);
+    Gdi32Obj *o = gdi_from_handle(hb);
+    if (o) { o->w = w; o->h = h; o->pixels = (uint32_t *)calloc((size_t)w * (size_t)h, 4U); }
+    c->rax = hb;
+}
+static void g32_CreateFontA(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 14); c->rax = gdi_alloc_handle(GDI32_FONT); }
+static void g32_GetTextColor(CPU64 *c, void *ud) {
+    (void)ud; Gdi32DC *dc = dc_from_hdc(x86_arg(c, 0)); stdcall_clean(c, 1);
+    c->rax = dc ? dc->text_color : 0U;
+}
+static void g32_GetBkColor(CPU64 *c, void *ud) {
+    (void)ud; Gdi32DC *dc = dc_from_hdc(x86_arg(c, 0)); stdcall_clean(c, 1);
+    c->rax = dc ? dc->bk_color : 0x00FFFFFFU;
+}
+static void g32_GetTextExtentPoint32A(CPU64 *c, void *ud) {
+    (void)ud;
+    int len = (int)x86_arg(c, 2); uint32_t psz = x86_arg(c, 3); stdcall_clean(c, 4);
+    if (psz) { W32(psz + 0, (uint32_t)(len > 0 ? len * 8 : 8)); W32(psz + 4, 16U); }
+    c->rax = 1;
+}
+static void g32_GetTextMetricsA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t tm = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (tm) {
+        memset(RT_PTR(tm), 0, 56);
+        W32(tm + 0, 16U); W32(tm + 4, 13U); W32(tm + 8, 3U); W32(tm + 20, 8U); W32(tm + 24, 16U);
+    }
+    c->rax = 1;
+}
+static void g32_GetCharABCWidths(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t first = x86_arg(c, 1), last = x86_arg(c, 2), out = x86_arg(c, 3); stdcall_clean(c, 4);
+    if (out && last >= first && last - first < 1024U) {
+        for (uint32_t i = 0; i <= last - first; i++) {
+            W32(out + i * 12U + 0, 0U); W32(out + i * 12U + 4, 8U); W32(out + i * 12U + 8, 1U);
+        }
+    }
+    c->rax = 1;
+}
+static void g32_ExtTextOut(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 8); c->rax = 1; }
+static void g32_GetGlyphOutlineA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t gm = x86_arg(c, 3); stdcall_clean(c, 7);
+    if (gm) { memset(RT_PTR(gm), 0, 20); W32(gm + 0, 8U); W32(gm + 4, 14U); W16(gm + 16, 8U); }
+    c->rax = 0;
+}
+
 static const Shim32Entry k_win32_ui32_shims[] = {
     /* Windows */
     {"RegisterClassA", u32_RegisterClassA}, {"RegisterClassW", u32_RegisterClassW},
@@ -1396,9 +1525,38 @@ static const Shim32Entry k_win32_ui32_shims[] = {
     {"SetBkMode", g32_SetBkMode}, {"SetTextColor", g32_SetTextColor}, {"SetBkColor", g32_SetBkColor},
     {"GetDeviceCaps", g32_GetDeviceCaps},
     {"GetObjectA", g32_GetObject}, {"GetObjectW", g32_GetObject}, {"GetDIBits", g32_GetDIBits},
+    {"SetDIBits", u32_ret0_7}, {"CreateBitmap", g32_CreateBitmap}, {"CreateFontA", g32_CreateFontA},
+    {"CreateRectRgn", u32_ret1_4}, {"SetRectRgn", u32_ret1_5},
+    {"ExtTextOutA", g32_ExtTextOut}, {"ExtTextOutW", g32_ExtTextOut},
+    {"GetBkColor", g32_GetBkColor}, {"GetTextColor", g32_GetTextColor},
+    {"GetCharABCWidthsA", g32_GetCharABCWidths}, {"GetCharABCWidthsW", g32_GetCharABCWidths},
+    {"GetGlyphOutlineA", g32_GetGlyphOutlineA},
+    {"GetTextExtentPoint32A", g32_GetTextExtentPoint32A}, {"GetTextMetricsA", g32_GetTextMetricsA},
+    {"AddFontMemResourceEx", u32_ret1_4}, {"RemoveFontMemResourceEx", u32_ret1_1}, {"RemoveFontResourceA", u32_ret1_1},
+    {"AddFontResourceA", u32_ret1_1}, {"EnumFontFamiliesExA", u32_ret0_5},
+    {"MoveToEx", u32_ret1_4}, {"Polygon", u32_ret1_3}, {"Polyline", u32_ret1_3},
+    {"SetMapMode", u32_ret1_2}, {"SetTextAlign", u32_ret0_2}, {"SetViewportOrgEx", u32_ret1_4},
     /* Misc User32 / WinMM */
     {"FindWindowA", u32_FindWindowA}, {"FindWindowW", u32_FindWindowW},
     {"SystemParametersInfoA", u32_SystemParametersInfo}, {"SystemParametersInfoW", u32_SystemParametersInfo},
+    {"CallWindowProcA", u32_CallWindowProc}, {"CallWindowProcW", u32_CallWindowProc}, {"GetParent", u32_GetParent},
+    {"ChangeDisplaySettingsExA", u32_ret0_5}, {"EnumDisplaySettingsA", u32_EnumDisplaySettingsA},
+    {"FlashWindowEx", u32_ret1_1}, {"LoadStringA", u32_ret0_4},
+    {"GetWindowThreadProcessId", u32_GetWindowThreadProcessId}, {"GetMonitorInfoA", u32_GetMonitorInfoA},
+    {"SetRect", u32_SetRect}, {"RegisterWindowMessageA", u32_RegisterWindowMessageA},
+    {"OpenClipboard", u32_ret1_1}, {"CloseClipboard", u32_ret1_0}, {"EmptyClipboard", u32_ret1_0},
+    {"SetClipboardData", u32_SetClipboardData}, {"GetClipboardData", u32_GetClipboardData},
+    {"ChangeDisplaySettingsA", u32_ret0_2}, {"ActivateKeyboardLayout", u32_ret0_2},
+    {"GetKeyboardLayout", u32_ret0_1}, {"GetKeyboardLayoutList", u32_ret0_2},
+    {"LoadKeyboardLayoutA", u32_ret0_2}, {"MapVirtualKeyExA", u32_ret0_3},
+    {"CopyIcon", u32_ret1_1}, {"CreateIconIndirect", u32_ret1_1}, {"DestroyCursor", u32_ret1_1},
+    {"DestroyIcon", u32_ret1_1}, {"DrawIconEx", u32_ret0_9}, {"GetIconInfo", u32_ret0_2},
+    {"LoadCursorFromFileA", u32_ret1_1},
+    {"EnumWindows", u32_ret1_2}, {"EnumChildWindows", u32_ret1_3}, {"FlashWindow", u32_ret0_2},
+    {"GetDesktopWindow", u32_GetActiveWnd}, {"GetShellWindow", u32_GetActiveWnd},
+    {"GetFocus", u32_GetActiveWnd}, {"SetActiveWindow", u32_SetActiveWindow},
+    {"GetGUIThreadInfo", u32_ret0_2}, {"IsWindowEnabled", u32_ret1_1},
+    {"MsgWaitForMultipleObjects", u32_ret0_5}, {"WindowFromPoint", u32_WindowFromPoint},
     {"GetSystemMetrics", u32_GetSystemMetrics},
     {"GetKeyState", u32_GetKeyState}, {"GetAsyncKeyState", u32_GetKeyState},
     {"GetCursorPos", u32_GetCursorPos}, {"SetCursorPos", u32_ret1_2},

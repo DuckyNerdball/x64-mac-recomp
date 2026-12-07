@@ -202,7 +202,7 @@ def disassemble_module(
             prefix, mnem, ops = parse_insn_text(text)
             # Shift direct PC-relative branch/call immediates when rebasing PE64.
             if shift and ops and (
-                mnem in ("call", "jmp", "jecxz", "jrcxz")
+                mnem in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
                 or (mnem.startswith("j") and mnem[1:] in CC_EXPR)
             ):
                 t = parse_imm(ops[0])
@@ -245,14 +245,36 @@ def disassemble_module(
                 t = insn.next_addr + disp
                 if lo_code <= t < hi_code and (t & 0xF) == 0:
                     want_roots.add(t)
-    missing_roots = sorted(r for r in want_roots if r not in addr_to_idx)
+    # Exclude jump-table base addresses referenced inside `[...]` ONLY when they fall
+    # inside an existing valid `jmp`/`call` instruction (e.g. MSVC memmove's negative-index
+    # table base overlapping the previous `jmp [table]` immediate). A table base placed at
+    # the first instruction *after* a table (e.g. MSVC memcpy's TrailUp0) is real code!
+    mem_data_addrs: Set[int] = set()
+    for insn in all_insns:
+        for op in insn.ops:
+            if "[" in op:
+                for hm in re.finditer(r"0x([0-9a-fA-F]{5,16})", op):
+                    v = int(hm.group(1), 16)
+                    if lo_code <= v < hi_code:
+                        mem_data_addrs.add(v)
+    ctrl_interior: Set[int] = set()
+    for insn in all_insns:
+        if insn.mnemonic in ("jmp", "call") and insn.size > 1:
+            for b in range(insn.addr + 1, insn.next_addr):
+                if b in mem_data_addrs:
+                    ctrl_interior.add(b)
+    missing_roots = sorted(r for r in want_roots if r not in addr_to_idx and r not in ctrl_interior)
     if missing_roots:
+        orig_addr_to_idx = dict(addr_to_idx)
         resynced_ranges: List[Tuple[int, int]] = []
         resynced_insns: List[Insn] = []
-        for mr in missing_roots:
-            if mr in addr_to_idx:
+        for mi, mr in enumerate(missing_roots):
+            if mr in orig_addr_to_idx:
                 continue
+            next_mr = missing_roots[mi + 1] if mi + 1 < len(missing_roots) else 0
             stop_addr = mr + 0x2000
+            if next_mr and next_mr < stop_addr:
+                stop_addr = next_mr
             raw_start = mr - shift
             raw_stop = stop_addr - shift
             rcmd = [
@@ -265,7 +287,7 @@ def disassemble_module(
             rcmd.append(elf_path)
             rout = subprocess.check_output(rcmd, text=True)
             r_pending = ""
-            added_any = False
+            span_insns: List[Insn] = []
             for line in rout.splitlines():
                 m = INSN_RE.match(line)
                 if not m:
@@ -274,15 +296,15 @@ def disassemble_module(
                 raw_hex = m.group(2).strip().split()
                 text = m.group(3).strip()
                 if not text:
-                    if added_any and resynced_insns:
-                        resynced_insns[-1].size += len(raw_hex)
+                    if span_insns:
+                        span_insns[-1].size += len(raw_hex)
                     continue
-                # Stop once we resynchronize with the primary disassembly stream.
-                if added_any and addr in addr_to_idx:
+                # Stop once we resynchronize with the primary disassembly stream or hit next root.
+                if span_insns and (addr in orig_addr_to_idx or (next_mr and addr >= next_mr)):
                     break
                 prefix, mnem, ops = parse_insn_text(text)
                 if shift and ops and (
-                    mnem in ("call", "jmp", "jecxz", "jrcxz")
+                    mnem in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
                     or (mnem.startswith("j") and mnem[1:] in CC_EXPR)
                 ):
                     t = parse_imm(ops[0])
@@ -294,20 +316,33 @@ def disassemble_module(
                 elif r_pending:
                     prefix = r_pending
                     r_pending = ""
-                if addr not in addr_to_idx:
-                    ins_obj = Insn(addr, len(raw_hex), text, prefix, mnem, ops)
-                    resynced_insns.append(ins_obj)
-                    addr_to_idx[addr] = -1
-                    added_any = True
-            if added_any:
-                resynced_ranges.append((mr, resynced_insns[-1].next_addr))
+                if addr not in orig_addr_to_idx:
+                    span_insns.append(Insn(addr, len(raw_hex), text, prefix, mnem, ops))
+            if span_insns:
+                span_lo, span_hi = mr, span_insns[-1].next_addr
+                # Drop any earlier resynced instructions overlapped by this fresher root span
+                # (including an instruction starting before `span_lo` that swallowed `span_lo`).
+                if resynced_insns:
+                    resynced_insns = [
+                        ins for ins in resynced_insns
+                        if not (ins.addr < span_hi and ins.next_addr > span_lo)
+                    ]
+                resynced_insns.extend(span_insns)
+                resynced_ranges.append((span_lo, span_hi))
         if resynced_insns:
-            # Drop stale desynchronized instructions overlapped by resynced spans.
+            # Drop stale desynchronized instructions overlapped by resynced spans
+            # (including an instruction starting before `lo` that swallowed `lo`).
             all_insns = [
                 ins for ins in all_insns
-                if not any(lo <= ins.addr < hi for lo, hi in resynced_ranges)
+                if not any(ins.addr < hi and ins.next_addr > lo for lo, hi in resynced_ranges)
             ] + resynced_insns
             all_insns.sort(key=lambda ins: ins.addr)
+            # Enforce strict non-overlapping instruction stream.
+            dedup: List[Insn] = []
+            for ins in all_insns:
+                if not dedup or ins.addr >= dedup[-1].next_addr:
+                    dedup.append(ins)
+            all_insns = dedup
             addr_to_idx = {ins.addr: i for i, ins in enumerate(all_insns)}
 
     # Function starts = objdump symbol headers U layout code_roots (that exist in disassembly).
@@ -367,7 +402,7 @@ def disassemble_module(
                     if (
                         prev_idx < 0
                         or all_insns[prev_idx].mnemonic in ("ret", "jmp", "int3", "nop", "ud2")
-                        or ((t & 0xF) == 0 and all_insns[prev_idx].mnemonic == "add" and "al" in all_insns[prev_idx].text)
+                        or ((t & 0xF) == 0 and all_insns[prev_idx].mnemonic in ("add", "or", "adc", "sbb"))
                     ):
                         root_set.add(t)
 
@@ -389,7 +424,7 @@ def disassemble_module(
             local = {ins.addr for ins in fn.insns}
             for ins in fn.insns:
                 if ins.ops and (
-                    ins.mnemonic in ("jmp", "jecxz", "jrcxz")
+                    ins.mnemonic in ("jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
                     or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)
                 ):
                     t = parse_imm(ins.ops[0])
@@ -418,7 +453,7 @@ _PROMOTE_GPRS = (
     "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
 )
 _GPR_ACCESS_RE = re.compile(r"\bc->(r(?:[abcd]x|[sd]i|[bs]p|[89]|1[0-5]))\b")
-_LEAF_FORBID_RE = re.compile(r"\b(?:rt_call|rt_tailcall|fn_[0-9a-f]+|f_pcmp|rt_setjmp|rt_longjmp)\b")
+_LEAF_FORBID_RE = re.compile(r"\b(?:rt_call|rt_tailcall|fn_[0-9a-f]+|f_pcmp\w*|rt_setjmp|rt_longjmp|rt_cpuid|rt_syscall)\b")
 
 
 def parse_mem(op: str, next_rip: int) -> Optional[Tuple[Optional[int], str]]:
@@ -1060,6 +1095,14 @@ def lift_sse(insn: Insn) -> Optional[str]:
         return f"{{ unsigned _sh = {sh}; if (_sh >= {bits}) _sh = {bits - 1}; for (int _i=0; _i<{lanes}; _i++) {d}.{sf}[_i] >>= _sh; }}"
     if m == "pshufb":
         d = f"c->{REG_INFO[ops[0]][0]}"
+        if ops[0].startswith("mm"):
+            s = read_op(ops[1], 64, nr)
+            return (
+                f"{{ uint8_t _ab[8], _mb[8], _rb[8]; uint64_t _av={d}, _mv={s}, _rv=0; "
+                f"memcpy(_ab,&_av,8); memcpy(_mb,&_mv,8); "
+                f"for (int _i=0; _i<8; _i++) _rb[_i] = (_mb[_i] & 0x80) ? 0 : _ab[_mb[_i] & 7]; "
+                f"memcpy(&_rv,_rb,8); {d} = _rv; }}"
+            )
         return (
             f"{{ Xmm128 _a = {d}, _m = {read_xmm128(ops[1], nr)}, _r; "
             f"for (int _i=0; _i<16; _i++) _r.b[_i] = (_m.b[_i] & 0x80) ? 0 : _a.b[_m.b[_i] & 0xF]; {d} = _r; }}"
@@ -1067,6 +1110,14 @@ def lift_sse(insn: Insn) -> Optional[str]:
     if m == "palignr":
         d = f"c->{REG_INFO[ops[0]][0]}"
         imm = parse_imm(ops[2])
+        if ops[0].startswith("mm"):
+            s = read_op(ops[1], 64, nr)
+            return (
+                f"{{ uint64_t _av={d}, _bv={s}, _rv=0; uint8_t _cat[16], _rb[8]; "
+                f"memcpy(_cat,&_bv,8); memcpy(_cat+8,&_av,8); "
+                f"for (int _i=0; _i<8; _i++) _rb[_i] = (_i + {imm} < 16) ? _cat[_i + {imm}] : 0; "
+                f"memcpy(&_rv,_rb,8); {d} = _rv; }}"
+            )
         return (
             f"{{ Xmm128 _a = {d}, _b = {read_xmm128(ops[1], nr)}, _r; uint8_t _cat[32]; "
             f"memcpy(_cat, _b.b, 16); memcpy(_cat + 16, _a.b, 16); "
@@ -1121,7 +1172,7 @@ def lift_sse(insn: Insn) -> Optional[str]:
         d = f"c->{REG_INFO[ops[0]][0]}"
         mm = parse_mem(ops[1], nr)
         if mm is not None:
-            return f"{{ Xmm128 _s; memset(&_s, 0, 16); memcpy(&_s, (const void *)(uintptr_t)({mm[1]}), {nbytes}); Xmm128 _r; memset(&_r, 0, 16); for (int _i=0; _i<{cnt}; _i++) _r.{df}[_i] = (uint64_t)({cast_t})_s.{sf}[_i]; {d} = _r; }}"
+            return f"{{ Xmm128 _s; memset(&_s, 0, 16); memcpy(&_s, (const void *)RT_PTR({mm[1]}), {nbytes}); Xmm128 _r; memset(&_r, 0, 16); for (int _i=0; _i<{cnt}; _i++) _r.{df}[_i] = (uint64_t)({cast_t})_s.{sf}[_i]; {d} = _r; }}"
         return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; Xmm128 _r; memset(&_r, 0, 16); for (int _i=0; _i<{cnt}; _i++) _r.{df}[_i] = (uint64_t)({cast_t})_s.{sf}[_i]; {d} = _r; }}"
     cmp_preds = {
         "eq": "(_a == _b)", "lt": "(_a < _b)", "le": "(_a <= _b)",
@@ -2519,7 +2570,7 @@ def lift_avx(insn: Insn) -> Optional[str]:
         sf, df, cnt, ct, nb = pmov_256[m]
         half = cnt // 2
         mm = parse_mem(ops[1], nr)
-        load_s = f"Xmm128 _s = {{0}}; memcpy(&_s, (const void *)(uintptr_t)({mm[1]}), {nb});" if mm is not None else f"Xmm128 _s = {read_xmm128(ops[1], nr)};"
+        load_s = f"Xmm128 _s = {{0}}; memcpy(&_s, (const void *)RT_PTR({mm[1]}), {nb});" if mm is not None else f"Xmm128 _s = {read_xmm128(ops[1], nr)};"
         return (
             f"{{ {load_s} Xmm128 _rl = {{0}}, _rh = {{0}}; "
             f"for (int _i=0; _i<{half}; _i++) {{ _rl.{df}[_i] = ({ct})_s.{sf}[_i]; _rh.{df}[_i] = ({ct})_s.{sf}[_i + {half}]; }} "
@@ -2864,7 +2915,7 @@ def lift_x87(insn: Insn) -> Optional[str]:
     if m in ("fnstenv", "fstenv"):
         mm = parse_mem(ops[0], nr)
         if mm is not None:
-            return f"memset((void *)(uintptr_t)({mm[1]}), 0, 28); W16({mm[1]}, c->fpu_cw ? c->fpu_cw : 0x037FU); W16(({mm[1]}) + 4, c->fpu_sw);"
+            return f"memset(RT_PTR({mm[1]}), 0, 28); W16({mm[1]}, c->fpu_cw ? c->fpu_cw : 0x037FU); W16(({mm[1]}) + 4, c->fpu_sw);"
     return None
 
 
@@ -2940,9 +2991,9 @@ def lift_insn(
         if is_arch32:
             return f"push32(c, (uint32_t)c->rbp); c->rbp = (uint32_t)c->rsp; c->rsp = (uint32_t)(c->rsp - 0x{sz & 0xFFFF:x}U);"
         return f"push64(c, c->rbp); c->rbp = c->rsp; c->rsp -= 0x{sz & 0xFFFF:x}ULL;"
-    if m in ("pushad", "pusha"):
+    if m in ("pushad", "pusha", "pushal"):
         return "{ uint32_t _sp=(uint32_t)c->rsp; push32(c,(uint32_t)c->rax); push32(c,(uint32_t)c->rcx); push32(c,(uint32_t)c->rdx); push32(c,(uint32_t)c->rbx); push32(c,_sp); push32(c,(uint32_t)c->rbp); push32(c,(uint32_t)c->rsi); push32(c,(uint32_t)c->rdi); }"
-    if m in ("popad", "popa"):
+    if m in ("popad", "popa", "popal"):
         return "{ c->rdi=pop32(c); c->rsi=pop32(c); c->rbp=pop32(c); (void)pop32(c); c->rbx=pop32(c); c->rdx=pop32(c); c->rcx=pop32(c); c->rax=pop32(c); }"
     if m == "pushfd" or (m == "pushf" and is_arch32):
         return "push32(c, (uint32_t)((c->cf&1) | 2 | ((c->pf&1)<<2) | ((c->af&1)<<4) | ((c->zf&1)<<6) | ((c->sf&1)<<7) | ((c->df&1)<<10) | ((c->of&1)<<11)));"
@@ -2951,7 +3002,7 @@ def lift_insn(
     if m in ("fxsave", "fxsave64", "xsave", "xsave64", "xsaveopt", "xsaveopt64", "xsavec", "xsavec64"):
         mm = parse_mem(ops[0], nr)
         return (
-            f"{{ uint64_t _a = {mm[1]}; memset((void *)(uintptr_t)_a, 0, 512); "
+            f"{{ uint64_t _a = {mm[1]}; memset(RT_PTR(_a), 0, 512); "
             f"W16(_a + 0, c->fpu_cw ? c->fpu_cw : 0x037FU); W16(_a + 2, c->fpu_sw); W32(_a + 24, c->mxcsr); "
             f"for (int _i=0; _i<16; _i++) W128(_a + 160ULL + (uint64_t)_i * 16ULL, c->xmm[_i]); }}"
         )
@@ -3074,7 +3125,7 @@ def lift_insn(
             ct = f"uint{w}_t"
             return (
                 f"{{ {ct} _v = ({ct})({read_op(reg_op, w, nr)}); "
-                f"{ct} _old = __atomic_exchange_n(({ct} *)(uintptr_t)({mm[1]}), _v, __ATOMIC_SEQ_CST); "
+                f"{ct} _old = __atomic_exchange_n(({ct} *)RT_PTR({mm[1]}), _v, __ATOMIC_SEQ_CST); "
                 f"{write_op(reg_op, w, '_old', nr)}; }}"
             )
         return (
@@ -3105,7 +3156,7 @@ def lift_insn(
         return (
             f"{{ __uint128_t _exp = ((__uint128_t)c->rdx << 64) | c->rax; "
             f"__uint128_t _des = ((__uint128_t)c->rcx << 64) | c->rbx; "
-            f"int _ok = __atomic_compare_exchange_n((__uint128_t *)(uintptr_t)({mm[1]}), &_exp, _des, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
+            f"int _ok = __atomic_compare_exchange_n((__uint128_t *)RT_PTR({mm[1]}), &_exp, _des, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
             f"c->zf = (uint8_t)_ok; if (!_ok) {{ c->rax = (uint64_t)_exp; c->rdx = (uint64_t)(_exp >> 64); }} }}"
         )
     if m == "cmpxchg8b":
@@ -3113,7 +3164,7 @@ def lift_insn(
         return (
             f"{{ uint64_t _exp = ((uint64_t)GET32(c->rdx) << 32) | GET32(c->rax); "
             f"uint64_t _des = ((uint64_t)GET32(c->rcx) << 32) | GET32(c->rbx); "
-            f"int _ok = __atomic_compare_exchange_n((uint64_t *)(uintptr_t)({mm[1]}), &_exp, _des, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
+            f"int _ok = __atomic_compare_exchange_n((uint64_t *)RT_PTR({mm[1]}), &_exp, _des, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
             f"c->zf = (uint8_t)_ok; if (!_ok) {{ SET32(c->rax, _exp); SET32(c->rdx, _exp >> 32); }} }}"
         )
     if m == "cmpxchg":
@@ -3126,7 +3177,7 @@ def lift_insn(
             ct = f"uint{w}_t"
             return (
                 f"{{ {ct} _exp = ({ct})({acc}), _des = ({ct})({src}); "
-                f"int _ok = __atomic_compare_exchange_n(({ct} *)(uintptr_t)({mm[1]}), &_exp, _des, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
+                f"int _ok = __atomic_compare_exchange_n(({ct} *)RT_PTR({mm[1]}), &_exp, _des, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); "
                 f"f_sub(c, {acc}, _exp, {w}); if (!_ok) {{ uint64_t _old = _exp; {acc_set}; }} }}"
             )
         return (
@@ -3140,7 +3191,7 @@ def lift_insn(
         if mm is not None and pfx == "lock":
             ct = f"uint{w}_t"
             return (
-                f"{{ {ct} _s = ({ct})({src}); {ct} _old = __atomic_fetch_add(({ct} *)(uintptr_t)({mm[1]}), _s, __ATOMIC_SEQ_CST); "
+                f"{{ {ct} _s = ({ct})({src}); {ct} _old = __atomic_fetch_add(({ct} *)RT_PTR({mm[1]}), _s, __ATOMIC_SEQ_CST); "
                 f"f_add(c, _old, _s, {w}); {write_op(ops[1], w, '_old', nr)}; }}"
             )
         return (
@@ -3162,7 +3213,7 @@ def lift_insn(
             atomic_fn = {"add": "__atomic_fetch_add", "sub": "__atomic_fetch_sub",
                          "and": "__atomic_fetch_and", "or": "__atomic_fetch_or", "xor": "__atomic_fetch_xor"}[m]
             if flags_dead:
-                return f"{{ {ct} _s = ({ct})({src}); (void){atomic_fn}(({ct} *)(uintptr_t)({mm[1]}), _s, __ATOMIC_SEQ_CST); }}"
+                return f"{{ {ct} _s = ({ct})({src}); (void){atomic_fn}(({ct} *)RT_PTR({mm[1]}), _s, __ATOMIC_SEQ_CST); }}"
             flag_stmt = {
                 "add": f"f_add(c, _old, _s, {w});",
                 "sub": f"f_sub(c, _old, _s, {w});",
@@ -3170,7 +3221,7 @@ def lift_insn(
                 "or":  f"f_logic(c, _old | _s, {w});",
                 "xor": f"f_logic(c, _old ^ _s, {w});",
             }[m]
-            return f"{{ {ct} _s = ({ct})({src}); {ct} _old = {atomic_fn}(({ct} *)(uintptr_t)({mm[1]}), _s, __ATOMIC_SEQ_CST); {flag_stmt} }}"
+            return f"{{ {ct} _s = ({ct})({src}); {ct} _old = {atomic_fn}(({ct} *)RT_PTR({mm[1]}), _s, __ATOMIC_SEQ_CST); {flag_stmt} }}"
         a = read_op(ops[0], w, nr)
         if flags_dead and m in ("add", "sub", "and", "or", "xor"):
             op_c = {"add": "+", "sub": "-", "and": "&", "or": "|", "xor": "^"}[m]
@@ -3187,8 +3238,8 @@ def lift_insn(
             ct = f"uint{w}_t"
             afn = "__atomic_fetch_add" if m == "inc" else "__atomic_fetch_sub"
             if flags_dead:
-                return f"(void){afn}(({ct} *)(uintptr_t)({mm[1]}), 1, __ATOMIC_SEQ_CST);"
-            return f"{{ {ct} _old = {afn}(({ct} *)(uintptr_t)({mm[1]}), 1, __ATOMIC_SEQ_CST); f_{m}(c, _old, {w}); }}"
+                return f"(void){afn}(({ct} *)RT_PTR({mm[1]}), 1, __ATOMIC_SEQ_CST);"
+            return f"{{ {ct} _old = {afn}(({ct} *)RT_PTR({mm[1]}), 1, __ATOMIC_SEQ_CST); f_{m}(c, _old, {w}); }}"
         if flags_dead:
             op_c = "+" if m == "inc" else "-"
             return f"{{ uint64_t _r = (uint64_t)({read_op(ops[0], w, nr)}) {op_c} 1ULL; {write_op(ops[0], w, '_r', nr)}; }}"
@@ -3429,6 +3480,25 @@ def lift_insn(
     if m in ("bt", "bts", "btr", "btc"):
         w = op_width(ops[0], nr) or 64
         b = read_op(ops[1], w, nr)
+        pm = parse_mem(ops[0], nr)
+        if pm is not None and parse_imm(ops[1]) is None:
+            st = {16: "int16_t", 32: "int32_t", 64: "int64_t"}.get(w, "int64_t")
+            ea = pm[1]
+            if m == "bt":
+                return (
+                    f"{{ int64_t _bo = (int64_t)({st})({b}); "
+                    f"int64_t _by = (_bo >= 0) ? (_bo / 8) : ((_bo - 7) / 8); "
+                    f"uint64_t _ea = (uint64_t)({ea}) + (uint64_t)_by; "
+                    f"c->cf = (uint8_t)((R8(_ea) >> ((uint64_t)_bo & 7U)) & 1U); }}"
+                )
+            bit_op = {"bts": "|", "btr": "& ~", "btc": "^"}[m]
+            return (
+                f"{{ int64_t _bo = (int64_t)({st})({b}); "
+                f"int64_t _by = (_bo >= 0) ? (_bo / 8) : ((_bo - 7) / 8); "
+                f"uint64_t _ea = (uint64_t)({ea}) + (uint64_t)_by; "
+                f"uint8_t _v = R8(_ea), _mk = (uint8_t)(1U << ((uint64_t)_bo & 7U)); "
+                f"c->cf = ((_v & _mk) != 0); W8(_ea, (uint8_t)(_v {bit_op}(_mk))); }}"
+            )
         a = read_op(ops[0], w, nr)
         if m == "bt":
             return f"c->cf = (uint8_t)((({a}) >> (({b}) & {w - 1}U)) & 1ULL);"
@@ -3549,7 +3619,7 @@ def _is_msvc_setjmp(func: LiftedFunc) -> bool:
         return False
     t0, t1, t2 = func.insns[0].text, func.insns[1].text, func.insns[2].text
     return ("[rcx]" in t0 and "rdx" in t0 and
-            "[rcx + 8]" in t1 and "rbx" in t1 and
+            ("[rcx + 8]" in t1 or "[rcx + 0x8]" in t1) and "rbx" in t1 and
             "[rcx + 0x18]" in t2 and "rbp" in t2)
 
 
@@ -3646,7 +3716,7 @@ def emit_function_c(
     else:
         for ins in func.insns:
             if (ins.mnemonic == "jmp" or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)
-                    or ins.mnemonic in ("jecxz", "jrcxz")) and ins.ops:
+                    or ins.mnemonic in ("jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")) and ins.ops:
                 t = parse_imm(ins.ops[0])
                 if t is not None and t in local_addrs:
                     labels.add(t)
@@ -3834,6 +3904,12 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
     shard_tasks: List[Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool, Set[int]]] = []
     for mi, mod, mfuncs in per_mod_dedup:
         mod_setjmps = {fn.addr for fn in mfuncs if _is_msvc_setjmp(fn)}
+        if mod_setjmps:
+            for fn in mfuncs:
+                if fn.insns and fn.insns[0].mnemonic == "jmp" and fn.insns[0].ops:
+                    t = parse_imm(fn.insns[0].ops[0])
+                    if t is not None and t in mod_setjmps:
+                        mod_setjmps.add(fn.addr)
         mod_direct = direct_addrs - mod_setjmps
         mod_eh = set(mod.get("eh_funcs", []))
         safe = re.sub(r"[^a-zA-Z0-9_]", "_", mod["name"])

@@ -361,6 +361,11 @@ static void w_RtlVirtualUnwind(CPU64 *c, void *ud) {
     c->rax = h;
 }
 
+static void w_RtlUnwind(CPU64 *c, void *ud) {
+    (void)ud;
+    seh_unwind_ex(c, c->rcx, c->rdx, c->r8, c->r9, 0, 0);
+}
+
 static void w_RtlUnwindEx(CPU64 *c, void *ud) {
     (void)ud;
     seh_unwind_ex(c, c->rcx, c->rdx, c->r8, c->r9, win64_arg_i(c, 4), win64_arg_i(c, 5));
@@ -544,7 +549,7 @@ static const Win32ShimEntry k_win32_seh_shims[] = {
     { "RtlCaptureContext",             w_RtlCaptureContext },
     { "RtlPcToFileHeader",             w_RtlPcToFileHeader },
     { "RtlVirtualUnwind",              w_RtlVirtualUnwind },
-    { "RtlUnwind",                     w_RtlUnwindEx },
+    { "RtlUnwind",                     w_RtlUnwind },
     { "RtlUnwindEx",                   w_RtlUnwindEx },
     { "AddVectoredExceptionHandler",   w_AddVectoredExceptionHandler },
     { "RemoveVectoredExceptionHandler",w_RemoveVectoredExceptionHandler },
