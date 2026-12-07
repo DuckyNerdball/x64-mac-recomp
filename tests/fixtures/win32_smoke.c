@@ -39,6 +39,22 @@ __declspec(dllimport) int      __stdcall TlsSetValue(uint32_t idx, void *val);
 __declspec(dllimport) void    *__stdcall TlsGetValue(uint32_t idx);
 __declspec(dllimport) uint32_t __stdcall GetTickCount(void);
 __declspec(dllimport) void     __stdcall RaiseException(uint32_t code, uint32_t flags, uint32_t nargs, const uint32_t *args);
+__declspec(dllimport) uint32_t __stdcall CreateFileA(const char *path, uint32_t acc, uint32_t share, void *sa, uint32_t disp, uint32_t fl, uint32_t tmpl);
+__declspec(dllimport) int      __stdcall WriteFile(uint32_t h, const void *buf, uint32_t n, uint32_t *wr, void *ov);
+__declspec(dllimport) int      __stdcall ReadFile(uint32_t h, void *buf, uint32_t n, uint32_t *rd, void *ov);
+__declspec(dllimport) uint32_t __stdcall SetFilePointer(uint32_t h, int32_t dist, int32_t *hi, uint32_t method);
+__declspec(dllimport) int      __stdcall CloseHandle(uint32_t h);
+__declspec(dllimport) int      __stdcall DeleteFileA(const char *path);
+__declspec(dllimport) int32_t  __stdcall RegCreateKeyExA(uint32_t hk, const char *sub, uint32_t res, const char *cls, uint32_t opt, uint32_t sam, void *sa, uint32_t *out, uint32_t *disp);
+__declspec(dllimport) int32_t  __stdcall RegSetValueExA(uint32_t hk, const char *name, uint32_t res, uint32_t type, const void *data, uint32_t cb);
+__declspec(dllimport) int32_t  __stdcall RegQueryValueExA(uint32_t hk, const char *name, uint32_t *res, uint32_t *type, void *data, uint32_t *cb);
+__declspec(dllimport) int32_t  __stdcall RegCloseKey(uint32_t hk);
+__declspec(dllimport) int32_t  __stdcall UuidCreate(uint8_t out[16]);
+__declspec(dllimport) int32_t  __stdcall UuidToStringA(const uint8_t u[16], char **out);
+__declspec(dllimport) int32_t  __stdcall RpcStringFreeA(char **s);
+__declspec(dllimport) uint32_t __stdcall htonl(uint32_t v);
+__declspec(dllimport) uint32_t __stdcall ntohl(uint32_t v);
+__declspec(dllimport) void    *__cdecl   SteamInternal_CreateInterface(const char *ver);
 /* User32 */
 __declspec(dllimport) uint32_t __stdcall RegisterClassA(const WNDCLASSA32 *wc);
 __declspec(dllimport) uint32_t __stdcall CreateWindowExA(uint32_t ex, const char *cls, const char *title,
@@ -133,6 +149,11 @@ typedef int32_t (__stdcall *D9S_UnlockFn)(void *);
 typedef int32_t (__stdcall *D9D_CreateShdFn)(void *, const uint32_t *, void **);
 typedef int32_t (__stdcall *D9D_SetShdFn)(void *, void *);
 typedef int32_t (__stdcall *D9D_SetConstFFn)(void *, uint32_t, const float *, uint32_t);
+typedef int32_t (__stdcall *D9D_CreateTexFn)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void **, void *);
+typedef int32_t (__stdcall *D9T_GetSurfFn)(void *, uint32_t, void **);
+typedef int32_t (__stdcall *D9D_SetRTFn)(void *, uint32_t, void *);
+typedef int32_t (__stdcall *D9D_CreateVDeclFn)(void *, const void *, void **);
+typedef int32_t (__stdcall *D9D_SetVDeclFn)(void *, void *);
 
 int __cdecl main(void) {
     /* 1. Core Win32 kernel32/TLS/TEB */
@@ -223,7 +244,7 @@ int __cdecl main(void) {
     /* 4. Direct3D 9 -> Apple Metal Clear + DrawPrimitiveUP + SM3.0 Shader + GPU Readback */
     void *d3d9 = Direct3DCreate9(32U);
     uint32_t *d9_vt = d3d9 ? *(uint32_t **)d3d9 : 0;
-    uint32_t d9_bg = 0, d9_tri = 0, d9_shd = 0;
+    uint32_t d9_bg = 0, d9_tri = 0, d9_shd = 0, d9_rtt = 0;
     char gpu_name[64] = "";
     if (d9_vt) {
         static uint8_t ident[1100];
@@ -278,11 +299,80 @@ int __cdecl main(void) {
                     d9_shd = *(const uint32_t *)(px + 64 * lr.Pitch + 64 * 4);
                 }
                 ((D9S_UnlockFn)(uintptr_t)bv[14])(bb);
+
+                /* AAA SM3.0 test: Offscreen Render-to-Texture + VertexDeclaration + D3DSIO_DEF */
+                void *rtt_tex = 0, *rtt_surf = 0, *vdecl = 0, *ps_def = 0;
+                ((D9D_CreateTexFn)(uintptr_t)dv[23])(dev, 64U, 64U, 1U, 1U /* RENDERTARGET */, 21U, 0U, &rtt_tex, 0);
+                if (rtt_tex) {
+                    uint32_t *tv = *(uint32_t **)rtt_tex;
+                    ((D9T_GetSurfFn)(uintptr_t)tv[18])(rtt_tex, 0U, &rtt_surf);
+                }
+                static const uint8_t ve_decl[16] = {
+                    0, 0, 0, 0, 2 /* FLOAT3 */, 0, 0 /* POSITION */, 0,
+                    0xFF, 0, 0, 0, 17 /* UNUSED */, 0, 0, 0
+                };
+                ((D9D_CreateVDeclFn)(uintptr_t)dv[86])(dev, ve_decl, &vdecl);
+                /* ps_3_0: def c5, 0.8f (0x3F4CCCCD), 0.2f (0x3E4CCCCD), 0.6f (0x3F19999A), 1.0f (0x3F800000); mov oC0, c5; end */
+                static const uint32_t ps_def_bc[] = {
+                    0xFFFF0300U,
+                    0x05000051U, 0xA00F0005U, 0x3F4CCCCDU, 0x3E4CCCCDU, 0x3F19999AU, 0x3F800000U,
+                    0x02000001U, 0x800F0800U, 0xA0E40005U,
+                    0x0000FFFFU
+                };
+                ((D9D_CreateShdFn)(uintptr_t)dv[106])(dev, ps_def_bc, &ps_def);
+                if (rtt_surf && vdecl && ps_def) {
+                    ((D9D_SetRTFn)(uintptr_t)dv[37])(dev, 0U, rtt_surf);
+                    ((D9D_SetVDeclFn)(uintptr_t)dv[87])(dev, vdecl);
+                    ((D9D_SetShdFn)(uintptr_t)dv[107])(dev, ps_def);
+                    ((D9D_DrawUpFn)(uintptr_t)dv[83])(dev, 4U, 1U, fs_tri, 12U);
+                    uint32_t *rv = *(uint32_t **)rtt_surf;
+                    D3DLOCKED_RECT32 rlr = {0};
+                    ((D9S_LockFn)(uintptr_t)rv[13])(rtt_surf, &rlr, 0, 0);
+                    if (rlr.pBits) {
+                        const uint8_t *px = (const uint8_t *)(uintptr_t)rlr.pBits;
+                        d9_rtt = *(const uint32_t *)(px + 32 * rlr.Pitch + 32 * 4);
+                    }
+                    ((D9S_UnlockFn)(uintptr_t)rv[14])(rtt_surf);
+                    ((D9D_SetRTFn)(uintptr_t)dv[37])(dev, 0U, bb);
+                }
             }
         }
     }
 
-    /* 5. Real 32-bit FS:[0] SEH exception chain dispatch */
+    /* 5. Real 32-bit Portal 2 / Source OS shims: File I/O, Registry, UUID, Winsock, SteamInternal */
+    int io32_ok = 0, reg32_ok = 0, net_uuid_ok = 0, steam32_ok = 0;
+    {
+        const char *tp = "/tmp/elf64_win32_smoke_io.tmp";
+        uint32_t fh = CreateFileA(tp, 0xC0000000U, 0, 0, 2U /* CREATE_ALWAYS */, 0x80U, 0);
+        if (fh != 0xFFFFFFFFU) {
+            uint32_t wr = 0, rd = 0;
+            char rd_buf[16] = {0};
+            WriteFile(fh, "PORTAL2", 7U, &wr, 0);
+            SetFilePointer(fh, 0, 0, 0);
+            ReadFile(fh, rd_buf, 7U, &rd, 0);
+            CloseHandle(fh);
+            DeleteFileA(tp);
+            io32_ok = (wr == 7U && rd == 7U && rd_buf[0] == 'P' && rd_buf[6] == '2');
+        }
+        uint32_t hk = 0, rval = 0x1337U, qval = 0, qtype = 0, qcb = 4U;
+        if (RegCreateKeyExA(0x80000001U, "Software\\Valve\\Portal2", 0, 0, 0, 0, 0, &hk, 0) == 0 && hk) {
+            RegSetValueExA(hk, "DXLevel", 0, 4U, &rval, 4U);
+            if (RegQueryValueExA(hk, "DXLevel", 0, &qtype, &qval, &qcb) == 0) {
+                reg32_ok = (qtype == 4U && qval == 0x1337U);
+            }
+            RegCloseKey(hk);
+        }
+        uint8_t uid[16] = {0};
+        char *ustr = 0;
+        UuidCreate(uid);
+        UuidToStringA(uid, &ustr);
+        net_uuid_ok = (ustr && ustr[8] == '-' && ntohl(htonl(0x12345678U)) == 0x12345678U);
+        if (ustr) RpcStringFreeA(&ustr);
+        void *su = SteamInternal_CreateInterface("SteamUtils009");
+        steam32_ok = (su != 0);
+    }
+
+    /* 6. Real 32-bit FS:[0] SEH exception chain dispatch */
     uint32_t prev_seh = 0;
     __asm__ volatile("mov %%fs:0, %0" : "=r"(prev_seh));
     uint32_t seh_node[2] = { prev_seh, (uint32_t)(uintptr_t)test_seh32_handler };
@@ -297,11 +387,13 @@ int __cdecl main(void) {
               atom != 0 && g_wm_create_seen == 1 && g_wm_cmd_seen == 1 && cmd_ret == 42U &&
               menu_ok && dlg_res == 77 && gdi_px == 0x00448822U && ct_lit > 10 &&
               dd_px == 0x00112233U && g_seh32_code == 0xE0001234U &&
+              io32_ok && reg32_ok && net_uuid_ok && steam32_ok &&
               (d9_bg & 0x00FFFFFFU) == 0x001A33CCU && (d9_tri & 0x00FFFFFFU) == 0x00E5CC1AU &&
-              (d9_shd & 0x00FFFFFFU) == 0x0033CC66U);
-    printf("WIN32_SMOKE %s sum=%u fib10=%d tls=0x%x teb=0x%x dlg=%d gdi=0x%x ct=%d ddraw=0x%x d3d9=(%06x,%06x,sm3=%06x) seh=0x%x gpu='%s'\n",
+              (d9_shd & 0x00FFFFFFU) == 0x0033CC66U && (d9_rtt & 0x00FFFFFFU) == 0x00CC3399U);
+    printf("WIN32_SMOKE %s sum=%u fib10=%d tls=0x%x teb=0x%x dlg=%d gdi=0x%x ct=%d ddraw=0x%x d3d9=(%06x,%06x,sm3=%06x,rtt=%06x) p2=(%d,%d,%d,%d) seh=0x%x gpu='%s'\n",
            ok ? "PASS" : "FAIL", sum, f10, tls_v, teb_self, dlg_res, gdi_px, ct_lit, dd_px,
-           d9_bg & 0xFFFFFFU, d9_tri & 0xFFFFFFU, d9_shd & 0xFFFFFFU, g_seh32_code, gpu_name);
+           d9_bg & 0xFFFFFFU, d9_tri & 0xFFFFFFU, d9_shd & 0xFFFFFFU, d9_rtt & 0xFFFFFFU,
+           io32_ok, reg32_ok, net_uuid_ok, steam32_ok, g_seh32_code, gpu_name);
     ExitProcess(ok ? 0 : 2);
     return 0;
 }

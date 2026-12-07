@@ -346,8 +346,17 @@ def test_win32_smoke(tmp: str) -> None:
     k32_lib = _make_stdcall_lib32(lld_link, tmp, "kernel32.dll", [
         "_ExitProcess@4", "_GetProcessHeap@0", "_HeapAlloc@12", "_HeapFree@12",
         "_TlsAlloc@0", "_TlsSetValue@8", "_TlsGetValue@4", "_GetTickCount@0",
-        "_RaiseException@16",
+        "_RaiseException@16", "_CreateFileA@28", "_WriteFile@20", "_ReadFile@20",
+        "_SetFilePointer@16", "_CloseHandle@4", "_DeleteFileA@4",
     ])
+    adv_lib = _make_stdcall_lib32(lld_link, tmp, "advapi32.dll", [
+        "_RegCreateKeyExA@36", "_RegSetValueExA@24", "_RegQueryValueExA@24", "_RegCloseKey@4",
+    ])
+    rpc_lib = _make_stdcall_lib32(lld_link, tmp, "rpcrt4.dll", [
+        "_UuidCreate@4", "_UuidToStringA@8", "_RpcStringFreeA@4",
+    ])
+    ws_lib = _make_stdcall_lib32(lld_link, tmp, "wsock32.dll", ["_htonl@4", "_ntohl@4"])
+    st_lib = make_import_lib32(tmp, "steam_api.dll", ["SteamInternal_CreateInterface"])
     u32_lib = _make_stdcall_lib32(lld_link, tmp, "user32.dll", [
         "_RegisterClassA@4", "_CreateWindowExA@48", "_ShowWindow@8", "_DestroyWindow@4",
         "_DefWindowProcA@16", "_SendMessageA@16", "_CreateMenu@0", "_CreatePopupMenu@0",
@@ -371,7 +380,7 @@ def test_win32_smoke(tmp: str) -> None:
     ])
     subprocess.check_call([
         lld_link, "/machine:x86", "/entry:main", "/subsystem:console",
-        exe_o, k32_lib, u32_lib, gdi_lib, dd_lib, d9_lib, ucrt_lib, f"/out:{exe_p}",
+        exe_o, k32_lib, adv_lib, rpc_lib, ws_lib, st_lib, u32_lib, gdi_lib, dd_lib, d9_lib, ucrt_lib, f"/out:{exe_p}",
     ])
 
     work = os.path.join(tmp, "build_win32_smoke")

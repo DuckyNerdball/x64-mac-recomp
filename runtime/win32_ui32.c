@@ -1255,6 +1255,84 @@ static void u32_timeGetTime(CPU64 *c, void *ud) {
     struct timeval tv; gettimeofday(&tv, NULL);
     c->rax = (uint32_t)((uint64_t)tv.tv_sec * 1000ULL + (uint64_t)tv.tv_usec / 1000ULL);
 }
+static void u32_FindWindowCommon(CPU64 *c, int wide) {
+    uint32_t cls_p = x86_arg(c, 0), title_p = x86_arg(c, 1);
+    stdcall_clean(c, 2);
+    char want_t[256] = "";
+    if (title_p) {
+        if (wide) x86_w16_to_u8(title_p, want_t, sizeof(want_t));
+        else snprintf(want_t, sizeof(want_t), "%s", x86_cstr(title_p));
+    }
+    (void)cls_p;
+    for (int i = 1; i < UI32_MAX_WINDOWS; i++) {
+        if (!g_wnds[i].used) continue;
+        if (!want_t[0] || strcasecmp(g_wnds[i].title, want_t) == 0) {
+            c->rax = g_wnds[i].hwnd;
+            return;
+        }
+    }
+    c->rax = 0;
+}
+static void u32_FindWindowA(CPU64 *c, void *ud) { (void)ud; u32_FindWindowCommon(c, 0); }
+static void u32_FindWindowW(CPU64 *c, void *ud) { (void)ud; u32_FindWindowCommon(c, 1); }
+static void u32_SystemParametersInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t action = x86_arg(c, 0), pv = x86_arg(c, 2);
+    stdcall_clean(c, 4);
+    if (action == 48U /* SPI_GETWORKAREA */ && pv) {
+        W32(pv + 0, 0); W32(pv + 4, 0); W32(pv + 8, 1920U); W32(pv + 12, 1080U);
+    }
+    c->rax = 1;
+}
+static void g32_GetObject(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t h = x86_arg(c, 0), cb = x86_arg(c, 1), pv = x86_arg(c, 2);
+    stdcall_clean(c, 3);
+    Gdi32Obj *o = gdi_from_handle(h);
+    if (!o) { c->rax = 0; return; }
+    if (o->kind == GDI32_BITMAP) {
+        if (pv && cb >= 24U) {
+            memset(RT_PTR(pv), 0, 24U);
+            W32(pv + 4, (uint32_t)o->w);
+            W32(pv + 8, (uint32_t)o->h);
+            W32(pv + 12, (uint32_t)o->w * 4U);
+            W16(pv + 16, 1U);
+            W16(pv + 18, 32U);
+            W32(pv + 20, o->guest_bits);
+        }
+        c->rax = 24U;
+        return;
+    }
+    c->rax = 0;
+}
+static void g32_GetDIBits(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t hbmp = x86_arg(c, 1), start = x86_arg(c, 2), lines = x86_arg(c, 3);
+    uint32_t bits = x86_arg(c, 4), bmi = x86_arg(c, 5);
+    stdcall_clean(c, 7);
+    Gdi32Obj *o = gdi_from_handle(hbmp);
+    if (!o || o->kind != GDI32_BITMAP || !o->pixels || o->w <= 0 || o->h <= 0) { c->rax = 0; return; }
+    if (bmi) {
+        W32(bmi + 4, (uint32_t)o->w);
+        W32(bmi + 8, (uint32_t)o->h);
+        W16(bmi + 12, 1U);
+        W16(bmi + 14, 32U);
+        W32(bmi + 20, (uint32_t)o->w * (uint32_t)o->h * 4U);
+    }
+    if (!bits) { c->rax = 1; return; }
+    int32_t bh = bmi ? (int32_t)R32(bmi + 8) : o->h;
+    int top_down = (bh < 0);
+    uint32_t copied = 0;
+    for (uint32_t row = 0; row < lines; row++) {
+        int y = (int)(start + row);
+        if (y >= o->h) break;
+        int sy = top_down ? y : (o->h - 1 - y);
+        memcpy((uint8_t *)RT_PTR(bits) + (size_t)row * (size_t)o->w * 4U,
+               o->pixels + (size_t)sy * (size_t)o->w, (size_t)o->w * 4U);
+        copied++;
+    }
+    c->rax = copied;
+}
 
 static const Shim32Entry k_win32_ui32_shims[] = {
     /* Windows */
@@ -1317,7 +1395,10 @@ static const Shim32Entry k_win32_ui32_shims[] = {
     {"DrawTextA", g32_DrawTextA}, {"DrawTextW", g32_DrawTextW},
     {"SetBkMode", g32_SetBkMode}, {"SetTextColor", g32_SetTextColor}, {"SetBkColor", g32_SetBkColor},
     {"GetDeviceCaps", g32_GetDeviceCaps},
+    {"GetObjectA", g32_GetObject}, {"GetObjectW", g32_GetObject}, {"GetDIBits", g32_GetDIBits},
     /* Misc User32 / WinMM */
+    {"FindWindowA", u32_FindWindowA}, {"FindWindowW", u32_FindWindowW},
+    {"SystemParametersInfoA", u32_SystemParametersInfo}, {"SystemParametersInfoW", u32_SystemParametersInfo},
     {"GetSystemMetrics", u32_GetSystemMetrics},
     {"GetKeyState", u32_GetKeyState}, {"GetAsyncKeyState", u32_GetKeyState},
     {"GetCursorPos", u32_GetCursorPos}, {"SetCursorPos", u32_ret1_2},
