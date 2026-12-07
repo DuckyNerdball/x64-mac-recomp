@@ -1425,6 +1425,9 @@ static void steam32_thiscall_vcall(CPU64 *c, void *ud) {
             return;
         }
     } else if (kind == 4U /* Utils */ && slot == 8) {
+        c->rax = 255U; /* GetCurrentBatteryPower */
+        return;
+    } else if (kind == 4U /* Utils */ && slot == 9) {
         const char *aid = getenv("SteamAppId");
         c->rax = (aid && aid[0]) ? (uint32_t)strtoul(aid, NULL, 10) : 480U;
         return;

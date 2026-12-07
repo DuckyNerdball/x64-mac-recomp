@@ -506,7 +506,8 @@ static void steam_local_trampoline(CPU64 *c, void *ud) {
             if (slot == 0) { c->rax = (uint64_t)(time(NULL) - g_steam_start_ts); return; } /* GetSecondsSinceAppActive */
             if (slot == 4) { c->rax = (uint64_t)(uintptr_t)"US"; return; } /* GetIPCountry */
             if (slot == 7) { c->rax = 255; return; } /* GetCurrentBatteryPower (AC) */
-            if (slot == 8) { c->rax = g_steam_appid; return; } /* GetAppID */
+            if (slot == 8) { c->rax = 255U; return; } /* GetCurrentBatteryPower (AC) */
+            if (slot == 9) { c->rax = g_steam_appid; return; } /* GetAppID */
             if (slot == 11) { /* IsAPICallCompleted */
                 if (c->r8) W8(c->r8, 0);
                 c->rax = 1;
@@ -1089,7 +1090,7 @@ static void w_flat_User_GetSteamID(CPU64 *c, void *ud) {
     c->rax = g_steam_id64;
 }
 static void w_flat_Friends_GetPersonaName(CPU64 *c, void *ud) { (void)ud; steam_dispatch_slot(c, 0); }
-static void w_flat_Utils_GetAppID(CPU64 *c, void *ud)         { (void)ud; steam_dispatch_slot(c, 8); }
+static void w_flat_Utils_GetAppID(CPU64 *c, void *ud)         { (void)ud; steam_dispatch_slot(c, 9); }
 static void w_flat_Apps_GetLang(CPU64 *c, void *ud)           { (void)ud; steam_dispatch_slot(c, 4); }
 static void w_flat_RS_FileWrite(CPU64 *c, void *ud)           { (void)ud; steam_dispatch_slot(c, 0); }
 static void w_flat_RS_FileRead(CPU64 *c, void *ud)            { (void)ud; steam_dispatch_slot(c, 1); }
