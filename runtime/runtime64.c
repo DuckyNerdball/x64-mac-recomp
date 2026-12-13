@@ -418,9 +418,10 @@ static void init_data_imports(char **argv, char **envp) {
         const char *name = g_rt_data_imports[i].name;
         uint64_t addr = g_rt_data_imports[i].addr;
         uint64_t val = 0;
-        if (strcmp(name, "stdin") == 0) val = (uint64_t)(uintptr_t)stdin;
-        else if (strcmp(name, "stdout") == 0) val = (uint64_t)(uintptr_t)stdout;
-        else if (strcmp(name, "stderr") == 0) val = (uint64_t)(uintptr_t)stderr;
+        if (strcmp(name, "stdin") == 0 || strcmp(name, "__stdinp") == 0) val = (uint64_t)(uintptr_t)stdin;
+        else if (strcmp(name, "stdout") == 0 || strcmp(name, "__stdoutp") == 0) val = (uint64_t)(uintptr_t)stdout;
+        else if (strcmp(name, "stderr") == 0 || strcmp(name, "__stderrp") == 0) val = (uint64_t)(uintptr_t)stderr;
+        else if (strcmp(name, "__stack_chk_guard") == 0) val = 0x595E9FBD94FDA766ULL;
         else if (strcmp(name, "environ") == 0 || strcmp(name, "__environ") == 0 ||
                  strcmp(name, "_environ") == 0) val = (uint64_t)(uintptr_t)envp;
         else if (strcmp(name, "__progname") == 0 || strcmp(name, "__progname_full") == 0)

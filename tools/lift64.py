@@ -3962,7 +3962,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
     with open(layout_path) as f:
         layout = json.load(f)
 
-    is_pe = layout.get("format") in ("pe64", "pe32", "macho32")
+    is_pe = layout.get("format") in ("pe64", "pe32", "macho32", "macho64")
     is_win64 = layout.get("abi") in ("win64", "win32")
     is_arch32 = layout.get("arch") == "x86"
 

@@ -30,6 +30,7 @@ import elfprep64  # noqa: E402
 import gen_opengl64  # noqa: E402
 import gen_vulkan64  # noqa: E402
 import lift64  # noqa: E402
+import machoprep64  # noqa: E402
 import peprep64  # noqa: E402
 import prep32  # noqa: E402
 
@@ -117,6 +118,8 @@ def build_elf64(
         elif kind == "macho32":
             prep32.prepare_macho32_modules(elf_paths, prep_dir)
             is_arch32 = True
+        elif kind == "macho64":
+            machoprep64.prepare_macho64_modules(elf_paths, prep_dir)
         elif kind == "pe64" or is_pe_file(elf_paths[0]):
             peprep64.prepare_pe_modules(elf_paths, prep_dir)
         else:

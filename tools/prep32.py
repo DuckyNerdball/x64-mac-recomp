@@ -21,9 +21,11 @@ IMAGE_SCN_CNT_CODE = 0x00000020
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
 
 MH_MAGIC = 0xFEEDFACE
+MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
 FAT_CIGAM = 0xBEBAFECA
 CPU_TYPE_I386 = 7
+CPU_TYPE_X86_64 = 0x01000007
 LC_SEGMENT = 0x1
 LC_SYMTAB = 0x2
 LC_UNIXTHREAD = 0x5
@@ -69,17 +71,26 @@ def detect_binary_kind(path: str) -> str:
     if len(hdr) >= 4:
         magic_le = struct.unpack_from("<I", hdr, 0)[0]
         magic_be = struct.unpack_from(">I", hdr, 0)[0]
+        if magic_le == MH_MAGIC_64:
+            cputype = struct.unpack_from("<I", hdr, 4)[0]
+            if cputype == CPU_TYPE_X86_64:
+                return "macho64"
         if magic_le == MH_MAGIC:
             cputype = struct.unpack_from("<I", hdr, 4)[0]
             if cputype == CPU_TYPE_I386:
                 return "macho32"
         if magic_be == FAT_MAGIC and len(hdr) >= 8:
             nfat = struct.unpack_from(">I", hdr, 4)[0]
+            has_i386 = False
             for i in range(min(nfat, 8)):
                 if 8 + (i + 1) * 20 <= len(hdr):
                     ct = struct.unpack_from(">I", hdr, 8 + i * 20)[0]
+                    if ct == CPU_TYPE_X86_64:
+                        return "macho64"
                     if ct == CPU_TYPE_I386:
-                        return "macho32"
+                        has_i386 = True
+            if has_i386:
+                return "macho32"
         if hdr[:4] == b"\x7fELF":
             return "elf64"
     return "unknown"

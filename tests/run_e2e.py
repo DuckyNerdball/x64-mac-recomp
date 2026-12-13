@@ -16,6 +16,7 @@ TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
 
 sys.path.insert(0, TOOLS_DIR)
 import build64  # noqa: E402
+import recomp_vst2  # noqa: E402
 
 
 def find_lld() -> str:
@@ -570,6 +571,49 @@ def test_macho32_smoke(tmp: str) -> None:
     assert "MACHO32_SMOKE PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
 
 
+def test_macho64_smoke(tmp: str) -> None:
+    x64_p = os.path.join(tmp, "macho64_smoke_x64")
+    subprocess.check_call([
+        "clang", "-arch", "x86_64", "-O2", "-framework", "CoreFoundation",
+        os.path.join(FIX_DIR, "macho64_smoke.c"), "-o", x64_p,
+    ])
+    work = os.path.join(tmp, "build_macho64_smoke")
+    out_bin = os.path.join(tmp, "macho64_smoke_arm64")
+    build64.build_elf64([x64_p], work, out_bin, shards=2, strict=True)
+    res = subprocess.run([out_bin], capture_output=True, text=True, check=False)
+    print(res.stdout, end="")
+    if res.stderr:
+        print(res.stderr, end="", file=sys.stderr)
+    assert res.returncode == 0, f"macho64_smoke exited with {res.returncode}"
+    assert "MACHO64_SMOKE PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
+
+
+def test_vst2_au_smoke(tmp: str) -> None:
+    vst_dir = os.path.join(tmp, "GainSmoke.vst")
+    vst_bin = os.path.join(vst_dir, "Contents", "MacOS", "GainSmoke")
+    os.makedirs(os.path.dirname(vst_bin), exist_ok=True)
+    subprocess.check_call([
+        "clang", "-arch", "x86_64", "-bundle", "-O2",
+        os.path.join(FIX_DIR, "vst2_smoke.c"), "-o", vst_bin,
+    ])
+    comp = recomp_vst2.build_vst2_au(
+        vst_dir, os.path.join(tmp, "build_vst2_au"),
+        os.path.join(tmp, "GainSmoke.component"), name="GainSmoke", strict=True,
+    )
+    comp_bin = os.path.join(comp, "Contents", "MacOS", "GainSmoke")
+    host = os.path.join(tmp, "au_host_check")
+    subprocess.check_call([
+        "clang", "-O2", "-framework", "AudioToolbox",
+        os.path.join(FIX_DIR, "au_host_check.c"), "-o", host,
+    ])
+    res = subprocess.run([host, comp_bin], capture_output=True, text=True, check=False)
+    print(res.stdout, end="")
+    if res.stderr:
+        print(res.stderr, end="", file=sys.stderr)
+    assert res.returncode == 0, f"vst2_au_smoke exited with {res.returncode}"
+    assert "VST2_AU_SMOKE PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
+
+
 def main() -> int:
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     with tempfile.TemporaryDirectory(prefix="elf64_recomp_e2e_") as tmp:
@@ -589,6 +633,10 @@ def main() -> int:
             test_win32_smoke(tmp)
         if which in ("all", "macho32"):
             test_macho32_smoke(tmp)
+        if which in ("all", "macho64"):
+            test_macho64_smoke(tmp)
+        if which in ("all", "vst2"):
+            test_vst2_au_smoke(tmp)
     print("E2E OK")
     return 0
 

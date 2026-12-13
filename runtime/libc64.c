@@ -1,4 +1,9 @@
 #include "runtime64.h"
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <mach/mach_time.h>
+#include <os/lock.h>
+#endif
 
 #include <ctype.h>
 #include <dlfcn.h>
@@ -571,6 +576,67 @@ static void sh_umodti3(CPU64 *c, void *ud) {
     c->rdx = (uint64_t)(r >> 64);
 }
 
+static void sh_hypot(CPU64 *c, void *ud)  { (void)ud; c->xmm[0].df[0] = hypot(c->xmm[0].df[0], c->xmm[1].df[0]); }
+static void sh_fmod(CPU64 *c, void *ud)   { (void)ud; c->xmm[0].df[0] = fmod(c->xmm[0].df[0], c->xmm[1].df[0]); }
+static void sh_round(CPU64 *c, void *ud)  { (void)ud; c->xmm[0].df[0] = round(c->xmm[0].df[0]); }
+static void sh_trunc(CPU64 *c, void *ud)  { (void)ud; c->xmm[0].df[0] = trunc(c->xmm[0].df[0]); }
+static void sh_log10(CPU64 *c, void *ud)  { (void)ud; c->xmm[0].df[0] = log10(c->xmm[0].df[0]); }
+static void sh_log2(CPU64 *c, void *ud)   { (void)ud; c->xmm[0].df[0] = log2(c->xmm[0].df[0]); }
+static void sh_hypotf(CPU64 *c, void *ud) { (void)ud; c->xmm[0].f[0] = hypotf(c->xmm[0].f[0], c->xmm[1].f[0]); }
+static void sh_fmodf(CPU64 *c, void *ud)  { (void)ud; c->xmm[0].f[0] = fmodf(c->xmm[0].f[0], c->xmm[1].f[0]); }
+static void sh_tanf(CPU64 *c, void *ud)   { (void)ud; c->xmm[0].f[0] = tanf(c->xmm[0].f[0]); }
+static void sh_expf(CPU64 *c, void *ud)   { (void)ud; c->xmm[0].f[0] = expf(c->xmm[0].f[0]); }
+static void sh_logf(CPU64 *c, void *ud)   { (void)ud; c->xmm[0].f[0] = logf(c->xmm[0].f[0]); }
+static void sh_floorf(CPU64 *c, void *ud) { (void)ud; c->xmm[0].f[0] = floorf(c->xmm[0].f[0]); }
+static void sh_ceilf(CPU64 *c, void *ud)  { (void)ud; c->xmm[0].f[0] = ceilf(c->xmm[0].f[0]); }
+static void sh_atan2f(CPU64 *c, void *ud) { (void)ud; c->xmm[0].f[0] = atan2f(c->xmm[0].f[0], c->xmm[1].f[0]); }
+
+static void sh_snprintf_chk(CPU64 *c, void *ud) {
+    (void)ud;
+    SysVVarArgs va;
+    sysv_va_init(&va, c, 5, 0);
+    int n = sysv_vsnprintf((char *)(uintptr_t)c->rdi, (size_t)c->rsi, (const char *)(uintptr_t)c->r8, &va);
+    c->rax = (uint64_t)(int64_t)n;
+}
+static void sh_sprintf_chk(CPU64 *c, void *ud) {
+    (void)ud;
+    SysVVarArgs va;
+    sysv_va_init(&va, c, 4, 0);
+    int n = sysv_vsnprintf((char *)(uintptr_t)c->rdi, 65536, (const char *)(uintptr_t)c->rcx, &va);
+    c->rax = (uint64_t)(int64_t)n;
+}
+static void sh_memcpy_chk(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)memcpy((void *)(uintptr_t)c->rdi, (const void *)(uintptr_t)c->rsi, (size_t)c->rdx); }
+static void sh_memmove_chk(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)memmove((void *)(uintptr_t)c->rdi, (const void *)(uintptr_t)c->rsi, (size_t)c->rdx); }
+static void sh_memset_chk(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)memset((void *)(uintptr_t)c->rdi, (int)c->rsi, (size_t)c->rdx); }
+static void sh_strcpy_chk(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)strcpy((char *)(uintptr_t)c->rdi, (const char *)(uintptr_t)c->rsi); }
+static void sh_strncpy_chk(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)strncpy((char *)(uintptr_t)c->rdi, (const char *)(uintptr_t)c->rsi, (size_t)c->rdx); }
+static void sh_strcat_chk(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)(uintptr_t)strcat((char *)(uintptr_t)c->rdi, (const char *)(uintptr_t)c->rsi); }
+static void sh_bzero(CPU64 *c, void *ud)       { (void)ud; memset((void *)(uintptr_t)c->rdi, 0, (size_t)c->rsi); }
+static void sh_strlcpy(CPU64 *c, void *ud)     { (void)ud; c->rax = strlcpy((char *)(uintptr_t)c->rdi, (const char *)(uintptr_t)c->rsi, (size_t)c->rdx); }
+static void sh_strlcat(CPU64 *c, void *ud)     { (void)ud; c->rax = strlcat((char *)(uintptr_t)c->rdi, (const char *)(uintptr_t)c->rsi, (size_t)c->rdx); }
+#ifdef __APPLE__
+static void sh_arc4random(CPU64 *c, void *ud)         { (void)ud; c->rax = arc4random(); }
+static void sh_arc4random_uniform(CPU64 *c, void *ud) { (void)ud; c->rax = arc4random_uniform((uint32_t)c->rdi); }
+static void sh_mach_absolute_time(CPU64 *c, void *ud) { (void)ud; c->rax = mach_absolute_time(); }
+static void sh_mach_timebase_info(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)mach_timebase_info((mach_timebase_info_t)(uintptr_t)c->rdi); }
+static void sh_os_unfair_lock_lock(CPU64 *c, void *ud)    { (void)ud; os_unfair_lock_lock((os_unfair_lock_t)(uintptr_t)c->rdi); }
+static void sh_os_unfair_lock_unlock(CPU64 *c, void *ud)  { (void)ud; os_unfair_lock_unlock((os_unfair_lock_t)(uintptr_t)c->rdi); }
+static void sh_os_unfair_lock_trylock(CPU64 *c, void *ud) { (void)ud; c->rax = os_unfair_lock_trylock((os_unfair_lock_t)(uintptr_t)c->rdi) ? 1 : 0; }
+static void sh_CFStringCreateWithCString(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = (uint64_t)(uintptr_t)CFStringCreateWithCString((CFAllocatorRef)(uintptr_t)c->rdi,
+                                                             (const char *)(uintptr_t)c->rsi,
+                                                             (CFStringEncoding)c->rdx);
+}
+static void sh_CFStringGetCString(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = CFStringGetCString((CFStringRef)(uintptr_t)c->rdi, (char *)(uintptr_t)c->rsi,
+                                (CFIndex)c->rdx, (CFStringEncoding)c->rcx) ? 1 : 0;
+}
+static void sh_CFStringGetLength(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)CFStringGetLength((CFStringRef)(uintptr_t)c->rdi); }
+static void sh_CFRelease(CPU64 *c, void *ud)         { (void)ud; if (c->rdi) CFRelease((CFTypeRef)(uintptr_t)c->rdi); }
+#endif
+
 void rt_register_libc64(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
     REG("malloc", sh_malloc); REG("calloc", sh_calloc); REG("realloc", sh_realloc); REG("free", sh_free);
@@ -617,6 +683,25 @@ void rt_register_libc64(void) {
     REG("pow", sh_pow); REG("exp", sh_exp); REG("log", sh_log); REG("floor", sh_floor);
     REG("ceil", sh_ceil); REG("atan2", sh_atan2);
     REG("sinf", sh_sinf); REG("cosf", sh_cosf); REG("sqrtf", sh_sqrtf); REG("powf", sh_powf);
+    REG("hypot", sh_hypot); REG("fmod", sh_fmod); REG("round", sh_round); REG("trunc", sh_trunc);
+    REG("log10", sh_log10); REG("log2", sh_log2);
+    REG("hypotf", sh_hypotf); REG("fmodf", sh_fmodf); REG("tanf", sh_tanf); REG("expf", sh_expf);
+    REG("logf", sh_logf); REG("floorf", sh_floorf); REG("ceilf", sh_ceilf); REG("atan2f", sh_atan2f);
+    REG("__snprintf_chk", sh_snprintf_chk); REG("__sprintf_chk", sh_sprintf_chk);
+    REG("__memcpy_chk", sh_memcpy_chk); REG("__memmove_chk", sh_memmove_chk); REG("__memset_chk", sh_memset_chk);
+    REG("__strcpy_chk", sh_strcpy_chk); REG("__strncpy_chk", sh_strncpy_chk); REG("__strcat_chk", sh_strcat_chk);
+    REG("__bzero", sh_bzero); REG("bzero", sh_bzero); REG("strlcpy", sh_strlcpy); REG("strlcat", sh_strlcat);
+    REG("__error", sh_errno_location);
+#ifdef __APPLE__
+    REG("arc4random", sh_arc4random); REG("arc4random_uniform", sh_arc4random_uniform);
+    REG("mach_absolute_time", sh_mach_absolute_time); REG("mach_timebase_info", sh_mach_timebase_info);
+    REG("os_unfair_lock_lock", sh_os_unfair_lock_lock); REG("os_unfair_lock_unlock", sh_os_unfair_lock_unlock);
+    REG("os_unfair_lock_trylock", sh_os_unfair_lock_trylock);
+    REG("CFStringCreateWithCString", sh_CFStringCreateWithCString);
+    REG("CFStringGetCString", sh_CFStringGetCString);
+    REG("CFStringGetLength", sh_CFStringGetLength);
+    REG("CFRelease", sh_CFRelease);
+#endif
     REG("__divti3", sh_divti3); REG("__udivti3", sh_udivti3);
     REG("__modti3", sh_modti3); REG("__umodti3", sh_umodti3);
     #undef REG
