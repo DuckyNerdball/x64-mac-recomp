@@ -17,19 +17,19 @@
     self = [super initWithFrame:frame];
     if (self) {
         [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
-        self.titleLabel = [NSTextField labelWithString:@"Drop any .exe, game folder, .zip, .dmg, .vst, or Intel .app here"];
+        self.titleLabel = [NSTextField labelWithString:@"Drop file or folder"];
         self.titleLabel.alignment = NSTextAlignmentCenter;
-        self.titleLabel.font = [NSFont boldSystemFontOfSize:14.5];
-        self.titleLabel.frame = NSMakeRect(16, frame.size.height - 38, frame.size.width - 32, 22);
+        self.titleLabel.font = [NSFont systemFontOfSize:15.0 weight:NSFontWeightSemibold];
+        self.titleLabel.frame = NSMakeRect(16, frame.size.height - 42, frame.size.width - 32, 22);
         self.titleLabel.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
         [self addSubview:self.titleLabel];
 
-        self.pathLabel = [NSTextField labelWithString:@"Supports Windows PE64/PE32, Linux ELF64, macOS Intel Mach-O, and VST2 Audio Units"];
+        self.pathLabel = [NSTextField labelWithString:@""];
         self.pathLabel.alignment = NSTextAlignmentCenter;
         self.pathLabel.textColor = [NSColor secondaryLabelColor];
         self.pathLabel.font = [NSFont systemFontOfSize:12.0];
         self.pathLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        self.pathLabel.frame = NSMakeRect(16, frame.size.height - 62, frame.size.width - 32, 18);
+        self.pathLabel.frame = NSMakeRect(16, frame.size.height - 66, frame.size.width - 32, 18);
         self.pathLabel.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
         [self addSubview:self.pathLabel];
 
@@ -170,12 +170,12 @@
     if (![[NSFileManager defaultManager] fileExistsAtPath:auditScript]) return;
     NSString *low = path.lowercaseString;
     if ([low hasSuffix:@".zip"] || [low hasSuffix:@".dmg"]) {
-        self.dropZone.statusLabel.stringValue = @"Archive detected. Click Build to extract and recompile.";
+        self.dropZone.statusLabel.stringValue = @"Archive";
         self.dropZone.statusLabel.textColor = [NSColor systemBlueColor];
         return;
     }
     if ([low hasSuffix:@".vst"]) {
-        self.dropZone.statusLabel.stringValue = @"Ready: VST2 Audio Plugin (builds ARM64 Audio Unit .component)";
+        self.dropZone.statusLabel.stringValue = @"Ready: VST2";
         self.dropZone.statusLabel.textColor = [NSColor systemGreenColor];
         return;
     }
@@ -218,8 +218,9 @@
 
 - (void)dropZoneDidReceiveFile:(NSString *)path {
     self.selectedPath = path;
-    self.dropZone.pathLabel.stringValue = path;
-    self.dropZone.statusLabel.stringValue = @"Checking compatibility...";
+    self.dropZone.titleLabel.stringValue = [path lastPathComponent];
+    self.dropZone.pathLabel.stringValue = [path stringByDeletingLastPathComponent];
+    self.dropZone.statusLabel.stringValue = @"Checking...";
     self.dropZone.statusLabel.textColor = [NSColor secondaryLabelColor];
     self.auditBtn.enabled = YES;
     self.buildBtn.enabled = YES;
@@ -341,7 +342,7 @@
                                                          NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    self.window.title = @"x64-mac-recomp (Apple Silicon Static Recompiler)";
+    self.window.title = @"x64-mac-recomp";
     [self.window center];
 
     NSView *cv = self.window.contentView;
@@ -350,13 +351,13 @@
     self.dropZone.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
     [cv addSubview:self.dropZone];
 
-    self.chooseBtn = [NSButton buttonWithTitle:@"Choose File or Folder..." target:self action:@selector(onChoose:)];
-    self.chooseBtn.frame = NSMakeRect(16, 344, 168, 32);
+    self.chooseBtn = [NSButton buttonWithTitle:@"Choose..." target:self action:@selector(onChoose:)];
+    self.chooseBtn.frame = NSMakeRect(16, 344, 100, 32);
     self.chooseBtn.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
     [cv addSubview:self.chooseBtn];
 
     self.auditBtn = [NSButton buttonWithTitle:@"Audit" target:self action:@selector(onAudit:)];
-    self.auditBtn.frame = NSMakeRect(192, 344, 84, 32);
+    self.auditBtn.frame = NSMakeRect(124, 344, 78, 32);
     self.auditBtn.enabled = NO;
     self.auditBtn.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
     [cv addSubview:self.auditBtn];
@@ -364,18 +365,18 @@
     self.buildBtn = [NSButton buttonWithTitle:@"Build .dmg" target:self action:@selector(onBuildDmg:)];
     self.buildBtn.bezelStyle = NSBezelStyleRounded;
     self.buildBtn.keyEquivalent = @"\r";
-    self.buildBtn.frame = NSMakeRect(284, 344, 132, 32);
+    self.buildBtn.frame = NSMakeRect(210, 344, 116, 32);
     self.buildBtn.enabled = NO;
     self.buildBtn.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
     [cv addSubview:self.buildBtn];
 
-    self.revealBtn = [NSButton buttonWithTitle:@"Reveal in Finder" target:self action:@selector(onReveal:)];
-    self.revealBtn.frame = NSMakeRect(424, 344, 132, 32);
+    self.revealBtn = [NSButton buttonWithTitle:@"Reveal" target:self action:@selector(onReveal:)];
+    self.revealBtn.frame = NSMakeRect(334, 344, 88, 32);
     self.revealBtn.enabled = NO;
     self.revealBtn.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
     [cv addSubview:self.revealBtn];
 
-    self.spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(568, 351, 18, 18)];
+    self.spinner = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(434, 351, 18, 18)];
     self.spinner.style = NSProgressIndicatorStyleSpinning;
     self.spinner.displayedWhenStopped = NO;
     self.spinner.autoresizingMask = NSViewMaxXMargin | NSViewMinYMargin;
@@ -391,7 +392,6 @@
     scroll.documentView = self.logView;
     [cv addSubview:scroll];
 
-    [self appendLog:[NSString stringWithFormat:@"x64-mac-recomp ready.\nDrop a Windows .exe, game folder, .zip, .dmg, Inno/NSIS installer, VST2 plugin, Linux ELF64, or Intel macOS .app above.\nOutputs are saved to ~/Downloads.\n"]];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }

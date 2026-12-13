@@ -45,36 +45,21 @@ static void writeIconPNG(int px, NSString *outPath) {
     CGFloat pad = s * 0.08;
     NSRect card = NSMakeRect(pad, pad, s - 2 * pad, s - 2 * pad);
     NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:card xRadius:s * 0.22 yRadius:s * 0.22];
-    NSGradient *grad = [[NSGradient alloc]
-        initWithStartingColor:[NSColor colorWithSRGBRed:0.08 green:0.11 blue:0.24 alpha:1.0]
-                  endingColor:[NSColor colorWithSRGBRed:0.04 green:0.24 blue:0.42 alpha:1.0]];
-    [grad drawInBezierPath:bg angle:-60.0];
+    [[NSColor whiteColor] setFill];
+    [bg fill];
 
-    [[NSColor colorWithSRGBRed:0.30 green:0.78 blue:1.0 alpha:0.55] setStroke];
-    [bg setLineWidth:MAX(1.0, s * 0.018)];
+    [[NSColor colorWithSRGBRed:0.86 green:0.86 blue:0.88 alpha:1.0] setStroke];
+    [bg setLineWidth:MAX(1.0, s * 0.012)];
     [bg stroke];
 
-    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-    ps.alignment = NSTextAlignmentCenter;
-
-    NSDictionary *topAttrs = @{
-        NSFontAttributeName: [NSFont systemFontOfSize:s * 0.24 weight:NSFontWeightHeavy],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.94 green:0.97 blue:1.0 alpha:1.0],
-        NSParagraphStyleAttributeName: ps,
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:s * 0.38 weight:NSFontWeightBold],
+        NSForegroundColorAttributeName: [NSColor blackColor],
     };
-    [@"x64" drawInRect:NSMakeRect(0, s * 0.50, s, s * 0.30) withAttributes:topAttrs];
-
-    NSDictionary *botAttrs = @{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:s * 0.16 weight:NSFontWeightBold],
-        NSForegroundColorAttributeName: [NSColor colorWithSRGBRed:0.36 green:0.90 blue:1.0 alpha:1.0],
-        NSParagraphStyleAttributeName: ps,
-    };
-    [@"ARM64" drawInRect:NSMakeRect(0, s * 0.21, s, s * 0.22) withAttributes:botAttrs];
-
-    NSBezierPath *bar = [NSBezierPath bezierPathWithRoundedRect:NSMakeRect(s * 0.24, s * 0.455, s * 0.52, MAX(1.5, s * 0.028))
-                                                        xRadius:s * 0.014 yRadius:s * 0.014];
-    [[NSColor colorWithSRGBRed:0.36 green:0.90 blue:1.0 alpha:0.85] setFill];
-    [bar fill];
+    NSString *label = @"x64";
+    NSSize sz = [label sizeWithAttributes:attrs];
+    NSPoint pt = NSMakePoint((s - sz.width) * 0.5, (s - sz.height) * 0.5);
+    [label drawAtPoint:pt withAttributes:attrs];
 
     [NSGraphicsContext restoreGraphicsState];
     NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
