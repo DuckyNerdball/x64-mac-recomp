@@ -58,6 +58,7 @@ def _ensure_lib() -> Optional[Tuple[ctypes.CDLL, int]]:
             build_lib,
             os.path.join(_ROOT, "Frameworks", "libx86dec.dylib"),
             os.path.join(os.path.dirname(_ROOT), "Frameworks", "libx86dec.dylib"),
+            os.path.join(os.path.dirname(os.path.dirname(_ROOT)), "Frameworks", "libx86dec.dylib"),
         ]
         lib_path = next((p for p in candidates if p and os.path.isfile(p)), None)
         # Recompile build/libx86dec.dylib if missing or older than x86dec.c.

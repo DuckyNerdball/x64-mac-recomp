@@ -129,21 +129,28 @@ def build_elf64(
         with open(shards_meta, "w") as f:
             json.dump({"manifest": lifted["manifest"], "shards": lifted["shards"], "is_arch32": is_arch32}, f)
 
-    sdl_cflags = pkg_config_flags("sdl2", "--cflags")
-    sdl_libs = pkg_config_flags("sdl2", "--libs")
-    if not sdl_cflags:
-        sdl_cflags = ["-I/opt/homebrew/include", "-I/opt/homebrew/include/SDL2"]
-    if not sdl_libs:
-        sdl_libs = ["-L/opt/homebrew/lib", "-lSDL2", "-Wl,-framework,Cocoa"]
+    bundle_inc = os.path.join(os.path.dirname(REPO_ROOT), "include")
+    bundle_fw = os.path.join(os.path.dirname(os.path.dirname(REPO_ROOT)), "Frameworks")
+    if os.path.isdir(os.path.join(bundle_inc, "SDL2")) and os.path.isdir(bundle_fw):
+        sdl_cflags = [f"-I{bundle_inc}", f"-I{os.path.join(bundle_inc, 'SDL2')}"]
+        sdl_libs = [f"-L{bundle_fw}", f"-Wl,-rpath,{bundle_fw}", "-lSDL2", "-Wl,-framework,Cocoa"]
+    else:
+        sdl_cflags = pkg_config_flags("sdl2", "--cflags")
+        sdl_libs = pkg_config_flags("sdl2", "--libs")
+        if not sdl_cflags:
+            sdl_cflags = ["-I/opt/homebrew/include", "-I/opt/homebrew/include/SDL2"]
+        if not sdl_libs:
+            sdl_libs = ["-L/opt/homebrew/lib", "-lSDL2", "-Wl,-framework,Cocoa"]
 
     extra_cflags = shlex.split(os.environ.get("CFLAGS", ""))
     extra_ldflags = shlex.split(os.environ.get("LDFLAGS", ""))
     arch_flags = ["-DELF64_ARCH32"] if is_arch32 else []
 
-    inc_flags = [
-        f"-I{RUNTIME_DIR}",
-        "-I/opt/homebrew/include",
-    ]
+    inc_flags = [f"-I{RUNTIME_DIR}"]
+    if os.path.isdir(bundle_inc):
+        inc_flags.append(f"-I{bundle_inc}")
+    if os.path.isdir("/opt/homebrew/include"):
+        inc_flags.append("-I/opt/homebrew/include")
     rt_inc_flags = ([f"-I{extra_inc_dir}"] if extra_inc_dir else []) + inc_flags
 
     cflags = [

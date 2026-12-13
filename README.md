@@ -1,6 +1,6 @@
 # x64-mac-recomp
 
-Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple Silicon. Turns Windows (PE32+ x64 and PE32 x86 `.exe`/`.dll`), Linux (ELF64/PIE/``.so``), and legacy 32-bit macOS (Mach-O `i386`) binaries into native ARM64 macOS `.app` / `.dmg` bundles with **no Rosetta, no Wine, no JIT, and no virtualization**.
+Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple Silicon. Turns Windows (PE32+ x64 and PE32 x86 `.exe`/`.dll`), Linux (ELF64/PIE/``.so``), macOS Intel (Mach-O `x86_64` and legacy `i386`), and VST2 audio plugins (`.vst` / `.dll`) into native ARM64 macOS `.app`, `.dmg`, and `.component` Audio Unit bundles with **no Rosetta, no Wine, no JIT, and no virtualization**.
 
 ## Summary
 
@@ -24,11 +24,11 @@ Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple
 
 **x64-mac-recomp** lifts x86 and x86-64 machine code directly into portable C, compiles it with Clang `-O2` to native ARM64 Mach-O instructions, and maps OS and GPU calls straight onto macOS frameworks:
 
-- **Direct3D 9, Direct3D 11, Direct3D 12, OpenGL, and Vulkan**: Runs 64-bit D3D9 games via DXVK and MoltenVK (with SPIR-V sampler de-aliasing for Apple Metal), 32-bit D3D9 games via a built-in Direct3D 9 SM1/SM2/SM3 bytecode to Apple Metal Shading Language (MSL) backend (`runtime/d3d9_32.m`), D3D11 and D3D12/DXGI games (graphics, compute `Dispatch`, DXR ray tracing `TIER_1_1` with Metal BLAS, and Mesh Shaders `TIER_1`) via live DXBC (SM4/SM5/SM5.1) and SM6 DXIL LLVM bitcode (with `BR`/`CMP2`/`PHI`/loop control flow) to MSL translation plus optional Apple Metal Shader Converter (`libmetalirconverter.dylib`) Top-Level Argument Buffer / Root Signature bridge, OpenGL 4.1, and 865+ Vulkan commands (generated from Khronos `vk.xml`) via `libMoltenVK.dylib`.
-- **Native macOS OS, Audio, Input, and Engine Bridges**: Bridges Win32 (`kernel32`/`user32`/`ucrtbase`/`msvcp140`, raw mouse input, timers, SEH, `RtlUnwind`/`RtlUnwindEx`) to SDL2, GDI text rendering to CoreText/CoreGraphics, XInput (4 controllers and rumble) and DirectInput 8 (`dinput8.dll`) to SDL2 GameController, XAudio2 2.7/2.8/2.9, event-driven WASAPI (`IAudioClient`/`IAudioRenderClient`/`IAudioClock`), and WinMM to CoreAudio/SDL2, Winsock/DNS, dual-mode Steamworks (pass-through to the local native ARM64 `libsteam_api.dylib` with persistent local fallback), Godot 3/4 (including embedded `.pck` extraction and `.NET` `hostfxr`), Unity (`IL2CPP` and `Mono` detection with `*_Data/` staging), and V8 via JavaScriptCore.
-- **32-bit x86 and 64-bit x86-64 Support**: Recompiles 64-bit Windows PE32+ and Linux ELF64 into a unified 64-bit VA space, and 32-bit Windows PE32 (`i686`, including multi-DLL `DllMain` init, real TLS, recursive `CRITICAL_SECTION`, tracked `HeapSize`/`HeapReAlloc`, Winsock, and `thiscall` SteamAPI interfaces) and legacy macOS Mach-O (`i386`, including Universal Fat slices) into a contiguous 4 GiB virtual arena on Apple Silicon.
-- **CLI, Homebrew, and Native macOS Drag-and-Drop GUI**: Includes a Homebrew formula (`Formula/x64-mac-recomp.rb`), an interactive terminal CLI (`make` / `x64-mac-recomp`), and a native Cocoa drag-and-drop macOS app (`make gui`) that audits compatibility and builds ad-hoc signed `.app` bundles and drag-to-Applications `.dmg` images with zero Homebrew dependency at runtime.
-- **Optimized Lifter and Broad ISA Coverage**: Supports leaf-function GPR local register promotion (`ARM64 x0..x15`), statically linked MSVC `_setjmp`/`longjmp` lifting, parallel C shard emission, general-purpose 8/16/32/64-bit ops, atomics, string ops, x87 FPU, MMX, SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2, AVX/AVX2, FMA3, F16C, AES-NI, SHA-NI, PCLMULQDQ, BMI1/BMI2, ADX, and FSGSBASE.
+- **Direct3D 9, Direct3D 11, Direct3D 12, OpenGL, and Vulkan**: Runs 64-bit D3D9 games via DXVK and MoltenVK (with SPIR-V sampler de-aliasing for Apple Metal), 32-bit D3D9 games via a built-in Direct3D 9 SM1/SM2/SM3 bytecode to Apple Metal Shading Language (MSL) backend (`runtime/d3d9_32.m`, including relative constant indexing `c[a0.x + ...]`, `MOVA`, packed vertex formats, and sub-rect font atlas uploads), D3D11 and D3D12/DXGI games (graphics, compute `Dispatch`, DXR ray tracing `TIER_1_1` with Metal BLAS, and Mesh Shaders `TIER_1`) via live DXBC (SM4/SM5/SM5.1) and SM6 DXIL LLVM bitcode (with `BR`/`CMP2`/`PHI`/loop control flow) to MSL translation plus optional Apple Metal Shader Converter (`libmetalirconverter.dylib`) Top-Level Argument Buffer / Root Signature bridge, OpenGL 4.1, and 865+ Vulkan commands (generated from Khronos `vk.xml`) via `libMoltenVK.dylib`.
+- **Native macOS OS, Audio, Input, and Engine Bridges**: Bridges Win32 (`kernel32`/`user32`/`ucrtbase`/`msvcp140`, raw mouse input, timers, SEH, `RtlUnwind`/`RtlUnwindEx`) to SDL2, 32-bit and 64-bit GDI text rendering (`ExtTextOutW`, `CreateFontW`, `GetCharABCWidths`) to CoreText/CoreGraphics, XInput (4 controllers and rumble) and DirectInput 8 (`dinput8.dll`) to SDL2 GameController, XAudio2 2.7/2.8/2.9, event-driven WASAPI (`IAudioClient`/`IAudioRenderClient`/`IAudioClock`), and WinMM to CoreAudio/SDL2, Winsock/DNS, dual-mode Steamworks (pass-through to the local native ARM64 `libsteam_api.dylib` with persistent local fallback), Godot 3/4 (including embedded `.pck` extraction and `.NET` `hostfxr`), Unity (`IL2CPP` and native ARM64 `Mono` C# runtime bridge via `runtime/mono_bridge64.c` with bidirectional `InternalCall` trampolines), VST2 (`AEffect` to native ARM64 Audio Unit v2 `.component`), and V8 via JavaScriptCore.
+- **32-bit x86 and 64-bit x86-64 Support**: Recompiles 64-bit Windows PE32+, Linux ELF64, and macOS Intel Mach-O `x86_64` (thin and Universal Fat slices, `LC_DYLD_CHAINED_FIXUPS`, `LC_FUNCTION_STARTS`, `LC_DATA_IN_CODE`, `__mod_init_func`, and `LC_MAIN`) into a unified 64-bit VA space, and 32-bit Windows PE32 (`i686`, including multi-DLL `DllMain` init, real TLS, recursive `CRITICAL_SECTION`, tracked `HeapSize`/`HeapReAlloc`, Winsock, and `thiscall` SteamAPI interfaces) and legacy macOS Mach-O (`i386`) into a contiguous 4 GiB virtual arena on Apple Silicon.
+- **Standalone Drag-and-Drop macOS App, CLI, and Pre-Flight Audit**: Ships a standalone drag-and-drop `x64-mac-recomp.app` and `.dmg` (`make release-dmg`) bundling the native Cocoa UI, Capstone decoder, SDL2/SDL3/MoltenVK frameworks, headers, and `innoextract`/`7z` extractors with zero Homebrew dependency at runtime. Drop a `.exe`, game folder, `.zip`, `.dmg`, Inno Setup / NSIS installer, Intel `.app`, or `.vst` plugin to run an instant static DRM/anti-cheat pre-flight audit (`tools/audit_pe64.py --preflight`) and build a signed native ARM64 bundle.
+- **Native Capstone Binary Lifter and Broad ISA Coverage**: Decodes x86 and x86-64 directly from raw section bytes through a compiled Capstone C bridge (`tools/x86dec.c`, 3.9x faster disassembly than `objdump` with automatic `objdump` fallback), with leaf-function GPR local register promotion (`ARM64 x0..x15`), statically linked MSVC `_setjmp`/`longjmp` lifting, parallel C shard emission, general-purpose 8/16/32/64-bit ops, atomics, string ops, x87 FPU, MMX, SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2, AVX/AVX2, FMA3, F16C, AES-NI, SHA-NI, PCLMULQDQ, BMI1/BMI2, ADX, and FSGSBASE.
 
 ## Demos
 
@@ -64,16 +64,16 @@ Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple
 
 *MacBook Pro M4 Pro, native ARM64 PE32 static recompilation with built-in D3D9 to Metal backend*
 
-- **Portal 2** (`portal2.exe` and 26 Windows PE32 DLLs): Boots cleanly into the live Direct3D 9 to Metal render loop at 155 to 200 FPS (`3,960+` frames on `+map sp_a1_intro1`, `9,790+` Metal draw calls, 53 vertex shaders and 101 pixel shaders compiled to MSL with zero crashes and zero MSL errors).
-- **Portal 1** (`hl2.exe` and 28 Windows PE32 DLLs): Passes full engine initialization, `client.dll`, `ServerBrowser.dll`, and renders live Metal frames at 1280x720 (72 vertex shaders and 136 pixel shaders compiled to MSL with zero crashes).
-- *Current limitation*: Both 32-bit titles use the built-in `d3d9_32.m` bytecode compiler where Source Engine `stdshader_dx9` relative constant indexing (`c[a0.x + ...]`) and packed vertex declarations are still in progress for full non-black visual output. DRM-encrypted binaries (such as SteamStub `.bind`) are outside the scope of static recompilation and are not unpacked or bypassed.
+- **Portal 2** (`portal2.exe` and 26 Windows PE32 DLLs): Renders the live 1280x720 loading screen, 3D animated flipping panels, and overgrown GLaDOS chamber main menu with full CoreText VGUI2 menu text on Apple Metal at `120+` FPS (`28,000+` Metal draw calls, SM2/SM3 vertex and pixel shaders compiled to MSL with zero crashes).
+- **Portal 1** (`hl2.exe` and 28 Windows PE32 DLLs): Launches directly with standard CLI arguments (`-game portal`), passes full engine, `client.dll`, and `ServerBrowser.dll` initialization, and renders live 1280x720 Relaxation Vault Metal frames with zero crashes.
+- *Current limitation*: DRM-encrypted binaries (such as SteamStub `.bind`, Denuvo, or kernel anti-cheat) are flagged upfront by the static pre-flight scanner and are not unpacked or bypassed.
 
 ## Requirements
 
 macOS on Apple Silicon (M1/M2/M3/M4) with Xcode Command Line Tools and Homebrew dependencies:
 
 ```sh
-brew install sdl2 cairo pango molten-vk vulkan-headers lld
+brew install capstone sdl2 cairo pango molten-vk vulkan-headers lld mono innoextract p7zip
 # Or install x64-mac-recomp directly via Homebrew:
 brew install --HEAD https://raw.githubusercontent.com/Zertrox123/x64-mac-recomp/main/Formula/x64-mac-recomp.rb
 ```
@@ -82,11 +82,12 @@ brew install --HEAD https://raw.githubusercontent.com/Zertrox123/x64-mac-recomp/
 
 ### Interactive CLI and Native macOS GUI
 
-Build the runtime generators and launch the interactive terminal interface, or build the native macOS drag-and-drop app:
+Build the runtime generators and launch the interactive terminal interface, or build the standalone drag-and-drop macOS `.app` and `.dmg`:
 
 ```sh
-make          # Interactive terminal launcher
-make gui      # Builds native Cocoa drag-and-drop app at build/x64-mac-recomp.app
+make              # Interactive terminal launcher
+make gui          # Quick dev build of the Cocoa GUI at build/x64-mac-recomp.app
+make release-dmg  # Standalone zero-Homebrew app + DMG at build/release/x64-mac-recomp.dmg
 ```
 
 From the `x64-mac-recomp` menu you can:
@@ -152,17 +153,17 @@ For custom targets, you can also invoke `tools/build64.py` and `tools/package_ma
 
 ## Architecture
 
-1. **Frontends and Orchestration (`tools/peprep64.py`, `tools/elfprep64.py`, `tools/recomp_exe.py`, `tools/cli.py`, `tools/audit_pe64.py`)**
+1. **Frontends and Orchestration (`tools/peprep64.py`, `tools/elfprep64.py`, `tools/machoprep64.py`, `tools/recomp_exe.py`, `tools/recomp_vst2.py`, `tools/build_release_dmg.py`, `tools/cli.py`, `tools/audit_pe64.py`)**
    - Maps all 64-bit modules into a unified 64-bit virtual address space above macOS ARM64's GPU carveout (`0x7000000000+`, 16 KiB aligned, 16 MiB module stride) so guest pointers equal native ARM64 pointers, and maps 32-bit PE32 / Mach-O `i386` modules into a contiguous 4 GiB arena.
    - `peprep64.py`: PE32+ and PE32 `.exe`/`.dll`, `.reloc` (`DIR64`/`HIGHLOW`), cross-DLL imports/exports (ordinals, forwarders, delay-load IATs), `.pdata` `RUNTIME_FUNCTION` roots, PE TLS callbacks and implicit TLS (`gs:[0x58]` / `fs:[0x2c]`), topological `DllMain` init order.
-   - `elfprep64.py`: `ET_DYN`/`ET_EXEC`, `DT_RELA`/`DT_JMPREL`, Variant II TLS (`TPOFF64`/`DTPMOD64`/`DTPOFF64`), `COPY`, `IRELATIVE`, multi-`.so` lookup, `init_array`/`fini_array`.
-   - `recomp_exe.py` and `package_macos_app.py`: End-to-end `.exe` to `.app` / `.dmg` pipeline including Godot embedded `.pck` extraction, `.NET` IL/hostfxr prep, dylib relocation, icon generation, and ad-hoc code signing.
-2. **Static x86 and x86-64 to C Lifter (`tools/lift64.py`, `tools/build64.py`)**
-   - Disassembles via `objdump -d -M intel`, discovers `call` and RIP-relative `lea` callbacks, `.pdata`/symbol/`data_ptrs` roots, interval-safe resync, and cross-chunk jump closure, and shards across parallel C translation units with SHA-256 object caching.
+   - `elfprep64.py` and `machoprep64.py`: Linux `ET_DYN`/`ET_EXEC` (`DT_RELA`/`DT_JMPREL`, Variant II TLS, `COPY`, `IRELATIVE`, `init_array`) and macOS Intel Mach-O `x86_64` (thin and Universal Fat slices, `LC_DYLD_CHAINED_FIXUPS`, `LC_FUNCTION_STARTS`, `LC_DATA_IN_CODE`, `__mod_init_func`, `LC_MAIN`).
+   - `recomp_exe.py`, `recomp_vst2.py`, `audit_pe64.py`, `package_macos_app.py`, and `build_release_dmg.py`: End-to-end pipeline accepting `.exe`, folders, `.zip`, `.dmg`, Inno Setup / NSIS installers, Intel `.app`, and VST2 `.vst`/`.dll` plugins with static DRM/anti-cheat pre-flight scanning, Godot `.pck` / `.NET` prep, VST2 to Audio Unit `.component` bundling, dylib relocation, icon generation, and ad-hoc code signing.
+2. **Static x86 and x86-64 to C Lifter (`tools/x86dec.c`, `tools/x86dec.py`, `tools/lift64.py`, `tools/build64.py`)**
+   - Decodes x86 and x86-64 instructions directly from binary bytes via Capstone (`libx86dec.dylib`, with `objdump -d -M intel` fallback), discovers `call` and RIP-relative `lea` callbacks, `.pdata`/symbol/`data_ptrs` roots, interval-safe resync, and cross-chunk jump closure, and shards across parallel C translation units with SHA-256 object caching.
    - Lifts 8/16/32/64-bit GPRs (with 32-to-64 zero-extension), `[rip + disp]`, `fs:`/`gs:` TLS/canary/TEB, PIC switch tables, `lock` atomics (`cmpxchg8b`/`16b`, `xadd`), `rep` string ops, 128-bit `imul`/`idiv`, x87 FPU, MMX, SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2 (`pcmp*`), AVX/AVX2 (including gathers, masked load/store, variable shifts, permutes), FMA3, F16C, AES-NI, SHA-NI, PCLMULQDQ, BMI1/BMI2, ADX, and FSGSBASE.
 3. **Runtime and Graphics Bridges (`runtime/`)**
    - **Core**: `cpu64.h`, `runtime64.c`, `main64.c` (exact-VA `mmap`, O(1) dispatch, SysV, Win64, and x86-32 `stdcall`/`cdecl`/`thiscall` invocation, TLS/TEB/PEB, crash backtraces).
-   - **Windows 64-bit / Godot / .NET / V8**: `win64_abi.h`, `win32_64.c`, `win32_seh.c`, `win32_crt_extra.c`, `win32_ucrt.c`, `win32_compat.c`, `win32_gdi.c`, `win32_audio.c`, `win32_net.c`, `win32_steam.c`, `win32_godot.c`, `hostfxr_dotnet64.c`, `cairo_pango64.c`, `v8_jsc64.c`.
+   - **Windows 64-bit / Godot / Unity / VST2 / .NET / V8**: `win64_abi.h`, `win32_64.c`, `win32_seh.c`, `win32_crt_extra.c`, `win32_ucrt.c`, `win32_compat.c`, `win32_gdi.c`, `win32_audio.c`, `win32_net.c`, `win32_steam.c`, `win32_godot.c`, `hostfxr_dotnet64.c`, `mono_bridge64.c`, `vst2_au.c`, `cairo_pango64.c`, `v8_jsc64.c`.
    - **Windows 32-bit and Legacy macOS 32-bit**: `runtime32_shims.c`, `win32_ui32.c`, `ddraw32.c`, `d3d9_32.m`, `mac_legacy32.m`.
    - **Graphics**: `dxbc_msl.c`, `dxil_msl.c`, `d3d11_metal.m`, and `d3d12_metal.m` (D3D11 and D3D12/DXGI graphics and compute on Metal), `d3d9_32.m` (32-bit D3D9 SM1/2/3 bytecode to MSL on Metal), `vulkan64.c` and `tools/gen_vulkan64.py` (865+ Vulkan commands via MoltenVK), `opengl64.c` and `tools/gen_opengl64.py` (OpenGL bridge), `sdl2_64.c`, `libc64.c`.
 
@@ -174,13 +175,16 @@ make check
 CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=undefined" make check
 ```
 
-`make check` runs the Python unit test suite (24 tests) and nine end-to-end test suites:
-- `test-unit`: Lifter (including FIPS-197 AES-128, PCLMULQDQ, BMI2, SSE4.2, AVX/AVX2/FMA3, leaf GPR promotion, signed `bt`/`bts` memory offsets, and MSVC `_setjmp` detection), PE64/ELF64 prep, Godot/Unity detection, CLI discovery, packaging, and shim generators.
+`make check` runs the Python unit test suite (27 tests) and twelve end-to-end test suites:
+- `test-unit`: Lifter (including Capstone 32/64-bit decoder, FIPS-197 AES-128, PCLMULQDQ, BMI2, SSE4.2, AVX/AVX2/FMA3, leaf GPR promotion, signed `bt`/`bts` memory offsets, and MSVC `_setjmp` detection), PE64/ELF64 prep, Godot/Unity detection, static DRM/anti-cheat pre-flight scanner, drop-input resolution, CLI discovery, packaging, and shim generators.
 - `test-smoke`: Linux ELF64 PIE and `libcalc.so` (128-bit math, switch tables, SSE2, stack canary, callbacks, `stat`, 4 pthreads with `lock inc`).
 - `test-vulkan`: Linux ELF64 through SDL2 and MoltenVK on Apple Silicon GPU.
 - `test-win64`: Windows PE32+ `.exe` and `.dll` (`DllMain`, Win64 shadow space, `gs:[0x30]` TEB, heap/virtual memory, `QPC`, `GetProcAddress`, Win32 threads, `CRITICAL_SECTION`, TLS).
 - `test-win32`: Windows 32-bit PE32 (`i686`) `.exe` (`stdcall`/`cdecl`, 32-bit virtual arena heap, `fs:[0x18]` TEB, TLS) compiled to native ARM64.
 - `test-macho32`: Legacy 32-bit macOS Mach-O (`i386`) executable compiled to native ARM64.
+- `test-macho64`: Intel 64-bit macOS Mach-O (`x86_64`) executable (`__mod_init_func`, CoreFoundation, math, pthreads) compiled to native ARM64.
+- `test-vst2`: Intel `x86_64` VST2 `.vst` audio plugin statically recompiled into a native ARM64 Audio Unit (`.component`) and verified through `AudioComponentPlugInInterface` DSP rendering.
+- `test-mono`: Windows PE64 executable calling real C# managed code via the native ARM64 Mono runtime bridge (`runtime/mono_bridge64.c`), including bidirectional C# `InternalCall` callbacks into lifted Win64 x86-64 code.
 - `test-d3d11`: Windows PE32+ Direct3D 11 and DXGI on Apple Metal GPU (DXBC SM4.0 to MSL, clear, triangle draw, and staging readback).
 - `test-d3d12`: Windows PE32+ Direct3D 12 and DXGI SwapChain3 on Apple Metal GPU (RootSignature, Graphics PSO with DXBC SM5.0 to MSL, Compute PSO `cs_5_0` `Dispatch`, DXR `TIER_1_1` Metal BLAS build, `CreateStateObject`, `DispatchRays`, Mesh Shaders `TIER_1` `DispatchMesh`, and Fence sync).
 - `test-opengl`: Windows PE32+ OpenGL, XInput, and math runtime verification.

@@ -98,12 +98,22 @@ def build_vst2_au(
     layout_path = os.path.join(prep_dir, "layout.json")
     lifted = lift64.lift_layout(layout_path, lift_dir, shards=shards, strict=strict)
 
-    sdl_cflags = build64.pkg_config_flags("sdl2", "--cflags") or ["-I/opt/homebrew/include", "-I/opt/homebrew/include/SDL2"]
-    sdl_libs = build64.pkg_config_flags("sdl2", "--libs") or ["-L/opt/homebrew/lib", "-lSDL2", "-Wl,-framework,Cocoa"]
+    bundle_inc = os.path.join(os.path.dirname(REPO_ROOT), "include")
+    bundle_fw = os.path.join(os.path.dirname(os.path.dirname(REPO_ROOT)), "Frameworks")
+    if os.path.isdir(os.path.join(bundle_inc, "SDL2")) and os.path.isdir(bundle_fw):
+        sdl_cflags = [f"-I{bundle_inc}", f"-I{os.path.join(bundle_inc, 'SDL2')}"]
+        sdl_libs = [f"-L{bundle_fw}", f"-Wl,-rpath,{bundle_fw}", "-lSDL2", "-Wl,-framework,Cocoa"]
+    else:
+        sdl_cflags = build64.pkg_config_flags("sdl2", "--cflags") or ["-I/opt/homebrew/include", "-I/opt/homebrew/include/SDL2"]
+        sdl_libs = build64.pkg_config_flags("sdl2", "--libs") or ["-L/opt/homebrew/lib", "-lSDL2", "-Wl,-framework,Cocoa"]
     extra_cflags = shlex.split(os.environ.get("CFLAGS", ""))
     extra_ldflags = shlex.split(os.environ.get("LDFLAGS", ""))
 
-    inc_flags = [f"-I{RUNTIME_DIR}", "-I/opt/homebrew/include"]
+    inc_flags = [f"-I{RUNTIME_DIR}"]
+    if os.path.isdir(bundle_inc):
+        inc_flags.append(f"-I{bundle_inc}")
+    if os.path.isdir("/opt/homebrew/include"):
+        inc_flags.append("-I/opt/homebrew/include")
     base_flags = [
         "-std=gnu11", "-fPIC", "-Wall", "-Wextra",
         "-Wno-unused-label", "-Wno-unused-parameter", "-Wno-unused-variable", "-Wno-parentheses-equality",

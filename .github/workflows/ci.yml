@@ -11,6 +11,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Homebrew dependencies
-        run: brew install sdl2 cairo pango molten-vk vulkan-headers lld capstone
+        run: brew install sdl2 cairo pango molten-vk vulkan-headers lld capstone mono
       - name: Run full test suite
         run: make check

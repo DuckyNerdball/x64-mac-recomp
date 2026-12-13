@@ -114,7 +114,20 @@ FONTS_CONF = """<?xml version="1.0"?>
 </fontconfig>
 """
 
-DEFAULT_SEED_LIBS = [
+_BUNDLE_FW = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+    "Frameworks",
+)
+_GAME_FW_PREFIXES = ("libSDL2", "libSDL3", "libMoltenVK")
+DEFAULT_SEED_LIBS = (
+    [
+        os.path.join(_BUNDLE_FW, fn)
+        for fn in sorted(os.listdir(_BUNDLE_FW))
+        if fn.endswith(".dylib") and fn.startswith(_GAME_FW_PREFIXES)
+    ]
+    if os.path.isdir(_BUNDLE_FW)
+    else []
+) + [
     "/opt/homebrew/opt/sdl2-compat/lib/libSDL2-2.0.0.dylib",
     "/opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib",
     "/opt/homebrew/lib/libMoltenVK.dylib",
@@ -182,9 +195,14 @@ def bundle_dylibs(bin_dst: str, frameworks_dir: str, extra_seeds: Iterable[str])
         req_base = os.path.basename(path)
         rp = os.path.realpath(path)
         if not os.path.isfile(rp):
-            cand = os.path.join("/opt/homebrew/lib", req_base)
-            if os.path.isfile(cand):
-                rp = os.path.realpath(cand)
+            found = None
+            for search_dir in (_BUNDLE_FW, "/opt/homebrew/lib"):
+                cand = os.path.join(search_dir, req_base)
+                if os.path.isfile(cand):
+                    found = os.path.realpath(cand)
+                    break
+            if found:
+                rp = found
             else:
                 return
         real_base = os.path.basename(rp)

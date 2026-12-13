@@ -742,6 +742,49 @@ class TestRecompExe(unittest.TestCase):
             self.assertNotIn("mono-2.0-bdwgc.dll", [os.path.basename(x) for x in p2.guest_dlls])
             self.assertIn("UnityPlayer.dll", [os.path.basename(x) for x in p2.guest_dlls])
 
+    def test_resolve_dropped_input_zip_folder_installer_and_vst2(self):
+        import zipfile
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            os.makedirs(work)
+
+            # 1) Folder containing a game exe + uninstaller -> picks the game exe
+            gdir = os.path.join(d, "game_folder")
+            os.makedirs(gdir)
+            with open(os.path.join(gdir, "unins000.exe"), "wb") as f:
+                f.write(self._make_fake_pe64())
+            with open(os.path.join(gdir, "RealGame.exe"), "wb") as f:
+                f.write(self._make_fake_pe64())
+            mode, target = recomp_exe.resolve_dropped_input(gdir, work)
+            self.assertEqual(mode, "app")
+            self.assertEqual(os.path.basename(target), "RealGame.exe")
+
+            # 2) ZIP archive containing nested folder + game exe -> extracts and picks it
+            zpath = os.path.join(d, "bundle.zip")
+            with zipfile.ZipFile(zpath, "w") as zf:
+                zf.writestr("MyIndie/MyIndie.exe", self._make_fake_pe64())
+            mode_z, target_z = recomp_exe.resolve_dropped_input(zpath, work)
+            self.assertEqual(mode_z, "app")
+            self.assertEqual(os.path.basename(target_z), "MyIndie.exe")
+
+            # 3) VST2 .dll detection
+            vst_dll = os.path.join(d, "CoolSynth.dll")
+            with open(vst_dll, "wb") as f:
+                f.write(self._make_fake_pe64(is_dll=True) + b"\x00VSTPluginMain\x00")
+            mode_v, target_v = recomp_exe.resolve_dropped_input(vst_dll, work)
+            self.assertEqual(mode_v, "vst2")
+            self.assertEqual(target_v, os.path.abspath(vst_dll))
+
+            # 4) Installer signatures
+            inno = os.path.join(d, "setup_inno.exe")
+            nsis = os.path.join(d, "setup_nsis.exe")
+            with open(inno, "wb") as f:
+                f.write(self._make_fake_pe64() + b"Inno Setup Setup Data (6.0)")
+            with open(nsis, "wb") as f:
+                f.write(self._make_fake_pe64() + b"NullsoftInst")
+            self.assertEqual(recomp_exe._is_installer_exe(inno), "inno")
+            self.assertEqual(recomp_exe._is_installer_exe(nsis), "nsis")
+
 
 class TestCli(unittest.TestCase):
     def test_parse_path_and_discover_filters(self):

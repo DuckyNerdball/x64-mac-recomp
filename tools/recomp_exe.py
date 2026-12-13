@@ -43,6 +43,8 @@ import audit_pe64  # noqa: E402
 import build64  # noqa: E402
 import gen_godot_dotnet64  # noqa: E402
 import package_macos_app  # noqa: E402
+import prep32  # noqa: E402
+import recomp_vst2  # noqa: E402
 
 IMAGE_FILE_MACHINE_AMD64 = 0x8664
 IMAGE_FILE_MACHINE_ARM64 = 0xAA64
@@ -193,6 +195,8 @@ class ExePlan:
     slug: str
     is_elf64: bool = False
     is_pe32: bool = False
+    is_macho64: bool = False
+    is_macho32: bool = False
     is_godot: bool = False
     godot_version: str = ""
     is_unity: bool = False
@@ -296,16 +300,30 @@ def analyze_exe(exe_path: str) -> ExePlan:
     if not os.path.isfile(exe_path):
         raise FileNotFoundError(f"Executable not found: {exe_path}")
     pe = inspect_pe(exe_path)
+    bin_kind = prep32.detect_binary_kind(exe_path)
     elf64_ok = (not pe.is_pe64 and not pe.is_pe32) and is_elf64_x86_64(exe_path)
     pe32_ok = pe.is_pe32 and not pe.is_managed_il
-    if not pe.is_pe64 and not pe32_ok and not elf64_ok:
+    macho64_ok = (bin_kind == "macho64")
+    macho32_ok = (bin_kind == "macho32")
+    if not pe.is_pe64 and not pe32_ok and not elf64_ok and not macho64_ok and not macho32_ok:
         if pe.is_managed_il:
             raise ValueError(f"{exe_path}: pure-IL .NET executable (run directly with 'dotnet' instead of x86_64 recompilation)")
-        raise ValueError(f"{exe_path}: expected Windows PE32+/PE32 (.exe) or Linux ELF64 x86_64 executable (got machine=0x{pe.machine:x})")
+        raise ValueError(
+            f"{exe_path}: expected Windows PE64/PE32, Linux ELF64, or macOS Intel Mach-O executable (got machine=0x{pe.machine:x})"
+        )
 
     game_root = os.path.dirname(exe_path)
     display, slug = clean_display_name(exe_path)
-    plan = ExePlan(exe_path=exe_path, game_root=game_root, display_name=display, slug=slug, is_elf64=elf64_ok, is_pe32=pe32_ok)
+    plan = ExePlan(
+        exe_path=exe_path,
+        game_root=game_root,
+        display_name=display,
+        slug=slug,
+        is_elf64=elf64_ok,
+        is_pe32=pe32_ok,
+        is_macho64=macho64_ok,
+        is_macho32=macho32_ok,
+    )
 
     # 1. Embedded PCK check
     pck_off, pck_sz = detect_embedded_pck(exe_path)
@@ -832,8 +850,199 @@ def write_run_script(work_dir: str, out_bin: str, game_dir: str, dotnet_dir: Opt
     return sh_path
 
 
+def _default_work_base() -> str:
+    # Avoid writing build caches inside a read-only .app bundle (e.g. /Applications/x64-mac-recomp.app)
+    if ".app/Contents/" in REPO_ROOT or not os.access(REPO_ROOT, os.W_OK):
+        return os.path.join(tempfile.gettempdir(), "x64_mac_recomp_work")
+    return os.path.join(REPO_ROOT, "build")
+
+
+def _find_helper_tool(name: str) -> Optional[str]:
+    bundle_bin = os.path.join(os.path.dirname(REPO_ROOT), "bin", name)
+    if os.path.isfile(bundle_bin) and os.access(bundle_bin, os.X_OK):
+        return bundle_bin
+    for cand in (shutil.which(name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _is_installer_exe(path: str) -> Optional[str]:
+    """Detect Inno Setup or NSIS installer .exe by signature without running it."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(2 * 1024 * 1024)
+    except OSError:
+        return None
+    if b"Inno Setup Setup Data" in head or b"Inno Setup Messages" in head:
+        return "inno"
+    if b"NullsoftInst" in head or b"Nullsoft.NSIS" in head:
+        return "nsis"
+    return None
+
+
+def _pick_primary_binary(root_dir: str) -> str:
+    """Pick the primary executable inside an extracted archive/installer or dropped folder."""
+    skip_words = ("unins", "setup", "redist", "vcredist", "dxsetup", "crashhandler", "unitycrashhandler", "helper", "updater")
+    cands: List[Tuple[int, str]] = []
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        rel = os.path.relpath(dirpath, root_dir)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth > 3:
+            dirnames[:] = []
+            continue
+        keep_dirs: List[str] = []
+        for dn in sorted(dirnames):
+            dlow = dn.lower()
+            if dn == "__MACOSX" or dn.startswith("."):
+                continue
+            dp = os.path.join(dirpath, dn)
+            if dlow.endswith(".app"):
+                cands.append((95 - depth * 10, dp))
+                continue
+            if dlow.endswith(".vst"):
+                cands.append((90 - depth * 10, dp))
+                continue
+            keep_dirs.append(dn)
+        dirnames[:] = keep_dirs
+        for fn in filenames:
+            fp = os.path.join(dirpath, fn)
+            low = fn.lower()
+            if any(w in low for w in skip_words):
+                continue
+            if low.endswith(".exe"):
+                score = 100 - depth * 15 + (20 if os.path.getsize(fp) > 256 * 1024 else 0)
+                cands.append((score, fp))
+    if not cands:
+        for dirpath, dirnames, filenames in os.walk(root_dir):
+            rel = os.path.relpath(dirpath, root_dir)
+            depth = 0 if rel == "." else rel.count(os.sep) + 1
+            if depth > 2:
+                dirnames[:] = []
+                continue
+            dirnames[:] = [d for d in sorted(dirnames) if d != "__MACOSX" and not d.startswith(".")]
+            for fn in sorted(filenames):
+                fp = os.path.join(dirpath, fn)
+                if os.path.isfile(fp) and prep32.detect_binary_kind(fp) in ("macho64", "macho32", "elf64"):
+                    return fp
+        raise FileNotFoundError(f"No supported executable found inside {root_dir}")
+    cands.sort(key=lambda x: (-x[0], x[1]))
+    return cands[0][1]
+
+
+def resolve_dropped_input(raw_path: str, work_base: str) -> Tuple[str, str]:
+    """Unpack/resolve any dropped file or folder into (mode, target_path).
+
+    mode is 'vst2' for VST2 plugins or 'app' for executables/bundles.
+    """
+    p = os.path.abspath(raw_path)
+    low = p.lower()
+
+    if low.endswith(".vst"):
+        return "vst2", p
+    if os.path.isfile(p) and low.endswith(".dll"):
+        with open(p, "rb") as f:
+            if b"VSTPluginMain" in f.read():
+                return "vst2", p
+
+    if os.path.isdir(p) and low.endswith(".app"):
+        macos_dir = os.path.join(p, "Contents", "MacOS")
+        if os.path.isdir(macos_dir):
+            for fn in sorted(os.listdir(macos_dir)):
+                fp = os.path.join(macos_dir, fn)
+                if os.path.isfile(fp) and prep32.detect_binary_kind(fp) in ("macho64", "macho32"):
+                    return "app", fp
+        raise FileNotFoundError(f"No Intel x86/x86_64 Mach-O binary found inside {p}")
+
+    if os.path.isfile(p) and low.endswith(".zip"):
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", os.path.splitext(os.path.basename(p))[0]).strip("_").lower() or "zip"
+        ext_dir = os.path.join(work_base, f"{slug}_extracted")
+        shutil.rmtree(ext_dir, ignore_errors=True)
+        os.makedirs(ext_dir, exist_ok=True)
+        print(f"recomp_exe: extracting ZIP archive -> {ext_dir}")
+        subprocess.check_call(["ditto", "-xk", p, ext_dir])
+        return resolve_dropped_input(ext_dir, work_base)
+
+    if os.path.isfile(p) and low.endswith(".dmg"):
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", os.path.splitext(os.path.basename(p))[0]).strip("_").lower() or "dmg"
+        ext_dir = os.path.join(work_base, f"{slug}_extracted")
+        shutil.rmtree(ext_dir, ignore_errors=True)
+        os.makedirs(ext_dir, exist_ok=True)
+        mnt = tempfile.mkdtemp(prefix="recomp_dmg_mnt_")
+        print(f"recomp_exe: mounting DMG {os.path.basename(p)} -> {ext_dir}")
+        try:
+            subprocess.check_call(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", mnt, p],
+                                  stdout=subprocess.DEVNULL)
+            for item in os.listdir(mnt):
+                if item.startswith(".") or item == "Applications":
+                    continue
+                src = os.path.join(mnt, item)
+                dst = os.path.join(ext_dir, item)
+                if os.path.isdir(src):
+                    shutil.copytree(src, dst, symlinks=True)
+                elif os.path.isfile(src):
+                    shutil.copy2(src, dst)
+        finally:
+            subprocess.run(["hdiutil", "detach", mnt, "-force"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            shutil.rmtree(mnt, ignore_errors=True)
+        return resolve_dropped_input(ext_dir, work_base)
+
+    if os.path.isfile(p) and low.endswith(".exe"):
+        inst = _is_installer_exe(p)
+        if inst in ("inno", "nsis"):
+            slug = re.sub(r"[^a-zA-Z0-9]+", "_", os.path.splitext(os.path.basename(p))[0]).strip("_").lower() or "setup"
+            ext_dir = os.path.join(work_base, f"{slug}_extracted")
+            shutil.rmtree(ext_dir, ignore_errors=True)
+            os.makedirs(ext_dir, exist_ok=True)
+            if inst == "inno":
+                tool = _find_helper_tool("innoextract")
+                if not tool:
+                    raise RuntimeError("Inno Setup installer detected, but 'innoextract' is not installed.")
+                print(f"recomp_exe: extracting Inno Setup installer -> {ext_dir}")
+                subprocess.check_call([tool, "-s", "-d", ext_dir, p])
+            else:
+                tool = _find_helper_tool("7z")
+                if not tool:
+                    raise RuntimeError("NSIS installer detected, but '7z' (p7zip) is not installed.")
+                print(f"recomp_exe: extracting NSIS installer -> {ext_dir}")
+                subprocess.check_call([tool, "x", "-y", f"-o{ext_dir}", p], stdout=subprocess.DEVNULL)
+            return resolve_dropped_input(ext_dir, work_base)
+
+    if os.path.isdir(p):
+        picked = _pick_primary_binary(p)
+        if os.path.isdir(picked) and picked.lower().endswith((".app", ".vst")):
+            return resolve_dropped_input(picked, work_base)
+        return "app", picked
+
+    return "app", p
+
+
 def run_pipeline(args: argparse.Namespace) -> int:
-    plan = analyze_exe(args.exe)
+    work_base = os.path.abspath(args.work_dir) if args.work_dir else _default_work_base()
+    mode, resolved_path = resolve_dropped_input(args.exe, work_base)
+
+    if mode == "vst2":
+        stem = args.name or re.sub(r"\.(dll|vst)$", "", os.path.basename(resolved_path), flags=re.I)
+        slug = re.sub(r"[^a-zA-Z0-9]+", "_", stem).strip("_").lower() or "vst2_plugin"
+        wdir = os.path.abspath(args.work_dir or os.path.join(work_base, slug))
+        out_comp = args.app or (
+            os.path.splitext(os.path.abspath(args.dmg))[0] + ".component"
+            if args.dmg else os.path.join(wdir, f"{stem}.component")
+        )
+        comp = recomp_vst2.build_vst2_au(resolved_path, wdir, out_comp, name=stem, strict=args.strict)
+        print(f"recomp_exe: native ARM64 Audio Unit -> {comp}")
+        return 0
+
+    pf = audit_pe64.preflight_scan(resolved_path)
+    if pf["blockers"]:
+        print(f"recomp_exe: pre-flight BLOCKED for {resolved_path}")
+        for b in pf["blockers"]:
+            print(f"  BLOCKER [{b['code']}]: {b['title']} ({b['detail']})")
+        return 2
+    for w in pf["warnings"]:
+        print(f"recomp_exe: WARNING [{w['code']}]: {w['title']} ({w['detail']})")
+
+    plan = analyze_exe(resolved_path)
     if args.name:
         plan.display_name = args.name
         plan.slug = re.sub(r"[^a-zA-Z0-9]+", "_", args.name).strip("_").lower() or plan.slug
@@ -842,6 +1051,10 @@ def run_pipeline(args: argparse.Namespace) -> int:
         kind = "Godot"
     elif plan.is_unity:
         kind = f"Unity ({plan.unity_backend or 'Native'})"
+    elif plan.is_macho64:
+        kind = "macOS Intel Mach-O (x86_64)"
+    elif plan.is_macho32:
+        kind = "macOS Intel Mach-O (i386)"
     elif plan.is_pe32:
         kind = "Windows PE32 (x86)"
     elif plan.is_elf64:
@@ -859,7 +1072,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
     elif plan.external_pck:
         kind += f" [external PCK: {os.path.basename(plan.external_pck)}]"
 
-    print(f"recomp_exe: {plan.display_name} — {kind}")
+    print(f"recomp_exe: {plan.display_name} ({kind})")
     print(f"recomp_exe: main={plan.exe_path} (+{len(plan.guest_dlls)} native guest DLL(s))")
 
     pe_paths = [plan.exe_path] + plan.guest_dlls
@@ -880,7 +1093,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
                 print(f"  {mnem:16s} {cnt}")
         return 0
 
-    work_dir = os.path.abspath(args.work_dir or os.path.join(REPO_ROOT, "build", plan.slug))
+    work_dir = os.path.abspath(args.work_dir or os.path.join(work_base, plan.slug))
     os.makedirs(work_dir, exist_ok=True)
     shards, opt = choose_build_params(pe_paths, args.shards, args.opt)
 
