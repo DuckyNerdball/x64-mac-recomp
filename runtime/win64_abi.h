@@ -48,6 +48,8 @@ size_t   win32_u8_to_w16(const char *src, uint16_t *dst, size_t cap);
 void     win32_path_to_posix(const char *in, char *out, size_t cap);
 
 void     rt_register_win32_steam(void);
+void     rt_register_win32_eos(void);
+RTShimFn win32_eos_find_shim(const char *name, void **out_userdata);
 void     rt_register_win32_net(void);
 void     rt_register_win32_gdi(void);
 void     rt_register_win32_audio(void);

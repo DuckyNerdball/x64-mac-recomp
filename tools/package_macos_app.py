@@ -310,7 +310,17 @@ def package_app(
     os.chmod(bin_dst, 0o755)
     subprocess.check_call(["strip", "-x", bin_dst])
 
-    n_libs = bundle_dylibs(bin_dst, frameworks, list(DEFAULT_SEED_LIBS) + list(extra_seed_libs))
+    seeds = list(DEFAULT_SEED_LIBS) + list(extra_seed_libs)
+    eos_cands = [
+        os.environ.get("ELF64_EOS_DYLIB", ""),
+        os.path.join(os.path.expanduser("~"), "Library", "Application Support", "x64-mac-recomp", "libEOSSDK-Mac-Shipping.dylib"),
+        os.path.join(game_root, "libEOSSDK-Mac-Shipping.dylib") if game_root else "",
+    ]
+    for ec in eos_cands:
+        if ec and os.path.isfile(ec):
+            seeds.append(ec)
+            break
+    n_libs = bundle_dylibs(bin_dst, frameworks, seeds)
 
     if icon and os.path.isfile(icon):
         apfs_clone_file(icon, os.path.join(resources, "AppIcon.icns"))

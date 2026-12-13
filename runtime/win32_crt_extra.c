@@ -3213,6 +3213,7 @@ void rt_register_win32_extra(void) {
     rt_register_win32_seh();
     rt_register_win32_native_mac64();
     rt_register_win32_steam();
+    rt_register_win32_eos();
     rt_register_win32_net();
     rt_register_win32_gdi();
     rt_register_win32_audio();

@@ -85,7 +85,7 @@ def audit_target(target: str, main_exe: str | None = None, lift_audit: bool = Fa
             dll = imp.get("dll") or "?"
             sym = imp["name"]
             by_dll[dll].append(sym)
-            if sym not in impl_shims and f"{dll}!{sym}" not in impl_shims:
+            if sym not in impl_shims and f"{dll}!{sym}" not in impl_shims and not sym.startswith("EOS_"):
                 missing_by_dll[dll].append(sym)
 
         unimpl_counts = collections.Counter()
@@ -264,6 +264,19 @@ def preflight_scan(target: str) -> dict:
                 engines.append("VST2 Audio Plugin")
 
     # Anti-cheat detection across the game directory
+    has_eos_sdk = "eossdk-win64-shipping.dll" in low_names
+    eos_ac_hits = [os.path.basename(p) for nm, p in low_names.items() if "easyanticheat_eos" in nm]
+    if eos_ac_hits and has_eos_sdk:
+        warnings.append({
+            "code": "ANTICHEAT_EOS_MAC",
+            "title": "EOS Easy Anti-Cheat (native macOS ARM64 bridge)",
+            "detail": (
+                f"Detected EOS Anti-Cheat ({', '.join(sorted(eos_ac_hits)[:4])}). "
+                "Calls are bridged dynamically to native libEOSSDK-Mac-Shipping.dylib (1.16.4+); "
+                "multiplayer servers also require the developer to authorize macOS EAC on Epic's backend."
+            ),
+        })
+
     ac_rules: List[Tuple[str, str, Tuple[str, ...]]] = [
         ("ANTICHEAT_EAC", "Easy Anti-Cheat", ("easyanticheat", "eac_launcher")),
         ("ANTICHEAT_BATTLEYE", "BattlEye Anti-Cheat", ("beclient", "beservice", "bedaisy")),
@@ -271,13 +284,20 @@ def preflight_scan(target: str) -> dict:
         ("ANTICHEAT_GAMEGUARD", "nProtect GameGuard", ("gamemon.des", "npggnt.des")),
     ]
     for code, label, needles in ac_rules:
-        hits = [os.path.basename(p) for nm, p in low_names.items() if any(nd in nm for nd in needles)]
+        hits = [
+            os.path.basename(p)
+            for nm, p in low_names.items()
+            if any(nd in nm for nd in needles) and not (code == "ANTICHEAT_EAC" and has_eos_sdk and "easyanticheat_eos" in nm)
+        ]
         if hits:
             blockers.append({
                 "code": code,
                 "title": f"{label} detected",
                 "detail": f"Found kernel/anti-cheat component(s): {', '.join(sorted(hits)[:4])}. Anti-cheat games are not supported.",
             })
+
+    if has_eos_sdk:
+        engines.append("Epic Online Services (Native ARM64 EOS + Anti-Cheat bridge)")
 
     # Engine detection
     if "gameassembly.dll" in low_names:

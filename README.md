@@ -164,7 +164,7 @@ For custom targets, you can also invoke `tools/build64.py` and `tools/package_ma
    - Lifts 8/16/32/64-bit GPRs (with 32-to-64 zero-extension), `[rip + disp]`, `fs:`/`gs:` TLS/canary/TEB, PIC switch tables, `lock` atomics (`cmpxchg8b`/`16b`, `xadd`), `rep` string ops, 128-bit `imul`/`idiv`, x87 FPU, MMX, SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2 (`pcmp*`), AVX/AVX2 (including gathers, masked load/store, variable shifts, permutes), FMA3, F16C, AES-NI, SHA-NI, PCLMULQDQ, BMI1/BMI2, ADX, and FSGSBASE.
 3. **Runtime and Graphics Bridges (`runtime/`)**
    - **Core**: `cpu64.h`, `runtime64.c`, `main64.c` (exact-VA `mmap`, O(1) dispatch, SysV, Win64, and x86-32 `stdcall`/`cdecl`/`thiscall` invocation, TLS/TEB/PEB, crash backtraces).
-   - **Windows 64-bit / Godot / Unity / VST2 / .NET / V8**: `win64_abi.h`, `win32_64.c`, `win32_seh.c`, `win32_crt_extra.c`, `win32_ucrt.c`, `win32_compat.c`, `win32_gdi.c`, `win32_audio.c`, `win32_net.c`, `win32_steam.c`, `win32_godot.c`, `hostfxr_dotnet64.c`, `mono_bridge64.c`, `vst2_au.c`, `cairo_pango64.c`, `v8_jsc64.c`.
+   - **Windows 64-bit / Godot / Unity / VST2 / .NET / V8 / EOS**: `win64_abi.h`, `win32_64.c`, `win32_seh.c`, `win32_crt_extra.c`, `win32_ucrt.c`, `win32_compat.c`, `win32_gdi.c`, `win32_audio.c`, `win32_net.c`, `win32_steam.c`, `win32_eos.c`, `win32_godot.c`, `hostfxr_dotnet64.c`, `mono_bridge64.c`, `vst2_au.c`, `cairo_pango64.c`, `v8_jsc64.c`.
    - **Windows 32-bit and Legacy macOS 32-bit**: `runtime32_shims.c`, `win32_ui32.c`, `ddraw32.c`, `d3d9_32.m`, `mac_legacy32.m`.
    - **Graphics**: `dxbc_msl.c`, `dxil_msl.c`, `d3d11_metal.m`, and `d3d12_metal.m` (D3D11 and D3D12/DXGI graphics and compute on Metal), `d3d9_32.m` (32-bit D3D9 SM1/2/3 bytecode to MSL on Metal), `vulkan64.c` and `tools/gen_vulkan64.py` (865+ Vulkan commands via MoltenVK), `opengl64.c` and `tools/gen_opengl64.py` (OpenGL bridge), `sdl2_64.c`, `libc64.c`.
 
@@ -176,7 +176,7 @@ make check
 CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=undefined" make check
 ```
 
-`make check` runs the Python unit test suite (27 tests) and twelve end-to-end test suites:
+`make check` runs the Python unit test suite (28 tests) and twelve end-to-end test suites:
 - `test-unit`: Lifter (including Capstone 32/64-bit decoder, FIPS-197 AES-128, PCLMULQDQ, BMI2, SSE4.2, AVX/AVX2/FMA3, leaf GPR promotion, signed `bt`/`bts` memory offsets, and MSVC `_setjmp` detection), PE64/ELF64 prep, Godot/Unity detection, static DRM/anti-cheat pre-flight scanner, drop-input resolution, CLI discovery, packaging, and shim generators.
 - `test-smoke`: Linux ELF64 PIE and `libcalc.so` (128-bit math, switch tables, SSE2, stack canary, callbacks, `stat`, 4 pthreads with `lock inc`).
 - `test-vulkan`: Linux ELF64 through SDL2 and MoltenVK on Apple Silicon GPU.

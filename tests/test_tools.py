@@ -910,6 +910,17 @@ class TestPreflightScan(unittest.TestCase):
             self.assertEqual(r5["status"], "ready")
             self.assertTrue(any("Mono" in e for e in r5["engines"]))
 
+            # 6) EOS + EOS Anti-Cheat game -> WARNING (native macOS EOS bridge, not legacy kernel EAC blocker)
+            eos_dir = os.path.join(d, "eos_game")
+            os.makedirs(eos_dir)
+            _w(os.path.join(eos_dir, "game.exe"), self._make_pe64_with_section(b".text"))
+            _w(os.path.join(eos_dir, "EOSSDK-Win64-Shipping.dll"), b"MZ")
+            _w(os.path.join(eos_dir, "EasyAntiCheat_EOS_Setup.exe"), b"MZ")
+            r6 = audit_pe64.preflight_scan(eos_dir)
+            self.assertEqual(r6["status"], "warning")
+            self.assertTrue(any(w["code"] == "ANTICHEAT_EOS_MAC" for w in r6["warnings"]))
+            self.assertTrue(any("Epic Online Services" in e for e in r6["engines"]))
+
 
 if __name__ == "__main__":
     unittest.main()

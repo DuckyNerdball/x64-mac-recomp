@@ -13,8 +13,16 @@
 
 static void guest_add_cb(CPU64 *c);
 static void guest_steam_cb_run1(CPU64 *c);
+static void guest_eos_login_cb(CPU64 *c);
+static void guest_eos_ac_msg_cb(CPU64 *c);
 static uint64_t g_steam_cb_game_id = 0;
 static int32_t  g_steam_cb_eresult = 0;
+static uint64_t g_eos_login_cd = 0;
+static int32_t  g_eos_login_res = -1;
+static uint64_t g_eos_login_uid = 0;
+static uint64_t g_eos_ac_cd = 0;
+static uint32_t g_eos_ac_hdr = 0;
+static uint32_t g_eos_ac_len = 0;
 
 /* Minimal manifest symbols required by runtime64.c */
 const RTModuleSpec g_rt_modules[1] = { {0} };
@@ -31,11 +39,13 @@ const uint64_t     g_rt_init_array[1] = { 0 };
 const size_t       g_rt_init_array_count = 0;
 const RTExportSpec g_rt_exports[1] = { {0} };
 const size_t       g_rt_export_count = 0;
-const RTFuncEntry  g_rt_funcs[2] = {
+const RTFuncEntry  g_rt_funcs[4] = {
     {0x70001000ULL, guest_add_cb, 0},
     {0x70002000ULL, guest_steam_cb_run1, 0},
+    {0x70003000ULL, guest_eos_login_cb, 0},
+    {0x70004000ULL, guest_eos_ac_msg_cb, 0},
 };
-const size_t       g_rt_func_count = 2;
+const size_t       g_rt_func_count = 4;
 const RTDllInit    g_rt_dll_inits[1] = { {0} };
 const size_t       g_rt_dll_init_count = 0;
 const uint64_t     g_rt_entry_addr = 0;
@@ -90,6 +100,27 @@ static void guest_steam_cb_run1(CPU64 *c) {
     if (pv) {
         g_steam_cb_game_id = R64(pv + 0);
         g_steam_cb_eresult = (int32_t)R32(pv + 8);
+    }
+    c->rip = pop64(c);
+}
+
+static void guest_eos_login_cb(CPU64 *c) {
+    uint64_t info = c->rcx;
+    if (info) {
+        g_eos_login_res = (int32_t)R32(info + 0);
+        g_eos_login_cd  = R64(info + 8);
+        g_eos_login_uid = R64(info + 16);
+    }
+    c->rip = pop64(c);
+}
+
+static void guest_eos_ac_msg_cb(CPU64 *c) {
+    uint64_t info = c->rcx;
+    if (info) {
+        g_eos_ac_cd  = R64(info + 0);
+        uint64_t msg = R64(info + 8);
+        g_eos_ac_len = R32(info + 16);
+        if (msg && g_eos_ac_len >= 4) g_eos_ac_hdr = R32(msg);
     }
     c->rip = pop64(c);
 }
@@ -1045,8 +1076,64 @@ int main(void) {
         assert(got_res3 == tex3d);
         uint32_t ev_ok = 0;
         assert(rt_invoke_win64(&g_cpu, R64(R64(imm_ctx) + 29 * 8), imm_ctx, 0, (uint64_t)(uintptr_t)&ev_ok, 4, 0, 0) == 0 && ev_ok == 1);
+
+        /* Native ARM64 EOS + Anti-Cheat dynamic bridge test (with mock libEOSSDK-Mac-Shipping.dylib) */
+        if (getenv("ELF64_EOS_DYLIB")) {
+            uint8_t eos_init[72] = {0};
+            W32((uint64_t)(uintptr_t)eos_init + 0, 4);
+            W64((uint64_t)(uintptr_t)eos_init + 8, 0x70001000ULL);  /* guest alloc ptr -> must be cleared */
+            W64((uint64_t)(uintptr_t)eos_init + 16, 0x70001000ULL);
+            W64((uint64_t)(uintptr_t)eos_init + 24, 0x70001000ULL);
+            call_shim("EOS_Initialize", (uint64_t)(uintptr_t)eos_init, 0, 0, 0, 0);
+            assert(g_cpu.rax == 0);
+
+            uint8_t rtc_opts[24] = {0};
+            W32((uint64_t)(uintptr_t)rtc_opts + 0, 1);
+            W64((uint64_t)(uintptr_t)rtc_opts + 8, 0x12345678ULL); /* Win XAudio29 opts -> must be cleared */
+            const char *win_cache = "C:\\tmp\\x64_eos_test_cache";
+            uint8_t plat_opts[144] = {0};
+            W32((uint64_t)(uintptr_t)plat_opts + 0, 11);
+            W64((uint64_t)(uintptr_t)plat_opts + 96, (uint64_t)(uintptr_t)win_cache);
+            W64((uint64_t)(uintptr_t)plat_opts + 112, (uint64_t)(uintptr_t)rtc_opts);
+            call_shim("EOS_Platform_Create", (uint64_t)(uintptr_t)plat_opts, 0, 0, 0, 0);
+            uint64_t hplat = g_cpu.rax;
+            assert(hplat != 0);
+
+            call_shim("EOS_Platform_GetConnectInterface", hplat, 0, 0, 0, 0);
+            uint64_t hconn = g_cpu.rax;
+            assert(hconn != 0);
+            call_shim("EOS_Connect_Login", hconn, 0, 0xCAFEBABE11223344ULL, 0x70003000ULL, 0);
+
+            call_shim("EOS_Platform_GetAntiCheatClientInterface", hplat, 0, 0, 0, 0);
+            uint64_t hac = g_cpu.rax;
+            assert(hac != 0);
+            call_shim("EOS_AntiCheatClient_AddNotifyMessageToServer", hac, 0, 0xA1171C4EA7ULL, 0x70004000ULL, 0);
+            assert(g_cpu.rax == 77ULL);
+
+            const char *win_cat = "EasyAntiCheat\\Certificates\\base.bin";
+            uint8_t cat_opts[16] = {0};
+            W32((uint64_t)(uintptr_t)cat_opts + 0, 1);
+            W64((uint64_t)(uintptr_t)cat_opts + 8, (uint64_t)(uintptr_t)win_cat);
+            call_shim("EOS_AntiCheatClient_AddExternalIntegrityCatalog", hac, (uint64_t)(uintptr_t)cat_opts, 0, 0, 0);
+            assert(g_cpu.rax == 0);
+
+            call_shim("EOS_AntiCheatClient_BeginSession", hac, 0, 0, 0, 0);
+            assert(g_cpu.rax == 0);
+
+            call_shim("EOS_Platform_Tick", hplat, 0, 0, 0, 0);
+            assert(g_eos_login_res == 0 && g_eos_login_cd == 0xCAFEBABE11223344ULL && g_eos_login_uid != 0);
+            assert(g_eos_ac_cd == 0xA1171C4EA7ULL && g_eos_ac_len == 4 && g_eos_ac_hdr == 0x2620C1EAU);
+
+            /* Verify LoadLibraryA("EOSSDK-Win64-Shipping.dll") + GetProcAddress resolves dynamically */
+            call_shim("LoadLibraryA", (uint64_t)(uintptr_t)"EOSSDK-Win64-Shipping.dll", 0, 0, 0, 0);
+            uint64_t heos = g_cpu.rax;
+            assert(heos != 0);
+            call_shim("GetProcAddress", heos, (uint64_t)(uintptr_t)"EOS_AntiCheatClient_EndSession", 0, 0, 0);
+            assert(g_cpu.rax != 0);
+            assert(rt_invoke_win64(&g_cpu, g_cpu.rax, hac, 0, 0, 0, 0, 0) == 0);
+        }
     }
 
-    printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");
+    printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat+eos=ok)\n");
     return 0;
 }

@@ -349,7 +349,8 @@ static int is_host_system_dll(const char *name) {
         "secur32", "powrprof", "wtsapi32", "pdh", "propsys", "mfplat", "mfreadwrite",
         "ncrypt", "normaliz", "mswsock", "dnsapi", "cryptsp", "rsaenh", "userenv",
         "libfreetype-6", "libfontconfig-1", "libfbxsdk",
-        "ucrtbase", "msvcrt", "vcruntime140", "steam_api64", NULL
+        "ucrtbase", "msvcrt", "vcruntime140", "steam_api64",
+        "eossdk-win64-shipping", "eossdk-win32-shipping", NULL
     };
     if (strncasecmp(base, "api-ms-win-", 11) == 0) return 1;
     for (int i = 0; sys[i]; i++) {

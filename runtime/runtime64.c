@@ -177,6 +177,13 @@ RTShimFn rt_find_shim(const char *name, void **out_userdata) {
             return g_shims[i].fn;
         }
     }
+#ifndef ELF64_ARCH32
+    if (g_rt_is_win64) {
+        extern RTShimFn win32_eos_find_shim(const char *name, void **out_userdata);
+        RTShimFn eos_fn = win32_eos_find_shim(name, out_userdata);
+        if (eos_fn) return eos_fn;
+    }
+#endif
 #ifdef ELF64_ARCH32
     /* Mach-O i386 and PE32 stdcall imports often carry a leading '_'. */
     if (nlen > 1 && name[0] == '_') {
