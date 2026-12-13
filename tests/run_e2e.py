@@ -6,6 +6,7 @@ recompile them statically to native ARM64 macOS via build64.py, and run them.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -614,6 +615,47 @@ def test_vst2_au_smoke(tmp: str) -> None:
     assert "VST2_AU_SMOKE PASS" in res.stdout, f"unexpected stdout: {res.stdout!r}"
 
 
+def test_mono_bridge64(tmp: str) -> None:
+    mcs = shutil.which("mcs") or ("/opt/homebrew/bin/mcs" if os.path.exists("/opt/homebrew/bin/mcs") else None)
+    if not mcs:
+        print("MONO_BRIDGE64 SKIP (mcs not installed)")
+        return
+    cs_dll = os.path.join(tmp, "mono_game.dll")
+    subprocess.check_call([mcs, "-target:library", f"-out:{cs_dll}", os.path.join(FIX_DIR, "mono_game.cs")])
+    def_p = os.path.join(tmp, "mono.def")
+    lib_p = os.path.join(tmp, "mono.lib")
+    with open(def_p, "w") as f:
+        f.write("LIBRARY mono-2.0-bdwgc.dll\nEXPORTS\n" + "\n".join([
+            "mono_jit_init", "mono_jit_cleanup", "mono_add_internal_call",
+            "mono_domain_assembly_open", "mono_assembly_get_image",
+            "mono_class_from_name", "mono_class_get_method_from_name",
+            "mono_runtime_invoke", "mono_object_unbox",
+        ]) + "\n")
+    crt_def = os.path.join(tmp, "ucrt.def")
+    crt_lib = os.path.join(tmp, "ucrt.lib")
+    with open(crt_def, "w") as f:
+        f.write("LIBRARY ucrtbase.dll\nEXPORTS\nprintf\n")
+    lld = find_lld_link()
+    subprocess.check_call([lld, "/lib", "/machine:x64", f"/def:{def_p}", f"/out:{lib_p}"])
+    subprocess.check_call([lld, "/lib", "/machine:x64", f"/def:{crt_def}", f"/out:{crt_lib}"])
+    obj_p = os.path.join(tmp, "mono_host.obj")
+    exe_p = os.path.join(tmp, "mono_host_smoke.exe")
+    subprocess.check_call([
+        "clang", "-target", "x86_64-pc-windows-msvc", "-O2", "-fno-builtin",
+        "-c", os.path.join(FIX_DIR, "mono_host_smoke.c"), "-o", obj_p,
+    ])
+    subprocess.check_call([lld, "/entry:main", "/subsystem:console", "/nodefaultlib",
+                           obj_p, lib_p, crt_lib, f"/out:{exe_p}"])
+    out_bin = os.path.join(tmp, "mono_host_arm64")
+    build64.build_elf64([exe_p], os.path.join(tmp, "build_mono"), out_bin, shards=2, strict=True)
+    res = subprocess.run([out_bin, cs_dll], capture_output=True, text=True, check=False)
+    print(res.stdout, end="")
+    if res.stderr:
+        print(res.stderr, end="", file=sys.stderr)
+    assert res.returncode == 0, f"mono_host_smoke exited with {res.returncode}"
+    assert "MONO_BRIDGE64 PASS val=42" in res.stdout, f"unexpected stdout: {res.stdout!r}"
+
+
 def main() -> int:
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
     with tempfile.TemporaryDirectory(prefix="elf64_recomp_e2e_") as tmp:
@@ -637,6 +679,8 @@ def main() -> int:
             test_macho64_smoke(tmp)
         if which in ("all", "vst2"):
             test_vst2_au_smoke(tmp)
+        if which in ("all", "mono"):
+            test_mono_bridge64(tmp)
     print("E2E OK")
     return 0
 

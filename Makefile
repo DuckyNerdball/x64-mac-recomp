@@ -1,4 +1,4 @@
-.PHONY: all build cli scan gui check test-unit test-smoke test-vulkan test-win64 test-win32 test-macho32 test-macho64 test-vst2 test-d3d11 test-d3d12 test-opengl test-v8 status regen-vk regen-gl dmg clean
+.PHONY: all build cli scan gui check test-unit test-smoke test-vulkan test-win64 test-win32 test-macho32 test-macho64 test-vst2 test-mono test-d3d11 test-d3d12 test-opengl test-v8 status regen-vk regen-gl dmg clean
 
 all: build cli
 
@@ -24,7 +24,7 @@ gui: build
 	@printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>CFBundleExecutable</key><string>x64-mac-recomp</string><key>CFBundleIdentifier</key><string>com.x64macrecomp.gui</string><key>CFBundleName</key><string>x64-mac-recomp</string><key>CFBundlePackageType</key><string>APPL</string><key>NSHighResolutionCapable</key><true/></dict></plist>\n' > build/x64-mac-recomp.app/Contents/Info.plist
 	@echo "Built native macOS GUI -> build/x64-mac-recomp.app"
 
-check: build test-unit test-smoke test-vulkan test-win64 test-win32 test-macho32 test-macho64 test-vst2 test-d3d11 test-d3d12 test-opengl test-v8
+check: build test-unit test-smoke test-vulkan test-win64 test-win32 test-macho32 test-macho64 test-vst2 test-mono test-d3d11 test-d3d12 test-opengl test-v8
 
 test-unit:
 	python3 -m unittest discover -s tests -p "test_*.py" -v
@@ -50,6 +50,9 @@ test-macho64:
 test-vst2:
 	python3 tests/run_e2e.py vst2
 
+test-mono:
+	python3 tests/run_e2e.py mono
+
 test-d3d11:
 	python3 tests/run_e2e.py d3d11
 
@@ -65,7 +68,7 @@ test-v8: build
 		tests/test_v8_jsc.c runtime/runtime64.c runtime/libc64.c runtime/sdl2_64.c runtime/vulkan64.c runtime/opengl64.c \
 		runtime/win32_64.c runtime/win32_seh.c runtime/win32_crt_extra.c runtime/win32_steam.c runtime/win32_net.c \
 		runtime/win32_gdi.c runtime/win32_audio.c runtime/win32_godot.c runtime/win32_ucrt.c runtime/win32_compat.c runtime/hostfxr_dotnet64.c \
-		runtime/cairo_pango64.c runtime/v8_jsc64.c \
+		runtime/cairo_pango64.c runtime/v8_jsc64.c runtime/mono_bridge64.c \
 		runtime/dxbc_msl.c runtime/dxil_msl.c runtime/d3d11_metal.m runtime/d3d12_metal.m runtime/win32_native_mac64.m \
 		-L/opt/homebrew/lib -lSDL2 -Wl,-framework,Cocoa -framework Metal -framework QuartzCore \
 		-framework Foundation -framework CoreGraphics -framework CoreText -framework JavaScriptCore -lm -lpthread -ldl $(LDFLAGS) -o build/test_v8_jsc

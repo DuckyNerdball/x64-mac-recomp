@@ -568,6 +568,7 @@ void rt_destroy_thread_cpu(CPU64 *c) {
 __attribute__((weak)) void rt_register_win32_64(void) {}
 __attribute__((weak)) void rt_register_win32_extra(void) {}
 __attribute__((weak)) void rt_register_d3d11_64(void) {}
+__attribute__((weak)) void rt_register_mono_bridge64(void) {}
 
 static int g_trace = 0;
 
@@ -623,6 +624,7 @@ void rt_init(int argc, char **argv, char **envp) {
         rt_register_vulkan64();
         rt_register_cairo_pango_64();
         rt_register_v8_jsc_64();
+        rt_register_mono_bridge64();
     } else {
         rt_register_libc64();
         rt_register_sdl2_64();

@@ -738,7 +738,9 @@ class TestRecompExe(unittest.TestCase):
             p2 = recomp_exe.analyze_exe(exe2)
             self.assertTrue(p2.is_unity)
             self.assertEqual(p2.unity_backend, "Mono")
-            self.assertIn("mono-2.0-bdwgc.dll", [os.path.basename(x) for x in p2.guest_dlls])
+            # mono-2.0-bdwgc.dll is bridged natively via runtime/mono_bridge64.c, not lifted as guest x86_64
+            self.assertNotIn("mono-2.0-bdwgc.dll", [os.path.basename(x) for x in p2.guest_dlls])
+            self.assertIn("UnityPlayer.dll", [os.path.basename(x) for x in p2.guest_dlls])
 
 
 class TestCli(unittest.TestCase):
@@ -759,6 +761,70 @@ class TestCli(unittest.TestCase):
                 open(p, "wb").close()
             found = recomp_cli.discover_exes([d], max_depth=2)
             self.assertEqual(found, [good])
+
+
+class TestPreflightScan(unittest.TestCase):
+    @staticmethod
+    def _make_pe64_with_section(sec_name: bytes, subsystem: int = 3, entry_rva: int = 0x1000) -> bytes:
+        pe_off = 0x80
+        buf = bytearray(0x400)
+        buf[:2] = b"MZ"
+        struct.pack_into("<I", buf, 0x3C, pe_off)
+        buf[pe_off : pe_off + 4] = b"PE\x00\x00"
+        struct.pack_into("<HHIIIHH", buf, pe_off + 4, 0x8664, 1, 0, 0, 0, 0xF0, 0x0022)
+        opt = pe_off + 24
+        struct.pack_into("<H", buf, opt, 0x20B)
+        struct.pack_into("<I", buf, opt + 16, entry_rva)
+        struct.pack_into("<H", buf, opt + 68, subsystem)
+        sec = opt + 0xF0
+        buf[sec : sec + 8] = sec_name[:8].ljust(8, b"\x00")
+        struct.pack_into("<IIIIIIHHI", buf, sec + 8, 0x1000, 0x1000, 0x100, 0x200, 0, 0, 0, 0, 0x60000020)
+        return bytes(buf)
+
+    def test_preflight_detects_drm_anticheat_driver_packer_and_mono(self):
+        def _w(path: str, data: bytes) -> None:
+            with open(path, "wb") as f:
+                f.write(data)
+
+        with tempfile.TemporaryDirectory() as d:
+            # 1) SteamStub .bind blocker
+            p_bind = os.path.join(d, "drm_game.exe")
+            _w(p_bind, self._make_pe64_with_section(b".bind"))
+            r1 = audit_pe64.preflight_scan(p_bind)
+            self.assertEqual(r1["status"], "blocked")
+            self.assertTrue(any(b["code"] == "DRM_STEAMSTUB" for b in r1["blockers"]))
+
+            # 2) Windows kernel driver (.sys / subsystem=1)
+            p_sys = os.path.join(d, "printer_drv.sys")
+            _w(p_sys, self._make_pe64_with_section(b".text", subsystem=1))
+            r2 = audit_pe64.preflight_scan(p_sys)
+            self.assertEqual(r2["status"], "blocked")
+            self.assertTrue(any(b["code"] == "KERNEL_DRIVER" for b in r2["blockers"]))
+
+            # 3) UPX packer warning
+            p_upx = os.path.join(d, "packed.exe")
+            _w(p_upx, self._make_pe64_with_section(b"UPX0"))
+            r3 = audit_pe64.preflight_scan(p_upx)
+            self.assertEqual(r3["status"], "warning")
+            self.assertTrue(any(w["code"] == "PACKER_UPX" for w in r3["warnings"]))
+
+            # 4) Clean game dir with Easy Anti-Cheat blocker
+            ac_dir = os.path.join(d, "mp_game")
+            os.makedirs(ac_dir)
+            _w(os.path.join(ac_dir, "game.exe"), self._make_pe64_with_section(b".text"))
+            _w(os.path.join(ac_dir, "EasyAntiCheat_x64.dll"), b"MZ")
+            r4 = audit_pe64.preflight_scan(ac_dir)
+            self.assertEqual(r4["status"], "blocked")
+            self.assertTrue(any(b["code"] == "ANTICHEAT_EAC" for b in r4["blockers"]))
+
+            # 5) Clean Unity Mono game -> READY with Mono bridge engine tag
+            mono_dir = os.path.join(d, "mono_game")
+            os.makedirs(mono_dir)
+            _w(os.path.join(mono_dir, "game.exe"), self._make_pe64_with_section(b".text"))
+            _w(os.path.join(mono_dir, "mono-2.0-bdwgc.dll"), b"MZ")
+            r5 = audit_pe64.preflight_scan(mono_dir)
+            self.assertEqual(r5["status"], "ready")
+            self.assertTrue(any("Mono" in e for e in r5["engines"]))
 
 
 if __name__ == "__main__":
