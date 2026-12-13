@@ -934,6 +934,77 @@ int main(void) {
         unsetenv("SteamAppId");
     }
 
+    /* 18. UE4/UE5, C++20 std::atomic::wait, X3DAudio, WinRT HSTRING, and D3DCreateBlob shims */
+    {
+        /* VirtualAlloc2 */
+        call_shim("VirtualAlloc2", 0, 0, 8192, 0x3000, 0);
+        uint64_t va2 = g_cpu.rax;
+        assert(va2 != 0);
+        W32(va2, 0xCAFE1234U);
+        assert(R32(va2) == 0xCAFE1234U);
+
+        /* GetSystemCpuSetInformation two-call sizing protocol */
+        uint32_t retlen = 0;
+        call_shim("GetSystemCpuSetInformation", 0, 0, (uint64_t)(uintptr_t)&retlen, 0, 0);
+        assert(g_cpu.rax == 0 && retlen >= 32 && (retlen % 32) == 0);
+        uint8_t *csbuf = (uint8_t *)calloc(1, retlen);
+        call_shim("GetSystemCpuSetInformation", (uint64_t)(uintptr_t)csbuf, retlen, (uint64_t)(uintptr_t)&retlen, 0, 0);
+        assert(g_cpu.rax == 1 && R32((uint64_t)(uintptr_t)csbuf + 0) == 32);
+        free(csbuf);
+
+        /* High-DPI */
+        call_shim("GetDpiForWindow", 1, 0, 0, 0, 0);
+        assert(g_cpu.rax == 96);
+
+        /* C++20 __std_atomic_wait_direct (non-matching returns immediately, matching times out cleanly) */
+        uint32_t aval = 7, cmp_diff = 8, cmp_same = 7;
+        call_shim("__std_atomic_wait_direct", (uint64_t)(uintptr_t)&aval, (uint64_t)(uintptr_t)&cmp_diff, 4, 5, 0);
+        assert(g_cpu.rax == 1);
+        call_shim("__std_atomic_wait_direct", (uint64_t)(uintptr_t)&aval, (uint64_t)(uintptr_t)&cmp_same, 4, 2, 0);
+        assert(g_cpu.rax == 0);
+        call_shim("__std_atomic_notify_all_direct", (uint64_t)(uintptr_t)&aval, 0, 0, 0, 0);
+
+        /* X3DAudioInitialize + X3DAudioCalculate (emitter at x=+3 -> right channel louder than left) */
+        uint8_t x3d_inst[20] = {0};
+        call_shim("X3DAudioInitialize", 3, 0, (uint64_t)(uintptr_t)x3d_inst, 0, 0);
+        assert(g_cpu.rax == 0);
+        uint8_t listener[64] = {0}, emitter[96] = {0}, dsp[64] = {0};
+        float one = 1.0f, three = 3.0f;
+        memcpy(listener + 8,  &one, 4);   /* OrientFront = (0,0,1) */
+        memcpy(listener + 16, &one, 4);   /* OrientTop   = (0,1,0) */
+        memcpy(emitter  + 24, &three, 4); /* Position    = (3,0,0) */
+        memcpy(emitter  + 68, &one, 4);   /* CurveDistanceScaler = 1 */
+        float mat[2] = {0.0f, 0.0f};
+        W64((uint64_t)(uintptr_t)dsp + 0, (uint64_t)(uintptr_t)mat);
+        W32((uint64_t)(uintptr_t)dsp + 16, 1);
+        W32((uint64_t)(uintptr_t)dsp + 20, 2);
+        call_shim("X3DAudioCalculate", (uint64_t)(uintptr_t)x3d_inst, (uint64_t)(uintptr_t)listener,
+                  (uint64_t)(uintptr_t)emitter, 1, (uint64_t)(uintptr_t)dsp);
+        float dist_out = 0.0f;
+        memcpy(&dist_out, dsp + 44, 4);
+        assert(dist_out > 2.99f && dist_out < 3.01f);
+        assert(mat[1] > mat[0] && mat[1] > 0.2f);
+
+        /* WinRT WindowsCreateStringReference + WindowsGetStringRawBuffer */
+        uint16_t wtxt[4] = {'U', 'E', '5', 0};
+        uint8_t hshdr[24] = {0};
+        uint64_t hs = 0;
+        uint32_t out_len = 0;
+        call_shim("WindowsCreateStringReference", (uint64_t)(uintptr_t)wtxt, 3, (uint64_t)(uintptr_t)hshdr, (uint64_t)(uintptr_t)&hs, 0);
+        assert(g_cpu.rax == 0 && hs != 0);
+        call_shim("WindowsGetStringRawBuffer", hs, (uint64_t)(uintptr_t)&out_len, 0, 0, 0);
+        assert(g_cpu.rax == (uint64_t)(uintptr_t)wtxt && out_len == 3);
+
+        /* D3DCreateBlob */
+        uint64_t blob = 0;
+        call_shim("D3DCreateBlob", 64, (uint64_t)(uintptr_t)&blob, 0, 0, 0);
+        assert(g_cpu.rax == 0 && blob != 0);
+        uint64_t bvt = R64(blob);
+        uint64_t bptr = rt_invoke_win64(&g_cpu, R64(bvt + 3 * 8), blob, 0, 0, 0, 0, 0);
+        uint64_t bsz  = rt_invoke_win64(&g_cpu, R64(bvt + 4 * 8), blob, 0, 0, 0, 0, 0);
+        assert(bptr != 0 && bsz == 64);
+    }
+
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");
     return 0;
 }

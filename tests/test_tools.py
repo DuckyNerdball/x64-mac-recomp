@@ -785,6 +785,47 @@ class TestRecompExe(unittest.TestCase):
             self.assertEqual(recomp_exe._is_installer_exe(inno), "inno")
             self.assertEqual(recomp_exe._is_installer_exe(nsis), "nsis")
 
+    def test_unreal_and_multi_engine_detection(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 1) Unreal Engine 4/5 layout: top-level bootstrapper resolves to Binaries/Win64/*-Win64-Shipping.exe
+            ue = os.path.join(d, "MyUEGame")
+            win64 = os.path.join(ue, "CoolProj", "Binaries", "Win64")
+            os.makedirs(os.path.join(ue, "Engine", "Binaries", "Win64"))
+            os.makedirs(os.path.join(ue, "CoolProj", "Content", "Paks"))
+            os.makedirs(win64)
+            stub = os.path.join(ue, "CoolProj.exe")
+            ship = os.path.join(win64, "CoolProj-Win64-Shipping.exe")
+            with open(stub, "wb") as f:
+                f.write(self._make_fake_pe64())
+            with open(ship, "wb") as f:
+                f.write(self._make_fake_pe64())
+            with open(os.path.join(win64, "nvapi64.dll"), "wb") as f:
+                f.write(self._make_fake_pe64(is_dll=True))
+            with open(os.path.join(win64, "CustomPlugin.dll"), "wb") as f:
+                f.write(self._make_fake_pe64(is_dll=True))
+
+            p_ue = recomp_exe.analyze_exe(stub)
+            self.assertTrue(p_ue.is_unreal)
+            self.assertEqual(p_ue.exe_path, os.path.abspath(ship))
+            self.assertEqual(p_ue.game_root, os.path.abspath(ue))
+            self.assertEqual(p_ue.launch_subdir, os.path.join("CoolProj", "Binaries", "Win64"))
+            self.assertEqual(p_ue.display_name, "CoolProj")
+            # nvapi64.dll is host-shimmed; CustomPlugin.dll is lifted as guest
+            self.assertEqual([os.path.basename(x) for x in p_ue.guest_dlls], ["CustomPlugin.dll"])
+
+            # 2) GameMaker detection (data.win)
+            gm = os.path.join(d, "gm_game")
+            os.makedirs(gm)
+            gm_exe = os.path.join(gm, "Retro.exe")
+            with open(gm_exe, "wb") as f:
+                f.write(self._make_fake_pe64())
+            with open(os.path.join(gm, "data.win"), "wb") as f:
+                f.write(b"FORM\x00\x00\x00\x00")
+            p_gm = recomp_exe.analyze_exe(gm_exe)
+            self.assertEqual(p_gm.engine_tag, "GameMaker")
+            pf_gm = audit_pe64.preflight_scan(gm_exe)
+            self.assertIn("GameMaker", pf_gm["engines"])
+
 
 class TestCli(unittest.TestCase):
     def test_parse_path_and_discover_filters(self):

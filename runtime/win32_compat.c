@@ -4,8 +4,10 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <pthread.h>
 #include <pwd.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1360,6 +1362,419 @@ static void w_GetThreadDescription(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 
+/* ---- Unreal Engine 4/5, Unity, GameMaker, and MSVC C++20 runtime shims ---- */
+
+static uint64_t w_alloc_pages(uint64_t hint, size_t sz) {
+    if (sz == 0) sz = 4096;
+    sz = (sz + 4095U) & ~(size_t)4095U;
+    void *p = mmap((void *)(uintptr_t)hint, sz, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) {
+        p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    }
+    return (p == MAP_FAILED) ? 0ULL : (uint64_t)(uintptr_t)p;
+}
+
+static void w_VirtualAlloc2(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = w_alloc_pages(c->rdx, (size_t)c->r8);
+}
+
+static void w_VirtualAllocFromApp(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = w_alloc_pages(c->rcx, (size_t)c->rdx);
+}
+
+typedef struct { uint64_t magic; size_t size; } WCompatMapping;
+#define W_COMPAT_MAP_MAGIC 0x574D415032303236ULL
+
+static void w_CreateFileMapping2(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t max_sz = win64_arg_i(c, 5);
+    WCompatMapping *m = (WCompatMapping *)calloc(1, sizeof(WCompatMapping));
+    if (!m) { c->rax = 0; return; }
+    m->magic = W_COMPAT_MAP_MAGIC;
+    m->size = max_sz ? (size_t)max_sz : 65536U;
+    c->rax = (uint64_t)(uintptr_t)m;
+}
+
+static void w_MapViewOfFile3(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t hmap = c->rcx;
+    uint64_t base_hint = c->r8;
+    size_t view_sz = (size_t)win64_arg_i(c, 4);
+    if (view_sz == 0 && hmap > 0x10000ULL) {
+        WCompatMapping *m = (WCompatMapping *)(uintptr_t)hmap;
+        if (m->magic == W_COMPAT_MAP_MAGIC) view_sz = m->size;
+    }
+    c->rax = w_alloc_pages(base_hint, view_sz ? view_sz : 65536U);
+}
+
+static void w_GetCurrentProcessorNumberEx(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) W32(c->rcx, 0);
+    c->rax = 0;
+}
+
+static void w_GetSystemCpuSetInformation(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t buf = c->rcx;
+    uint32_t buflen = (uint32_t)c->rdx;
+    uint64_t retlen_p = c->r8;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 64) ncpu = 64;
+    uint32_t need = (uint32_t)ncpu * 32U;
+    if (retlen_p) W32(retlen_p, need);
+    if (!buf || buflen < need) {
+        c->rax = 0;
+        return;
+    }
+    for (long i = 0; i < ncpu; i++) {
+        uint64_t e = buf + (uint64_t)i * 32ULL;
+        memset((void *)(uintptr_t)e, 0, 32);
+        W32(e + 0, 32);                /* Size */
+        W32(e + 4, 0);                 /* CpuSetInformation */
+        W32(e + 8, 0x100U + (uint32_t)i); /* Id */
+        W16(e + 12, 0);                /* Group */
+        W8(e + 14, (uint8_t)i);        /* LogicalProcessorIndex */
+        W8(e + 15, (uint8_t)i);        /* CoreIndex */
+        W8(e + 16, 0);                 /* LastLevelCacheIndex */
+        W8(e + 17, 0);                 /* NumaNodeIndex */
+        W8(e + 18, 0);                 /* EfficiencyClass */
+    }
+    c->rax = 1;
+}
+
+static void w_GetSystemTimes(CPU64 *c, void *ud) {
+    (void)ud;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t t100 = (uint64_t)ts.tv_sec * 10000000ULL + (uint64_t)ts.tv_nsec / 100ULL;
+    if (c->rcx) W64(c->rcx, t100 / 2);
+    if (c->rdx) W64(c->rdx, t100);
+    if (c->r8)  W64(c->r8,  t100 / 4);
+    c->rax = 1;
+}
+
+static void w_QueryProcessCycleTime(CPU64 *c, void *ud) {
+    (void)ud;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t cyc = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    if (c->rdx) W64(c->rdx, cyc);
+    c->rax = 1;
+}
+
+static void w_GetLogicalDriveStringsW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t n = (uint32_t)c->rcx;
+    uint64_t buf = c->rdx;
+    static const uint16_t kDrive[5] = {'C', ':', '\\', 0, 0};
+    if (buf && n >= 5) memcpy((void *)(uintptr_t)buf, kDrive, sizeof(kDrive));
+    c->rax = 4;
+}
+
+static void w_GetDpi96(CPU64 *c, void *ud) { (void)ud; c->rax = 96; }
+static void w_GetAwarenessPerMonitor(CPU64 *c, void *ud) { (void)ud; c->rax = 2; }
+static void w_GetThreadDpiCtx(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)-4; }
+
+static void w_AdjustWindowRectExForDpi(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = c->rcx ? 1 : 0;
+}
+
+static void w_GetSystemMetricsForDpi(CPU64 *c, void *ud) {
+    (void)ud;
+    int idx = (int)c->rcx;
+    switch (idx) {
+        case 0:  case 78: c->rax = 1920; break; /* SM_CXSCREEN / SM_CXVIRTUALSCREEN */
+        case 1:  case 79: c->rax = 1080; break; /* SM_CYSCREEN / SM_CYVIRTUALSCREEN */
+        case 80: c->rax = 1; break;             /* SM_CMONITORS */
+        default: c->rax = 0; break;
+    }
+}
+
+static void w_PowerGetActiveScheme(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) {
+        void *guid = calloc(1, 16);
+        W64(c->rdx, (uint64_t)(uintptr_t)guid);
+    }
+    c->rax = 0;
+}
+
+static uint64_t g_compat_fiber_id = 0xF1B00001ULL;
+static void w_ConvertThreadToFiberEx(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = __atomic_fetch_add(&g_compat_fiber_id, 1, __ATOMIC_RELAXED);
+}
+static void w_CreateFiberEx(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = __atomic_fetch_add(&g_compat_fiber_id, 1, __ATOMIC_RELAXED);
+}
+
+static void w_GetQueuedCompletionStatusEx(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t p_removed = c->r9;
+    uint32_t timeout_ms = (uint32_t)win64_arg_i(c, 4);
+    if (p_removed) W32(p_removed, 0);
+    if (timeout_ms > 0 && timeout_ms != 0xFFFFFFFFU) {
+        uint32_t ms = timeout_ms > 10 ? 10 : timeout_ms;
+        struct timespec ts = {0, (long)ms * 1000000L};
+        nanosleep(&ts, NULL);
+    }
+    c->rax = 0;
+}
+
+/* Real pthread-backed C++20 std::atomic::wait / notify_one / notify_all */
+#define ATOMIC_WAIT_BUCKETS 64
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t  cv;
+} AtomicWaitBucket;
+static AtomicWaitBucket g_aw_buckets[ATOMIC_WAIT_BUCKETS];
+static pthread_once_t g_aw_once = PTHREAD_ONCE_INIT;
+
+static void aw_init_buckets(void) {
+    for (int i = 0; i < ATOMIC_WAIT_BUCKETS; i++) {
+        pthread_mutex_init(&g_aw_buckets[i].mu, NULL);
+        pthread_cond_init(&g_aw_buckets[i].cv, NULL);
+    }
+}
+
+static AtomicWaitBucket *aw_bucket(uint64_t addr) {
+    pthread_once(&g_aw_once, aw_init_buckets);
+    return &g_aw_buckets[(addr >> 3) & (ATOMIC_WAIT_BUCKETS - 1)];
+}
+
+static void w_std_atomic_wait(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t addr = c->rcx, cmp = c->rdx;
+    size_t sz = (size_t)c->r8;
+    uint32_t timeout_ms = (uint32_t)c->r9;
+    if (!addr || !cmp || sz == 0 || sz > 64) { c->rax = 1; return; }
+    AtomicWaitBucket *b = aw_bucket(addr);
+    pthread_mutex_lock(&b->mu);
+    int ok = 1;
+    if (memcmp((const void *)(uintptr_t)addr, (const void *)(uintptr_t)cmp, sz) == 0) {
+        if (timeout_ms == 0xFFFFFFFFU) {
+            while (memcmp((const void *)(uintptr_t)addr, (const void *)(uintptr_t)cmp, sz) == 0) {
+                pthread_cond_wait(&b->cv, &b->mu);
+            }
+        } else {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += timeout_ms / 1000U;
+            ts.tv_nsec += (long)(timeout_ms % 1000U) * 1000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            int r = pthread_cond_timedwait(&b->cv, &b->mu, &ts);
+            if (r == ETIMEDOUT &&
+                memcmp((const void *)(uintptr_t)addr, (const void *)(uintptr_t)cmp, sz) == 0) {
+                ok = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&b->mu);
+    c->rax = (uint64_t)ok;
+}
+
+static void w_std_atomic_notify_one(CPU64 *c, void *ud) {
+    (void)ud;
+    AtomicWaitBucket *b = aw_bucket(c->rcx);
+    pthread_mutex_lock(&b->mu);
+    pthread_cond_signal(&b->cv);
+    pthread_mutex_unlock(&b->mu);
+    c->rax = 0;
+}
+
+static void w_std_atomic_notify_all(CPU64 *c, void *ud) {
+    (void)ud;
+    AtomicWaitBucket *b = aw_bucket(c->rcx);
+    pthread_mutex_lock(&b->mu);
+    pthread_cond_broadcast(&b->cv);
+    pthread_mutex_unlock(&b->mu);
+    c->rax = 0;
+}
+
+static void w_Cnd_timedwait(CPU64 *c, void *ud) {
+    (void)ud;
+    struct timespec ts = {0, 1000000L};
+    nanosleep(&ts, NULL);
+    c->rax = 2; /* _Thrd_timedout */
+}
+
+static void w_Thrd_yield(CPU64 *c, void *ud) {
+    (void)ud;
+    sched_yield();
+    c->rax = 0;
+}
+
+/* 3D Spatial Audio (X3DAudio) */
+static void w_X3DAudioInitialize(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t mask = (uint32_t)c->rcx;
+    float sos = win64_arg_f(c, 1);
+    uint64_t inst = c->r8;
+    if (inst) {
+        memset((void *)(uintptr_t)inst, 0, 20);
+        W32(inst + 0, mask ? mask : 3U);
+        memcpy((void *)(uintptr_t)(inst + 4), &sos, sizeof(float));
+    }
+    c->rax = 0; /* S_OK */
+}
+
+static void w_X3DAudioCalculate(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t p_listener = c->rdx;
+    uint64_t p_emitter = c->r8;
+    uint64_t p_dsp = win64_arg_i(c, 4);
+    if (!p_dsp) { c->rax = 0; return; }
+    float lx = 0, ly = 0, lz = 0, ex = 0, ey = 0, ez = 0;
+    float fx = 0, fy = 0, fz = 1, ux = 0, uy = 1, uz = 0;
+    float scaler = 1.0f;
+    if (p_listener) {
+        memcpy(&fx, (const void *)(uintptr_t)(p_listener + 0), 4);
+        memcpy(&fy, (const void *)(uintptr_t)(p_listener + 4), 4);
+        memcpy(&fz, (const void *)(uintptr_t)(p_listener + 8), 4);
+        memcpy(&ux, (const void *)(uintptr_t)(p_listener + 12), 4);
+        memcpy(&uy, (const void *)(uintptr_t)(p_listener + 16), 4);
+        memcpy(&uz, (const void *)(uintptr_t)(p_listener + 20), 4);
+        memcpy(&lx, (const void *)(uintptr_t)(p_listener + 24), 4);
+        memcpy(&ly, (const void *)(uintptr_t)(p_listener + 28), 4);
+        memcpy(&lz, (const void *)(uintptr_t)(p_listener + 32), 4);
+    }
+    if (p_emitter) {
+        memcpy(&ex, (const void *)(uintptr_t)(p_emitter + 24), 4);
+        memcpy(&ey, (const void *)(uintptr_t)(p_emitter + 28), 4);
+        memcpy(&ez, (const void *)(uintptr_t)(p_emitter + 32), 4);
+        float sc = 0.0f;
+        memcpy(&sc, (const void *)(uintptr_t)(p_emitter + 68), 4);
+        if (sc > 0.0001f) scaler = sc;
+    }
+    float dx = ex - lx, dy = ey - ly, dz = ez - lz;
+    float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+    float gain = 1.0f / (1.0f + dist / scaler);
+    /* Right vector = up x front */
+    float rx = uy * fz - uz * fy, ry = uz * fx - ux * fz, rz = ux * fy - uy * fx;
+    float rlen = sqrtf(rx * rx + ry * ry + rz * rz);
+    float pan = 0.0f;
+    if (dist > 0.0001f && rlen > 0.0001f) {
+        pan = (dx * rx + dy * ry + dz * rz) / (dist * rlen);
+        if (pan < -1.0f) pan = -1.0f;
+        if (pan >  1.0f) pan =  1.0f;
+    }
+    float panL = gain * sqrtf(0.5f * (1.0f - pan));
+    float panR = gain * sqrtf(0.5f * (1.0f + pan));
+
+    /* X3DAUDIO_DSP_SETTINGS (Win64): pMatrixCoefficients(+0), pDelayTimes(+8),
+       SrcChannelCount(+16), DstChannelCount(+20), LPFDirect(+24), LPFReverb(+28),
+       ReverbLevel(+32), DopplerFactor(+36), EmitterToListenerAngle(+40),
+       EmitterToListenerDistance(+44) */
+    uint64_t p_mat = R64(p_dsp + 0);
+    uint32_t src_ch = R32(p_dsp + 16);
+    uint32_t dst_ch = R32(p_dsp + 20);
+    if (p_mat && src_ch > 0 && dst_ch > 0 && src_ch <= 16 && dst_ch <= 16) {
+        for (uint32_t d = 0; d < dst_ch; d++) {
+            float g = (dst_ch == 1) ? gain : (d == 0 ? panL : (d == 1 ? panR : gain * 0.5f));
+            for (uint32_t s = 0; s < src_ch; s++) {
+                uint64_t idx = (uint64_t)d * src_ch + s;
+                memcpy((void *)(uintptr_t)(p_mat + idx * 4ULL), &g, 4);
+            }
+        }
+    }
+    float doppler = 1.0f;
+    memcpy((void *)(uintptr_t)(p_dsp + 36), &doppler, 4);
+    memcpy((void *)(uintptr_t)(p_dsp + 44), &dist, 4);
+    c->rax = 0;
+}
+
+static void w_XInputGetKeystroke(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = 4306; /* ERROR_EMPTY */
+}
+
+/* WinRT HSTRING_HEADER backed reference strings */
+static void w_WindowsCreateStringReference(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t src = c->rcx;
+    uint32_t len = (uint32_t)c->rdx;
+    uint64_t hdr = c->r8;
+    uint64_t out_hs = c->r9;
+    if (!hdr || !out_hs) { c->rax = 0x80070057ULL; return; }
+    memset((void *)(uintptr_t)hdr, 0, 24);
+    W32(hdr + 0, 1U);     /* HSTRING_REFERENCE_FLAG */
+    W32(hdr + 4, len);
+    W64(hdr + 16, src);
+    W64(out_hs, hdr);
+    c->rax = 0; /* S_OK */
+}
+
+static void w_WindowsGetStringRawBuffer(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t hs = c->rcx;
+    uint64_t p_len = c->rdx;
+    if (!hs) {
+        if (p_len) W32(p_len, 0);
+        static const uint16_t kEmpty = 0;
+        c->rax = (uint64_t)(uintptr_t)&kEmpty;
+        return;
+    }
+    uint32_t len = R32(hs + 4);
+    uint64_t ptr = R64(hs + 16);
+    if (p_len) W32(p_len, len);
+    c->rax = ptr;
+}
+
+static void w_PropVariantInit(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) memset((void *)(uintptr_t)c->rcx, 0, 24);
+    c->rax = 0;
+}
+
+static void compat_mkdirs(const char *path) {
+    char tmp[1024];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof(tmp)) return;
+    memcpy(tmp, path, n + 1);
+    for (size_t i = 0; i < n; i++) {
+        if (tmp[i] == '\\') tmp[i] = '/';
+    }
+    for (size_t i = 1; i < n; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            mkdir(tmp, 0755);
+            tmp[i] = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
+static void w_SHCreateDirectoryExA(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) compat_mkdirs((const char *)(uintptr_t)c->rdx);
+    c->rax = 0;
+}
+
+static void w_SHCreateDirectoryExW(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) {
+        char buf[1024];
+        size_t i = 0;
+        const uint16_t *w = (const uint16_t *)(uintptr_t)c->rdx;
+        while (w[i] && i + 1 < sizeof(buf)) { buf[i] = (char)(w[i] & 0x7F); i++; }
+        buf[i] = '\0';
+        compat_mkdirs(buf);
+    }
+    c->rax = 0;
+}
+
+static void w_CheckTokenMembership(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->r8) W32(c->r8, 0);
+    c->rax = 1;
+}
+
 void rt_register_win32_compat(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
 
@@ -1806,6 +2221,102 @@ void rt_register_win32_compat(void) {
     rt_register_shim("?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", w_msvcp_throw_fatal, (void *)"_Xregex_error");
     rt_register_shim("?_Throw_C_error@std@@YAXH@Z", w_msvcp_throw_fatal, (void *)"_Throw_C_error");
     rt_register_shim("?_Throw_Cpp_error@std@@YAXH@Z", w_msvcp_throw_fatal, (void *)"_Throw_Cpp_error");
+
+    /* Unreal Engine 4/5, Unity, GameMaker, and MSVC C++20 runtime shims */
+    REG("VirtualAlloc2", w_VirtualAlloc2);
+    REG("VirtualAllocFromApp", w_VirtualAllocFromApp);
+    REG("CreateFileMapping2", w_CreateFileMapping2);
+    REG("MapViewOfFile3", w_MapViewOfFile3);
+    REG("PrefetchVirtualMemory", w_c_ret1);
+    REG("DiscardVirtualMemory", w_c_ret0);
+    REG("OfferVirtualMemory", w_c_ret0);
+    REG("ReclaimVirtualMemory", w_c_ret0);
+    REG("SetProcessWorkingSetSizeEx", w_c_ret1);
+    REG("SetFileValidData", w_c_ret1);
+    REG("GetCurrentProcessorNumberEx", w_GetCurrentProcessorNumberEx);
+    REG("GetSystemCpuSetInformation", w_GetSystemCpuSetInformation);
+    REG("SetThreadSelectedCpuSets", w_c_ret1);
+    REG("GetSystemTimes", w_GetSystemTimes);
+    REG("QueryProcessCycleTime", w_QueryProcessCycleTime);
+    REG("GetLogicalDriveStringsW", w_GetLogicalDriveStringsW);
+    REG("FindNextChangeNotification", w_c_ret0);
+
+    /* High-DPI, Display, Power, DWM */
+    REG("GetDpiForWindow", w_GetDpi96);
+    REG("GetDpiForSystem", w_GetDpi96);
+    REG("SetProcessDpiAwarenessContext", w_c_ret1);
+    REG("EnableNonClientDpiScaling", w_c_ret1);
+    REG("AdjustWindowRectExForDpi", w_AdjustWindowRectExForDpi);
+    REG("GetSystemMetricsForDpi", w_GetSystemMetricsForDpi);
+    REG("AreDpiAwarenessContextsEqual", w_c_ret1);
+    REG("GetAwarenessFromDpiAwarenessContext", w_GetAwarenessPerMonitor);
+    REG("GetThreadDpiAwarenessContext", w_GetThreadDpiCtx);
+    REG("DwmFlush", w_c_ret0);
+    REG("PowerSetActiveScheme", w_c_ret0);
+    REG("PowerGetActiveScheme", w_PowerGetActiveScheme);
+
+    /* Fibers, IOCP, Overlapped, Waitable Timers */
+    REG("ConvertThreadToFiberEx", w_ConvertThreadToFiberEx);
+    REG("CreateFiberEx", w_CreateFiberEx);
+    REG("GetQueuedCompletionStatusEx", w_GetQueuedCompletionStatusEx);
+    REG("GetOverlappedResultEx", w_c_ret1);
+    REG("CreateWaitableTimerExW", w_c_ret1);
+    REG("CreateWaitableTimerExA", w_c_ret1);
+    REG("SetWaitableTimerEx", w_c_ret1);
+
+    /* Modern MSVC C++17/20 Concurrency & std::atomic::wait */
+    REG("__std_atomic_wait_direct", w_std_atomic_wait);
+    REG("__std_atomic_wait_indirect", w_std_atomic_wait);
+    REG("__std_atomic_notify_one_direct", w_std_atomic_notify_one);
+    REG("__std_atomic_notify_one_indirect", w_std_atomic_notify_one);
+    REG("__std_atomic_notify_all_direct", w_std_atomic_notify_all);
+    REG("__std_atomic_notify_all_indirect", w_std_atomic_notify_all);
+    REG("_Cnd_timedwait", w_Cnd_timedwait);
+    REG("_Thrd_start", w_c_ret0);
+    REG("_Thrd_hardware_concurrency", w_GetActiveProcessorCount);
+    REG("_Thrd_yield", w_Thrd_yield);
+    REG("__std_tzdb_get_time_zones", w_c_ret0);
+    REG("__std_tzdb_get_current_zone", w_c_ret0);
+
+    /* 3D Spatial Audio (X3DAudio) & Media Foundation & XInput */
+    REG("X3DAudioInitialize", w_X3DAudioInitialize);
+    REG("X3DAudioCalculate", w_X3DAudioCalculate);
+    REG("MFCreateSourceReaderFromURL", w_c_ret_enotimpl);
+    REG("MFCreateAsyncResult", w_c_ret_enotimpl);
+    REG("XInputGetKeystroke", w_XInputGetKeystroke);
+
+    /* DbgHelp, StackWalk, ETW / TraceLogging */
+    REG("SymInitializeW", w_c_ret1);
+    REG("SymGetLineFromAddrW64", w_c_ret0);
+    REG("SymGetModuleInfo64", w_c_ret0);
+    REG("SymLoadModuleExW", w_c_ret0);
+    REG("SymRefreshModuleList", w_c_ret1);
+    REG("RtlCaptureStackBackTrace", w_c_ret0);
+    REG("EventSetInformation", w_c_ret0);
+    REG("EventEnabled", w_c_ret0);
+    REG("EventProviderEnabled", w_c_ret0);
+    REG("RegisterTraceGuidsW", w_c_ret0);
+    REG("UnregisterTraceGuids", w_c_ret0);
+
+    /* WinRT / HSTRING, COM, Shell, HTTP, Security, Locale */
+    REG("RoUninitialize", w_c_ret0);
+    REG("RoActivateInstance", w_c_ret_enoif);
+    REG("WindowsCreateStringReference", w_WindowsCreateStringReference);
+    REG("WindowsGetStringRawBuffer", w_WindowsGetStringRawBuffer);
+    REG("CoWaitForMultipleHandles", w_c_ret0);
+    REG("PropVariantInit", w_PropVariantInit);
+    REG("SHCreateDirectoryExW", w_SHCreateDirectoryExW);
+    REG("SHCreateDirectoryExA", w_SHCreateDirectoryExA);
+    REG("WinHttpQueryDataAvailable", w_c_ret0);
+    REG("WinHttpSetOption", w_c_ret1);
+    REG("InternetOpenW", w_c_ret0);
+    REG("InternetOpenA", w_c_ret0);
+    REG("InternetOpenUrlW", w_c_ret0);
+    REG("InternetOpenUrlA", w_c_ret0);
+    REG("GetIpForwardTable", w_c_ret_err5);
+    REG("CheckTokenMembership", w_CheckTokenMembership);
+    REG("LookupAccountSidW", w_c_ret0);
+    REG("IsValidLocaleName", w_c_ret1);
 
     #undef REG
 }

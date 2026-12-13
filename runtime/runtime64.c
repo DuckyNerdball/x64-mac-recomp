@@ -1060,9 +1060,32 @@ void rt_call(CPU64 *c, uint64_t target) {
 #endif
         }
     } else {
-        fprintf(stderr, "elf64-recomp: FATAL missing host shim '%s' (addr=0x%llx)\n",
+#ifdef ELF64_ARCH32
+        fprintf(stderr, "elf64-recomp: FATAL missing 32-bit host shim '%s' (addr=0x%llx)\n",
                 s->name ? s->name : "?", (unsigned long long)target);
         abort();
+#else
+        if (getenv("ELF64_STRICT_SHIMS")) {
+            fprintf(stderr, "elf64-recomp: FATAL missing host shim '%s' (addr=0x%llx)\n",
+                    s->name ? s->name : "?", (unsigned long long)target);
+            abort();
+        }
+        /* Non-fatal 64-bit fallback: caller cleans stack on Win64/SysV, so
+           returning 0 lets optional telemetry/vendor/OS APIs fail gracefully. */
+        static uint64_t s_warned[256];
+        static int s_warned_n = 0;
+        int seen = 0;
+        for (int i = 0; i < s_warned_n; i++) {
+            if (s_warned[i] == target) { seen = 1; break; }
+        }
+        if (!seen) {
+            if (s_warned_n < 256) s_warned[s_warned_n++] = target;
+            fprintf(stderr, "elf64-recomp: [warn] unimplemented 64-bit host shim '%s' -> returning 0\n",
+                    s->name ? s->name : "?");
+        }
+        c->rax = 0;
+        c->rip = pop64(c);
+#endif
     }
 }
 

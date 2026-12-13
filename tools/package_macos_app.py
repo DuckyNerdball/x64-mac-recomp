@@ -66,7 +66,13 @@ int main(int argc, char **argv) {
         setenv("DOTNET_ROOT", dn_rt, 1);
     }
 
-    if (chdir(game) != 0) {
+    char cwd_dir[PATH_MAX];
+    if (LAUNCH_SUBDIR[0]) {
+        snprintf(cwd_dir, sizeof(cwd_dir), "%s/%s", game, LAUNCH_SUBDIR);
+    } else {
+        snprintf(cwd_dir, sizeof(cwd_dir), "%s", game);
+    }
+    if (chdir(cwd_dir) != 0 && chdir(game) != 0) {
         perror("chdir");
         return 1;
     }
@@ -276,6 +282,8 @@ def package_app(
     dotnet_dir: str | None = None,
     dotnet_runtime: str | None = None,
     dmg_path: str | None = None,
+    launch_subdir: str = "",
+    extra_seed_libs: Iterable[str] = (),
 ) -> str:
     app_path = os.path.abspath(app_path)
     contents = os.path.join(app_path, "Contents")
@@ -302,7 +310,7 @@ def package_app(
     os.chmod(bin_dst, 0o755)
     subprocess.check_call(["strip", "-x", bin_dst])
 
-    n_libs = bundle_dylibs(bin_dst, frameworks, DEFAULT_SEED_LIBS)
+    n_libs = bundle_dylibs(bin_dst, frameworks, list(DEFAULT_SEED_LIBS) + list(extra_seed_libs))
 
     if icon and os.path.isfile(icon):
         apfs_clone_file(icon, os.path.join(resources, "AppIcon.icns"))
@@ -348,6 +356,7 @@ def package_app(
             [
                 "clang", "-O2", "-arch", "arm64",
                 f'-DLAUNCH_BIN_NAME="{bin_name}"',
+                f'-DLAUNCH_SUBDIR="{launch_subdir}"',
                 f'-DDEFAULT_CFG_REL="{default_cfg_rel}"',
                 f"-DDEFAULT_ARGS_INIT={def_args_c}",
                 lc_path, "-o", launcher_bin,

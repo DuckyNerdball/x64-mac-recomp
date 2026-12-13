@@ -3161,10 +3161,39 @@ static void w_D3D12SerializeVersionedRootSignature(CPU64 *c, void *ud) {
     c->rax = D12_S_OK;
 }
 
+static void w_D3DCreateBlob(CPU64 *c, void *ud) {
+    (void)ud;
+    init_d3d12_vtables();
+    size_t sz = (size_t)c->rcx;
+    uint64_t pp_blob = c->rdx;
+    if (!pp_blob) { c->rax = D12_E_INVALIDARG; return; }
+    D12BlobObj *blob = (D12BlobObj *)calloc(1, sizeof(D12BlobObj));
+    if (!blob) { c->rax = 0x8007000EULL; return; }
+    blob->base.lpVtbl = g_vt_d12_blob; blob->base.kind = D12_COM_BLOB; blob->base.refcount = 1;
+    blob->size = sz;
+    blob->data = (uint8_t *)calloc(1, sz ? sz : 1);
+    W64(pp_blob, (uint64_t)(uintptr_t)blob);
+    c->rax = D12_S_OK;
+}
+
+static void w_d3dcompiler_enotimpl(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = 0x80004001ULL; /* E_NOTIMPL */
+}
+
 void rt_register_d3d12_64(void) {
     rt_register_shim("D3D12CreateDevice", w_D3D12CreateDevice, NULL);
     rt_register_shim("D3D12GetDebugInterface", w_D3D12GetDebugInterface, NULL);
     rt_register_shim("D3D12SerializeRootSignature", w_D3D12SerializeRootSignature, NULL);
     rt_register_shim("D3D12SerializeVersionedRootSignature", w_D3D12SerializeVersionedRootSignature, NULL);
     rt_register_shim("D3D12CreateRootSignatureDeserializer", d12_stub_ok, NULL);
+    rt_register_shim("D3D12CreateVersionedRootSignatureDeserializer", w_d3dcompiler_enotimpl, NULL);
+    rt_register_shim("D3D12EnableExperimentalFeatures", d12_stub_ok, NULL);
+    rt_register_shim("DXGIDeclareAdapterRemovalSupport", d12_stub_ok, NULL);
+    rt_register_shim("D3DCreateBlob", w_D3DCreateBlob, NULL);
+    rt_register_shim("D3DCompile", w_d3dcompiler_enotimpl, NULL);
+    rt_register_shim("D3DCompile2", w_d3dcompiler_enotimpl, NULL);
+    rt_register_shim("D3DReflect", w_d3dcompiler_enotimpl, NULL);
+    rt_register_shim("D3DDisassemble", w_d3dcompiler_enotimpl, NULL);
+    rt_register_shim("D3DStripShader", w_d3dcompiler_enotimpl, NULL);
 }

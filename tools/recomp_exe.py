@@ -54,18 +54,28 @@ IMAGE_NT_OPTIONAL_HDR64_MAGIC = 0x20B
 HOST_SHIMMED_DLLS: Set[str] = {
     "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll",
     "advapi32.dll", "ole32.dll", "oleaut32.dll", "shell32.dll", "shlwapi.dll",
-    "version.dll", "winmm.dll", "bcrypt.dll", "ws2_32.dll", "wsock32.dll",
-    "dbghelp.dll", "winhttp.dll", "wininet.dll", "d3d11.dll", "dxgi.dll",
-    "d3d12.dll", "opengl32.dll", "glu32.dll", "vulkan-1.dll", "imm32.dll",
-    "dsound.dll", "rpcrt4.dll", "iphlpapi.dll", "hostfxr.dll", "dwmapi.dll",
-    "shcore.dll", "avrt.dll", "crypt32.dll", "hid.dll", "dwrite.dll",
-    "uiautomationcore.dll", "uxtheme.dll", "psapi.dll", "setupapi.dll",
-    "comdlg32.dll", "comctl32.dll", "dinput8.dll", "d3dcompiler_47.dll",
-    "d3dcompiler_43.dll", "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll",
-    "xaudio2_9.dll", "xaudio2_8.dll", "xaudio2_7.dll", "openal32.dll",
+    "version.dll", "winmm.dll", "winmmbase.dll", "bcrypt.dll", "ws2_32.dll", "wsock32.dll",
+    "dbghelp.dll", "dbgcore.dll", "winhttp.dll", "wininet.dll", "d3d11.dll", "dxgi.dll",
+    "d3d12.dll", "d3d12core.dll", "d3d9.dll", "d2d1.dll", "dxcore.dll", "directml.dll",
+    "dstorage.dll", "dstoragecore.dll", "opengl32.dll", "glu32.dll", "vulkan-1.dll", "imm32.dll",
+    "dsound.dll", "rpcrt4.dll", "iphlpapi.dll", "hostfxr.dll", "dwmapi.dll", "combase.dll",
+    "shcore.dll", "avrt.dll", "crypt32.dll", "ncrypt.dll", "wintrust.dll", "schannel.dll",
+    "hid.dll", "dwrite.dll", "wincodec.dll", "uiautomationcore.dll", "uxtheme.dll",
+    "psapi.dll", "setupapi.dll", "cfgmgr32.dll", "comdlg32.dll", "comctl32.dll",
+    "dinput8.dll", "d3dcompiler_47.dll", "d3dcompiler_43.dll", "d3dcompiler_46.dll",
+    "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll",
+    "xaudio2_9.dll", "xaudio2_9redist.dll", "xaudio2_8.dll", "xaudio2_7.dll",
+    "x3daudio1_7.dll", "xapofx1_5.dll", "openal32.dll",
+    "mfplat.dll", "mfreadwrite.dll", "mf.dll", "mfuuid.dll", "propsys.dll",
+    "powrprof.dll", "userenv.dll", "secur32.dll", "netapi32.dll", "mpr.dll",
+    "oleacc.dll", "wtsapi32.dll", "dnsapi.dll", "pdh.dll", "wevtapi.dll",
+    "normaliz.dll", "msi.dll", "sensapi.dll", "wldap32.dll",
+    "nvapi64.dll", "amd_ags_x64.dll", "atiadlxx.dll", "sl.interposer.dll",
+    "gfsdk_aftermath_lib.x64.dll",
     "steam_api64.dll", "mono-2.0-bdwgc.dll", "mono-2.0-sgen.dll", "mono.dll",
-    "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll",
-    "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+    "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+    "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
     "concrt140.dll", "vcomp140.dll", "coreclr.dll", "clrjit.dll",
     "hostpolicy.dll", "nethost.dll", "mscordaccore.dll", "mscordbi.dll",
     "system.private.corelib.dll",
@@ -202,6 +212,9 @@ class ExePlan:
     is_unity: bool = False
     unity_backend: str = ""  # "IL2CPP" or "Mono"
     unity_data_dir: Optional[str] = None
+    is_unreal: bool = False
+    engine_tag: str = ""
+    launch_subdir: str = ""
     embedded_pck_offset: Optional[int] = None
     embedded_pck_size: int = 0
     external_pck: Optional[str] = None
@@ -295,10 +308,49 @@ def is_host_shimmed_dll(filename: str) -> bool:
     return False
 
 
+def _resolve_unreal_layout(exe_path: str) -> Tuple[str, str, str, bool]:
+    """Detect Unreal Engine 4/5 layout from either top-level bootstrapper or Binaries/Win64 exe.
+
+    Returns (real_exe_path, ue_root_dir, launch_subdir, is_unreal).
+    """
+    exe_abs = os.path.abspath(exe_path)
+    parent = os.path.dirname(exe_abs)
+    # Case 1: exe is already <Root>/<Proj>/Binaries/Win64/*-Win64-Shipping.exe
+    if os.path.basename(parent).lower() == "win64" and os.path.basename(os.path.dirname(parent)).lower() == "binaries":
+        proj_dir = os.path.dirname(os.path.dirname(parent))
+        ue_root = os.path.dirname(proj_dir)
+        if os.path.isdir(os.path.join(ue_root, "Engine")) or os.path.isdir(os.path.join(proj_dir, "Content", "Paks")):
+            rel = os.path.relpath(parent, ue_root)
+            return exe_abs, ue_root, rel, True
+    # Case 2: exe is top-level <Root>/<Proj>.exe bootstrapper alongside Engine/ and <Proj>/Binaries/Win64/
+    if os.path.isdir(os.path.join(parent, "Engine")):
+        best: Optional[Tuple[int, str, str]] = None
+        for entry in sorted(os.listdir(parent)):
+            if entry == "Engine":
+                continue
+            win64 = os.path.join(parent, entry, "Binaries", "Win64")
+            if not os.path.isdir(win64):
+                continue
+            for fn in sorted(os.listdir(win64)):
+                low = fn.lower()
+                if not low.endswith(".exe") or "crashreport" in low or "unrealcef" in low:
+                    continue
+                fp = os.path.join(win64, fn)
+                if not os.path.isfile(fp):
+                    continue
+                score = 200 if "shipping" in low else 100
+                if best is None or score > best[0]:
+                    best = (score, fp, os.path.relpath(win64, parent))
+        if best is not None:
+            return best[1], parent, best[2], True
+    return exe_abs, parent, "", False
+
+
 def analyze_exe(exe_path: str) -> ExePlan:
     exe_path = os.path.abspath(exe_path)
     if not os.path.isfile(exe_path):
         raise FileNotFoundError(f"Executable not found: {exe_path}")
+    exe_path, resolved_root, launch_subdir, is_unreal = _resolve_unreal_layout(exe_path)
     pe = inspect_pe(exe_path)
     bin_kind = prep32.detect_binary_kind(exe_path)
     elf64_ok = (not pe.is_pe64 and not pe.is_pe32) and is_elf64_x86_64(exe_path)
@@ -312,8 +364,8 @@ def analyze_exe(exe_path: str) -> ExePlan:
             f"{exe_path}: expected Windows PE64/PE32, Linux ELF64, or macOS Intel Mach-O executable (got machine=0x{pe.machine:x})"
         )
 
-    game_root = os.path.dirname(exe_path)
-    display, slug = clean_display_name(exe_path)
+    game_root = resolved_root
+    display, slug = clean_display_name(re.sub(r"[-_]?Win64[-_]?(Shipping|Test|DebugGame)$", "", os.path.splitext(os.path.basename(exe_path))[0], flags=re.I) + ".exe") if is_unreal else clean_display_name(exe_path)
     plan = ExePlan(
         exe_path=exe_path,
         game_root=game_root,
@@ -323,6 +375,8 @@ def analyze_exe(exe_path: str) -> ExePlan:
         is_pe32=pe32_ok,
         is_macho64=macho64_ok,
         is_macho32=macho32_ok,
+        is_unreal=is_unreal,
+        launch_subdir=launch_subdir,
     )
 
     # 1. Embedded PCK check
@@ -401,8 +455,22 @@ def analyze_exe(exe_path: str) -> ExePlan:
         else:
             plan.unity_backend = "Native"
 
-    # 5. Discover native x86_64 side-by-side guest DLLs (GDExtensions, UnityPlayer/GameAssembly, game logic DLLs)
-    scan_dirs = [game_root]
+    # 4c. Additional engine detection (GameMaker, RPG Maker / NW.js, Love2D, Ren'Py)
+    if not plan.is_godot and not plan.is_unity and not plan.is_unreal:
+        if os.path.isfile(os.path.join(game_root, "data.win")) or os.path.isfile(os.path.join(game_root, "game.unx")):
+            plan.engine_tag = "GameMaker"
+        elif os.path.isfile(os.path.join(game_root, "www", "js", "rpg_core.js")) or os.path.isfile(os.path.join(game_root, "js", "rmmz_core.js")):
+            plan.engine_tag = "RPG Maker / NW.js"
+        elif os.path.isfile(os.path.join(game_root, "love.dll")):
+            plan.engine_tag = "Love2D"
+        elif os.path.isdir(os.path.join(game_root, "renpy")):
+            plan.engine_tag = "Ren'Py"
+
+    # 5. Discover native x86_64 side-by-side guest DLLs (GDExtensions, UnityPlayer/GameAssembly, UE Binaries/Win64, game logic DLLs)
+    exe_dir = os.path.dirname(exe_path)
+    scan_dirs = [exe_dir]
+    if game_root != exe_dir:
+        scan_dirs.append(game_root)
     for sub in ("bin", os.path.join("bin", "win64"), os.path.join("bin", "x64")):
         sd = os.path.join(game_root, sub)
         if os.path.isdir(sd):
@@ -883,7 +951,11 @@ def _is_installer_exe(path: str) -> Optional[str]:
 
 def _pick_primary_binary(root_dir: str) -> str:
     """Pick the primary executable inside an extracted archive/installer or dropped folder."""
-    skip_words = ("unins", "setup", "redist", "vcredist", "dxsetup", "crashhandler", "unitycrashhandler", "helper", "updater")
+    skip_words = (
+        "unins", "setup", "redist", "vcredist", "dxsetup",
+        "crashhandler", "unitycrashhandler", "crashreport", "unrealcef",
+        "helper", "updater",
+    )
     cands: List[Tuple[int, str]] = []
     for dirpath, dirnames, filenames in os.walk(root_dir):
         rel = os.path.relpath(dirpath, root_dir)
@@ -1049,8 +1121,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
 
     if plan.is_godot:
         kind = "Godot"
+    elif plan.is_unreal:
+        kind = "Unreal Engine (Win64)"
     elif plan.is_unity:
         kind = f"Unity ({plan.unity_backend or 'Native'})"
+    elif plan.engine_tag:
+        kind = plan.engine_tag
     elif plan.is_macho64:
         kind = "macOS Intel Mach-O (x86_64)"
     elif plan.is_macho32:
@@ -1134,6 +1210,18 @@ def run_pipeline(args: argparse.Namespace) -> int:
             else (os.path.abspath(f"{safe_app_name}.dmg") if want_dmg else None)
         )
         bundle_id = args.bundle_id or f"com.elf64recomp.{re.sub(r'[^a-z0-9]', '', plan.slug) or 'app'}"
+        default_launch_args = list(args.arg or [])
+        if plan.is_unreal and not default_launch_args:
+            default_launch_args = ["-windowed", "-ResX=1280", "-ResY=720"]
+        extra_seeds: List[str] = []
+        if plan.is_unity and plan.unity_backend == "Mono":
+            for mp in (
+                "/opt/homebrew/opt/mono/lib/libmonosgen-2.0.dylib",
+                "/opt/homebrew/lib/libmonosgen-2.0.dylib",
+            ):
+                if os.path.isfile(mp):
+                    extra_seeds.append(mp)
+                    break
         package_macos_app.package_app(
             app_path=app_path,
             binary=out_bin,
@@ -1142,10 +1230,12 @@ def run_pipeline(args: argparse.Namespace) -> int:
             name=plan.display_name,
             bundle_id=bundle_id,
             icon=icon_icns,
-            default_args=args.arg or [],
+            default_args=default_launch_args,
             dotnet_dir=dotnet_dir,
             dotnet_runtime=dotnet_root if dotnet_dir else None,
             dmg_path=dmg_path,
+            launch_subdir=plan.launch_subdir,
+            extra_seed_libs=extra_seeds,
         )
 
     if args.run:

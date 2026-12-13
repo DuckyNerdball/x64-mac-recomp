@@ -288,8 +288,19 @@ def preflight_scan(target: str) -> dict:
         engines.append("Valve Source Engine (D3D9 -> Metal)")
     if any(nm.endswith(".pck") for nm in low_names):
         engines.append("Godot Engine")
-    if any("ue4" in nm or "unreal" in nm for nm in low_names):
+    if (
+        any("ue4" in nm or "unreal" in nm or nm.endswith("-win64-shipping.exe") for nm in low_names)
+        or os.path.isdir(os.path.join(root_dir, "Engine", "Binaries"))
+    ):
         engines.append("Unreal Engine")
+    if "data.win" in low_names or "game.unx" in low_names:
+        engines.append("GameMaker")
+    if "nw.dll" in low_names or os.path.isfile(os.path.join(root_dir, "www", "js", "rpg_core.js")) or os.path.isfile(os.path.join(root_dir, "js", "rmmz_core.js")):
+        engines.append("RPG Maker / NW.js")
+    if "love.dll" in low_names:
+        engines.append("Love2D")
+    if os.path.isdir(os.path.join(root_dir, "renpy")):
+        engines.append("Ren'Py")
 
     # Deduplicate blockers by code
     dedup_b, seen_b = [], set()
