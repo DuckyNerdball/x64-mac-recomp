@@ -17,11 +17,39 @@ import gen_vulkan64  # noqa: E402
 import lift64  # noqa: E402
 import peprep64  # noqa: E402
 import recomp_exe  # noqa: E402
+import x86dec  # noqa: E402
 import struct  # noqa: E402
 import subprocess  # noqa: E402
 
 
 class TestLift64(unittest.TestCase):
+    def test_capstone_x86dec_32_and_64(self):
+        if not x86dec.available():
+            self.skipTest("libcapstone not installed")
+        # x86_64: lea rcx, [rip + 0x10]; lock xadd dword ptr [rdi], eax; rep movsb; ret
+        code64 = bytes([
+            0x48, 0x8D, 0x0D, 0x10, 0x00, 0x00, 0x00,
+            0xF0, 0x0F, 0xC1, 0x07,
+            0xF3, 0xA4,
+            0xC3,
+        ])
+        dec64 = x86dec.decode_insns(code64, 0x7000001000, is_arch32=False)
+        self.assertIsNotNone(dec64)
+        self.assertEqual([d[2] for d in dec64], ["lea", "lock xadd", "rep movsb", "ret"])
+        self.assertEqual(dec64[0][0], 0x7000001000)
+        # Ensure parsed instructions lift cleanly with zero unimplemented entries
+        unimpl = []
+        raw64 = x86dec.decode_raw(code64, 0x7000001000, is_arch32=False)
+        for line in raw64.splitlines():
+            ins = lift64._parse_capstone_line(line)
+            self.assertIsNotNone(ins)
+            lift64.lift_insn(ins, {0x7000001000}, False, unimpl)
+        self.assertEqual(unimpl, [])
+        # x86-32: mov eax, dword ptr [ebp + 8]; add eax, 1; ret
+        code32 = bytes([0x8B, 0x45, 0x08, 0x83, 0xC0, 0x01, 0xC3])
+        dec32 = x86dec.decode_insns(code32, 0x10001000, is_arch32=True)
+        self.assertEqual([d[2] for d in dec32], ["mov", "add", "ret"])
+
     def test_parse_mem_rip_relative(self):
         w, expr = lift64.parse_mem("qword ptr [rip + 0x1125]", 0x700000133B)
         self.assertEqual(w, 64)

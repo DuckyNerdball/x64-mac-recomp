@@ -65,6 +65,8 @@ SIZE_KW = {
     "ymmword ptr": 256,
     "zmmword ptr": 512,
     "tbyte ptr": 80,
+    "xword ptr": 80,
+    "fword ptr": 48,
 }
 
 CC_EXPR = {
@@ -90,6 +92,7 @@ INSN_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+((?:[0-9a-fA-F]{2}\s)+)\s*(.*)$")
 
 @dataclass
 class Insn:
+    __slots__ = ("addr", "size", "text", "prefix", "mnemonic", "ops")
     addr: int
     size: int
     text: str
@@ -159,65 +162,143 @@ def find_objdump() -> str:
     return "objdump"
 
 
+_PFX_WORDS = frozenset(("lock", "rep", "repe", "repz", "repne", "repnz", "data16", "rex64", "bnd", "notrack"))
+_KEEP_PFX = frozenset(("lock", "rep", "repe", "repz", "repne", "repnz"))
+
+
+def _parse_capstone_line(line: str) -> Optional[Insn]:
+    parts = line.split("\t")
+    if len(parts) != 4:
+        return None
+    addr = int(parts[0], 16)
+    size = int(parts[1])
+    raw_mnem = parts[2]
+    op_str = parts[3]
+    prefix = ""
+    if " " in raw_mnem:
+        mparts = raw_mnem.split()
+        i = 0
+        last = len(mparts) - 1
+        while i < last and mparts[i] in _PFX_WORDS:
+            if mparts[i] in _KEEP_PFX:
+                prefix = mparts[i]
+            i += 1
+        mnem = mparts[i]
+    else:
+        mnem = raw_mnem
+    if not op_str:
+        ops: List[str] = []
+        text = raw_mnem
+    else:
+        ops = op_str.split(", ") if ", " in op_str else [op_str]
+        text = f"{raw_mnem} {op_str}"
+    return Insn(addr, size, text, prefix, mnem, ops)
+
+
 def disassemble_module(
     elf_path: str,
     base: int,
     code_roots: List[int],
     is_pe: bool = False,
     vma_delta: int = 0,
+    image_path: Optional[str] = None,
+    map_addr: int = 0,
+    exec_ranges: Optional[List[List[int]]] = None,
+    is_arch32: bool = False,
 ) -> List[LiftedFunc]:
-    objdump = find_objdump()
-    if is_pe:
-        # Apple llvm-objdump ignores --adjust-vma on COFF/PE64; apply vma_delta in Python.
-        cmd = [objdump, "-d", "-M", "intel", elf_path]
-        shift = vma_delta
-    else:
-        cmd = [objdump, "-d", "-M", "intel", f"--adjust-vma=0x{base:x}", elf_path]
-        shift = 0
-    out = subprocess.check_output(cmd, text=True)
+    # Try native Capstone binary decoder first (direct in-memory decode, zero objdump text parsing).
+    try:
+        import x86dec as _x86dec
+    except ImportError:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        try:
+            import x86dec as _x86dec
+        except ImportError:
+            _x86dec = None  # type: ignore
 
-    # Parse all instructions in address order + symbol header starts.
+    use_capstone = bool(
+        _x86dec is not None
+        and image_path
+        and exec_ranges
+        and os.path.isfile(image_path)
+        and _x86dec.available()
+    )
+
     sym_starts: Dict[int, str] = {}
     all_insns: List[Insn] = []
     addr_to_idx: Dict[int, int] = {}
-    pending_prefix = ""
+    img_bytes: Optional[bytes] = None
 
-    for line in out.splitlines():
-        m = SYM_HDR_RE.match(line)
-        if m:
-            addr = int(m.group(1), 16) + shift
-            sym_starts[addr] = m.group(2)
-            pending_prefix = ""
-            continue
-        m = INSN_RE.match(line)
-        if m:
-            addr = int(m.group(1), 16) + shift
-            raw_hex = m.group(2).strip().split()
-            text = m.group(3).strip()
-            if not text:
-                # Continuation line of long instruction raw bytes in objdump
-                if all_insns:
-                    all_insns[-1].size += len(raw_hex)
+    if use_capstone:
+        with open(image_path, "rb") as f:
+            img_bytes = f.read()
+        img_len = len(img_bytes)
+        ranges_sorted = sorted((int(lo), int(hi)) for lo, hi in exec_ranges if hi > lo)
+        for lo, hi in ranges_sorted:
+            off = lo - map_addr
+            end_off = min(hi - map_addr, img_len)
+            if off < 0 or off >= end_off:
                 continue
-            prefix, mnem, ops = parse_insn_text(text)
-            # Shift direct PC-relative branch/call immediates when rebasing PE64.
-            if shift and ops and (
-                mnem in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
-                or (mnem.startswith("j") and mnem[1:] in CC_EXPR)
-            ):
-                t = parse_imm(ops[0])
-                if t is not None:
-                    ops[0] = f"0x{t + shift:x}"
-            # llvm-objdump emits standalone 'f0: lock' / 'f3: rep' prefix lines before the insn.
-            if prefix and mnem == "nop" and not ops:
-                pending_prefix = prefix
-                prefix = ""
-            elif pending_prefix:
-                prefix = pending_prefix
+            raw_tsv = _x86dec.decode_raw(img_bytes[off:end_off], lo, is_arch32)
+            if not raw_tsv:
+                continue
+            for line in raw_tsv.splitlines():
+                ins = _parse_capstone_line(line)
+                if ins is not None and ins.addr not in addr_to_idx:
+                    addr_to_idx[ins.addr] = len(all_insns)
+                    all_insns.append(ins)
+        shift = 0
+        objdump = ""
+    else:
+        objdump = find_objdump()
+        if is_pe:
+            # Apple llvm-objdump ignores --adjust-vma on COFF/PE64; apply vma_delta in Python.
+            cmd = [objdump, "-d", "-M", "intel", elf_path]
+            shift = vma_delta
+        else:
+            cmd = [objdump, "-d", "-M", "intel", f"--adjust-vma=0x{base:x}", elf_path]
+            shift = 0
+        out = subprocess.check_output(cmd, text=True)
+
+        # Parse all instructions in address order + symbol header starts.
+        pending_prefix = ""
+
+        for line in out.splitlines():
+            m = SYM_HDR_RE.match(line)
+            if m:
+                addr = int(m.group(1), 16) + shift
+                sym_starts[addr] = m.group(2)
                 pending_prefix = ""
-            if addr not in addr_to_idx:
-                addr_to_idx[addr] = len(all_insns)
-                all_insns.append(Insn(addr, len(raw_hex), text, prefix, mnem, ops))
+                continue
+            m = INSN_RE.match(line)
+            if m:
+                addr = int(m.group(1), 16) + shift
+                raw_hex = m.group(2).strip().split()
+                text = m.group(3).strip()
+                if not text:
+                    # Continuation line of long instruction raw bytes in objdump
+                    if all_insns:
+                        all_insns[-1].size += len(raw_hex)
+                    continue
+                prefix, mnem, ops = parse_insn_text(text)
+                # Shift direct PC-relative branch/call immediates when rebasing PE64.
+                if shift and ops and (
+                    mnem in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
+                    or (mnem.startswith("j") and mnem[1:] in CC_EXPR)
+                ):
+                    t = parse_imm(ops[0])
+                    if t is not None:
+                        ops[0] = f"0x{t + shift:x}"
+                # llvm-objdump emits standalone 'f0: lock' / 'f3: rep' prefix lines before the insn.
+                if prefix and mnem == "nop" and not ops:
+                    pending_prefix = prefix
+                    prefix = ""
+                elif pending_prefix:
+                    prefix = pending_prefix
+                    pending_prefix = ""
+                if addr not in addr_to_idx:
+                    addr_to_idx[addr] = len(all_insns)
+                    all_insns.append(Insn(addr, len(raw_hex), text, prefix, mnem, ops))
 
     if not all_insns:
         return []
@@ -226,15 +307,30 @@ def disassemble_module(
     # was swallowed by inline jump-table data in .text.
     lo_code = all_insns[0].addr
     hi_code = all_insns[-1].next_addr
-    want_roots = {r for r in code_roots if lo_code <= r < hi_code}
+    exec_intervals = (
+        sorted((int(lo), int(hi)) for lo, hi in exec_ranges if hi > lo)
+        if (use_capstone and exec_ranges)
+        else [(lo_code, hi_code)]
+    )
+
+    def _in_exec(a: int) -> bool:
+        return any(lo <= a < hi for lo, hi in exec_intervals)
+
+    def _exec_end(a: int) -> int:
+        for lo, hi in exec_intervals:
+            if lo <= a < hi:
+                return hi
+        return hi_code
+
+    want_roots = {r for r in code_roots if _in_exec(r)}
     for insn in all_insns:
         if insn.mnemonic == "call" and len(insn.ops) == 1:
             t = parse_imm(insn.ops[0])
-            if t is not None and lo_code <= t < hi_code:
+            if t is not None and _in_exec(t):
                 want_roots.add(t)
         elif insn.mnemonic == "jmp" and insn.size == 5 and len(insn.ops) == 1:
             t = parse_imm(insn.ops[0])
-            if t is not None and lo_code <= t < hi_code and (t & 0xF) == 0:
+            if t is not None and _in_exec(t) and (t & 0xF) == 0:
                 want_roots.add(t)
         elif insn.mnemonic == "lea" and len(insn.ops) == 2 and "[rip" in insn.ops[1]:
             m_rip = re.search(r"\[rip\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\]", insn.ops[1])
@@ -243,7 +339,7 @@ def disassemble_module(
                 if m_rip.group(1) == "-":
                     disp = -disp
                 t = insn.next_addr + disp
-                if lo_code <= t < hi_code and (t & 0xF) == 0:
+                if _in_exec(t) and (t & 0xF) == 0:
                     want_roots.add(t)
     # Exclude jump-table base addresses referenced inside `[...]` ONLY when they fall
     # inside an existing valid `jmp`/`call` instruction (e.g. MSVC memmove's negative-index
@@ -272,52 +368,67 @@ def disassemble_module(
             if mr in orig_addr_to_idx:
                 continue
             next_mr = missing_roots[mi + 1] if mi + 1 < len(missing_roots) else 0
-            stop_addr = mr + 0x2000
+            stop_addr = min(mr + 0x2000, _exec_end(mr))
             if next_mr and next_mr < stop_addr:
                 stop_addr = next_mr
-            raw_start = mr - shift
-            raw_stop = stop_addr - shift
-            rcmd = [
-                objdump, "-d", "-M", "intel",
-                f"--start-address=0x{raw_start:x}",
-                f"--stop-address=0x{raw_stop:x}",
-            ]
-            if not is_pe:
-                rcmd.append(f"--adjust-vma=0x{base:x}")
-            rcmd.append(elf_path)
-            rout = subprocess.check_output(rcmd, text=True)
-            r_pending = ""
             span_insns: List[Insn] = []
-            for line in rout.splitlines():
-                m = INSN_RE.match(line)
-                if not m:
-                    continue
-                addr = int(m.group(1), 16) + shift
-                raw_hex = m.group(2).strip().split()
-                text = m.group(3).strip()
-                if not text:
-                    if span_insns:
-                        span_insns[-1].size += len(raw_hex)
-                    continue
-                # Stop once we resynchronize with the primary disassembly stream or hit next root.
-                if span_insns and (addr in orig_addr_to_idx or (next_mr and addr >= next_mr)):
-                    break
-                prefix, mnem, ops = parse_insn_text(text)
-                if shift and ops and (
-                    mnem in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
-                    or (mnem.startswith("j") and mnem[1:] in CC_EXPR)
-                ):
-                    t = parse_imm(ops[0])
-                    if t is not None:
-                        ops[0] = f"0x{t + shift:x}"
-                if prefix and mnem == "nop" and not ops:
-                    r_pending = prefix
-                    prefix = ""
-                elif r_pending:
-                    prefix = r_pending
-                    r_pending = ""
-                if addr not in orig_addr_to_idx:
-                    span_insns.append(Insn(addr, len(raw_hex), text, prefix, mnem, ops))
+            if use_capstone and img_bytes is not None:
+                off = mr - map_addr
+                end_off = min(stop_addr - map_addr, len(img_bytes))
+                if 0 <= off < end_off:
+                    r_tsv = _x86dec.decode_raw(img_bytes[off:end_off], mr, is_arch32)
+                    if r_tsv:
+                        for line in r_tsv.splitlines():
+                            ins = _parse_capstone_line(line)
+                            if ins is None:
+                                continue
+                            if span_insns and (ins.addr in orig_addr_to_idx or (next_mr and ins.addr >= next_mr)):
+                                break
+                            if ins.addr not in orig_addr_to_idx:
+                                span_insns.append(ins)
+            else:
+                raw_start = mr - shift
+                raw_stop = stop_addr - shift
+                rcmd = [
+                    objdump, "-d", "-M", "intel",
+                    f"--start-address=0x{raw_start:x}",
+                    f"--stop-address=0x{raw_stop:x}",
+                ]
+                if not is_pe:
+                    rcmd.append(f"--adjust-vma=0x{base:x}")
+                rcmd.append(elf_path)
+                rout = subprocess.check_output(rcmd, text=True)
+                r_pending = ""
+                for line in rout.splitlines():
+                    m = INSN_RE.match(line)
+                    if not m:
+                        continue
+                    addr = int(m.group(1), 16) + shift
+                    raw_hex = m.group(2).strip().split()
+                    text = m.group(3).strip()
+                    if not text:
+                        if span_insns:
+                            span_insns[-1].size += len(raw_hex)
+                        continue
+                    # Stop once we resynchronize with the primary disassembly stream or hit next root.
+                    if span_insns and (addr in orig_addr_to_idx or (next_mr and addr >= next_mr)):
+                        break
+                    prefix, mnem, ops = parse_insn_text(text)
+                    if shift and ops and (
+                        mnem in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
+                        or (mnem.startswith("j") and mnem[1:] in CC_EXPR)
+                    ):
+                        t = parse_imm(ops[0])
+                        if t is not None:
+                            ops[0] = f"0x{t + shift:x}"
+                    if prefix and mnem == "nop" and not ops:
+                        r_pending = prefix
+                        prefix = ""
+                    elif r_pending:
+                        prefix = r_pending
+                        r_pending = ""
+                    if addr not in orig_addr_to_idx:
+                        span_insns.append(Insn(addr, len(raw_hex), text, prefix, mnem, ops))
             if span_insns:
                 span_lo, span_hi = mr, span_insns[-1].next_addr
                 # Drop any earlier resynced instructions overlapped by this fresher root span
@@ -3869,6 +3980,10 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             mod["code_roots"],
             is_pe=is_pe,
             vma_delta=mod.get("vma_delta", 0),
+            image_path=mod.get("image_path"),
+            map_addr=mod.get("map_addr", mod["base"]),
+            exec_ranges=mod.get("exec_ranges"),
+            is_arch32=is_arch32,
         )
 
     mods = layout["modules"]

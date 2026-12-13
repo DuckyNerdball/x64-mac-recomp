@@ -47,7 +47,7 @@ SHT_FINI_ARRAY = 15
 SHF_EXECINSTR = 0x4
 
 STB_LOCAL, STB_GLOBAL, STB_WEAK, STB_GNU_UNIQUE = 0, 1, 2, 10
-STT_OBJECT, STT_FUNC, STT_TLS, STT_GNU_IFUNC = 1, 2, 6, 10
+STT_NOTYPE, STT_OBJECT, STT_FUNC, STT_TLS, STT_GNU_IFUNC = 0, 1, 2, 6, 10
 SHN_UNDEF = 0
 
 DT_NULL = 0
@@ -520,7 +520,7 @@ def prepare_modules(elf_paths: List[str], out_dir: str) -> dict:
             if in_exec(ir["resolver"]):
                 code_roots.add(ir["resolver"])
         for sym in mod.dynsyms + mod.symtabsyms:
-            if sym.shndx != SHN_UNDEF and sym.stype in (STT_FUNC, STT_GNU_IFUNC) and sym.value:
+            if sym.shndx != SHN_UNDEF and sym.stype in (STT_NOTYPE, STT_FUNC, STT_GNU_IFUNC) and sym.value:
                 addr = mod.base + sym.value
                 if in_exec(addr):
                     code_roots.add(addr)

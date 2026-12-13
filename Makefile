@@ -6,6 +6,9 @@ build:
 	@if [ "$$(uname -s)" = "Darwin" ]; then \
 		test -f runtime/vulkan64_gen.inc || python3 tools/gen_vulkan64.py -o runtime/vulkan64_gen.inc; \
 		test -f runtime/opengl64_gen.inc || python3 tools/gen_opengl64.py -o runtime/opengl64_gen.inc; \
+		if [ -f /opt/homebrew/opt/capstone/include/capstone/capstone.h ] && [ ! -f build/libx86dec.dylib -o tools/x86dec.c -nt build/libx86dec.dylib ]; then \
+			mkdir -p build && clang -O2 -shared -fPIC -I/opt/homebrew/opt/capstone/include tools/x86dec.c -L/opt/homebrew/opt/capstone/lib -lcapstone -Wl,-rpath,/opt/homebrew/opt/capstone/lib -o build/libx86dec.dylib; \
+		fi; \
 	fi
 	@echo "x64-mac-recomp ready (Vulkan + OpenGL + D3D11 + Godot 3/4 + Win64/ELF64 runtime)."
 

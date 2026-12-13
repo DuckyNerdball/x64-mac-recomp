@@ -304,6 +304,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
             "vma_delta": m["vma_delta"],
             "mem_size": m["mem_size"],
             "entry": m["entry"],
+            "exec_ranges": [[lo, hi] for lo, hi in m["exec_ranges"]],
             "tls": {"vaddr": 0, "filesz": 0, "memsz": 0, "tpoff": 0},
             "code_roots": sorted(set(roots)),
             "exports": m["exports"],
@@ -489,6 +490,15 @@ def prepare_macho32_modules(paths: List[str], out_dir: str) -> dict:
     with open(slice_path, "wb") as f:
         f.write(raw)
 
+    exec_ranges = [
+        [s["addr"], s["addr"] + s["size"]]
+        for s in sections
+        if s["size"] > 0 and (
+            (s["flags"] & 0x80000400) != 0
+            or s["sect"] in ("__text", "__stubs", "__stub_helper")
+        )
+    ]
+
     layout = {
         "arch": "x86",
         "format": "macho32",
@@ -510,6 +520,7 @@ def prepare_macho32_modules(paths: List[str], out_dir: str) -> dict:
             "vma_delta": 0,
             "mem_size": mem_size,
             "entry": entry_addr,
+            "exec_ranges": exec_ranges,
             "tls": {"vaddr": 0, "filesz": 0, "memsz": 0, "tpoff": 0},
             "code_roots": sorted(set(code_roots)),
             "exports": exports,
