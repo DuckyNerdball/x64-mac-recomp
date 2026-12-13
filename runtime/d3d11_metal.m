@@ -112,6 +112,7 @@ typedef struct {
 typedef struct {
     ComBase            base;
     D3D11Texture2DObj *tex;
+    D3D11BufferObj    *buf;
 } D3D11SRVObj;
 
 typedef struct {
@@ -997,6 +998,9 @@ static void dev_CreateShaderResourceView(CPU64 *c, void *ud) {
     if (res && res->kind == COM_TEXTURE2D) {
         srv->tex = (D3D11Texture2DObj *)res;
         res->refcount++;
+    } else if (res && res->kind == COM_BUFFER) {
+        srv->buf = (D3D11BufferObj *)res;
+        res->refcount++;
     }
     W64(out_va, (uint64_t)(uintptr_t)srv);
     c->rax = S_OK_HR;
@@ -1699,6 +1703,12 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             if (vtex && vtex->mtl_tex) {
                 [enc setVertexTexture:vtex->mtl_tex atIndex:(NSUInteger)i];
             }
+            if (i < 8 && ctx->ps_srvs[i] && ctx->ps_srvs[i]->buf && ctx->ps_srvs[i]->buf->mtl_buf) {
+                [enc setFragmentBuffer:ctx->ps_srvs[i]->buf->mtl_buf offset:0 atIndex:(NSUInteger)(8 + i)];
+            }
+            if (i < 8 && ctx->vs_srvs[i] && ctx->vs_srvs[i]->buf && ctx->vs_srvs[i]->buf->mtl_buf) {
+                [enc setVertexBuffer:ctx->vs_srvs[i]->buf->mtl_buf offset:0 atIndex:(NSUInteger)(8 + i)];
+            }
             uint32_t pneed = (ptex && ptex->mip_levels > 1)
                 ? (ptex->mip_levels >= 32 ? ~0U : ((1U << ptex->mip_levels) - 1U)) : 0;
             int pmip_ok = (pneed != 0 && (ptex->populated_mips & pneed) == pneed);
@@ -2260,6 +2270,37 @@ static void rec_capture_frame(D3D11Texture2DObj *bb) {
     fflush(g_rec_fp);
 }
 
+static id<MTLRenderPipelineState> g_present_blit_pso = nil;
+static id<MTLSamplerState>        g_present_blit_smp = nil;
+
+static id<MTLRenderPipelineState> get_present_blit_pso(id<MTLDevice> dev, MTLPixelFormat dst_fmt) {
+    if (g_present_blit_pso) return g_present_blit_pso;
+    static NSString *const src =
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "struct POut { float4 pos [[position]]; float2 uv; };\n"
+         "vertex POut p_vs(uint vid [[vertex_id]]) {\n"
+         "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);\n"
+         "    POut o; o.pos = float4(p, 0.0, 1.0); o.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); return o;\n"
+         "}\n"
+         "fragment float4 p_ps(POut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+         "    return t.sample(s, in.uv);\n"
+         "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) return nil;
+    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+    d.vertexFunction = [lib newFunctionWithName:@"p_vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@"p_ps"];
+    d.colorAttachments[0].pixelFormat = dst_fmt;
+    g_present_blit_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+    sd.minFilter = MTLSamplerMinMagFilterLinear;
+    sd.magFilter = MTLSamplerMinMagFilterLinear;
+    g_present_blit_smp = [dev newSamplerStateWithDescriptor:sd];
+    return g_present_blit_pso;
+}
+
 static void sc_Present(CPU64 *c, void *ud) {
     (void)ud;
     static uint32_t g_present_frames = 0;
@@ -2319,14 +2360,31 @@ static void sc_Present(CPU64 *c, void *ud) {
                 id<MTLCommandBuffer> cb = (sc->dev && sc->dev->imm_ctx && sc->dev->imm_ctx->pending_cb)
                     ? sc->dev->imm_ctx->pending_cb : [sc->dev->mtl_queue commandBuffer];
                 if (sc->dev && sc->dev->imm_ctx) sc->dev->imm_ctx->pending_cb = nil;
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                NSUInteger w = sc->backbuffer->width < drawable.texture.width ? sc->backbuffer->width : drawable.texture.width;
-                NSUInteger h = sc->backbuffer->height < drawable.texture.height ? sc->backbuffer->height : drawable.texture.height;
-                [blit copyFromTexture:sc->backbuffer->mtl_tex sourceSlice:0 sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                            toTexture:drawable.texture destinationSlice:0 destinationLevel:0
-                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-                [blit endEncoding];
+                if (sc->backbuffer->mtl_fmt == drawable.texture.pixelFormat &&
+                    sc->backbuffer->width == drawable.texture.width &&
+                    sc->backbuffer->height == drawable.texture.height) {
+                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                    [blit copyFromTexture:sc->backbuffer->mtl_tex sourceSlice:0 sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(sc->backbuffer->width, sc->backbuffer->height, 1)
+                                toTexture:drawable.texture destinationSlice:0 destinationLevel:0
+                        destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [blit endEncoding];
+                } else {
+                    id<MTLRenderPipelineState> bpso = get_present_blit_pso(sc->dev->mtl_dev, drawable.texture.pixelFormat);
+                    if (bpso) {
+                        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rpd.colorAttachments[0].texture = drawable.texture;
+                        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:rpd];
+                        [renc setRenderPipelineState:bpso];
+                        [renc setFragmentTexture:sc->backbuffer->mtl_tex atIndex:0];
+                        [renc setFragmentSamplerState:g_present_blit_smp atIndex:0];
+                        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [renc endEncoding];
+                    }
+                }
                 [cb presentDrawable:drawable];
                 [cb commit];
             } else if (sc->dev && sc->dev->imm_ctx) {
@@ -2445,6 +2503,42 @@ static void adapter_EnumOutputs(CPU64 *c, void *ud) {
     W64(out_va, (uint64_t)(uintptr_t)o);
     c->rax = S_OK_HR;
 }
+static void sc_attach_window(DXGISwapChainObj *sc) {
+    if (!sc || !sc->dev) return;
+    uint32_t w = sc->width, h = sc->height;
+    if (sc->hwnd) win32_set_hwnd_size(sc->hwnd, (int)w, (int)h);
+    SDL_Window *win = win32_hwnd_to_sdl(sc->hwnd);
+    if (!win && !getenv("ELF64_HEADLESS")) {
+        if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_Init(SDL_INIT_VIDEO);
+        win = SDL_CreateWindow("elf64-recomp (Metal)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                               (int)w, (int)h, SDL_WINDOW_METAL | SDL_WINDOW_SHOWN);
+    }
+    if (win) {
+        sc->sdl_win = win;
+        win32_set_backbuffer_size((int)w, (int)h);
+        win32_fit_window_size(win, (int)w, (int)h);
+        if (!getenv("ELF64_HEADLESS")) {
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+            SDL_ShowWindow(win);
+            SDL_RaiseWindow(win);
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+        if (g_shared_metal_win == win && g_shared_metal_view) {
+            sc->metal_view = g_shared_metal_view;
+        } else {
+            sc->metal_view = SDL_Metal_CreateView(win);
+            g_shared_metal_win = win;
+            g_shared_metal_view = sc->metal_view;
+        }
+        if (sc->metal_view) {
+            sc->metal_layer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(sc->metal_view);
+            sc->metal_layer.device = sc->dev->mtl_dev;
+            sc->metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            sc->metal_layer.drawableSize = CGSizeMake(w, h);
+        }
+    }
+}
+
 static void factory_CreateSwapChain(CPU64 *c, void *ud) {
     (void)ud;
     D3D11DeviceObj *dev = (D3D11DeviceObj *)(uintptr_t)c->rdx;
@@ -2471,38 +2565,8 @@ static void factory_CreateSwapChain(CPU64 *c, void *ud) {
     DXGISwapChainObj *sc = (DXGISwapChainObj *)calloc(1, sizeof(DXGISwapChainObj));
     sc->base.lpVtbl = g_vt_swapchain; sc->base.kind = COM_SWAPCHAIN; sc->base.refcount = 1;
     sc->dev = dev; sc->width = w; sc->height = h; sc->hwnd = hwnd;
-    if (hwnd) win32_set_hwnd_size(hwnd, (int)w, (int)h);
     sc->backbuffer = create_tex2d_internal(dev, w, h, fmt, 0, 1, 0);
-    SDL_Window *win = win32_hwnd_to_sdl(hwnd);
-    if (!win && !getenv("ELF64_HEADLESS")) {
-        if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_Init(SDL_INIT_VIDEO);
-        win = SDL_CreateWindow("elf64-recomp (Metal)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                               (int)w, (int)h, SDL_WINDOW_METAL | SDL_WINDOW_SHOWN);
-    }
-    if (win) {
-        sc->sdl_win = win;
-        win32_set_backbuffer_size((int)w, (int)h);
-        win32_fit_window_size(win, (int)w, (int)h);
-        if (!getenv("ELF64_HEADLESS")) {
-            [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-            SDL_ShowWindow(win);
-            SDL_RaiseWindow(win);
-            [NSApp activateIgnoringOtherApps:YES];
-        }
-        if (g_shared_metal_win == win && g_shared_metal_view) {
-            sc->metal_view = g_shared_metal_view;
-        } else {
-            sc->metal_view = SDL_Metal_CreateView(win);
-            g_shared_metal_win = win;
-            g_shared_metal_view = sc->metal_view;
-        }
-        if (sc->metal_view) {
-            sc->metal_layer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(sc->metal_view);
-            sc->metal_layer.device = dev->mtl_dev;
-            sc->metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-            sc->metal_layer.drawableSize = CGSizeMake(w, h);
-        }
-    }
+    sc_attach_window(sc);
     W64(pp_sc, (uint64_t)(uintptr_t)sc);
     c->rax = S_OK_HR;
 }
@@ -2550,6 +2614,7 @@ static void factory_CreateSwapChainForHwnd(CPU64 *c, void *ud) {
     sc->base.lpVtbl = g_vt_swapchain; sc->base.kind = COM_SWAPCHAIN; sc->base.refcount = 1;
     sc->dev = dev; sc->width = w ? w : 1280; sc->height = h ? h : 720; sc->hwnd = hwnd;
     sc->backbuffer = create_tex2d_internal(dev, sc->width, sc->height, fmt, 0, 1, 0);
+    sc_attach_window(sc);
     W64(pp_sc, (uint64_t)(uintptr_t)sc);
     c->rax = S_OK_HR;
 }

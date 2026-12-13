@@ -425,6 +425,9 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         if (n_stage_in > 0) { sb_appendf(&sb, "VSIn in [[stage_in]]"); first_arg = 0; }
         if (has_vid) { sb_appendf(&sb, "%suint _vid [[vertex_id]]", first_arg ? "" : ", "); first_arg = 0; }
         if (has_iid) { sb_appendf(&sb, "%suint _iid [[instance_id]]", first_arg ? "" : ", "); first_arg = 0; }
+        for (uint32_t k = 0; k < 8; k++) {
+            if (srv_buf_mask & (1U << k)) { sb_appendf(&sb, "%sconst device uint *tb%u [[buffer(%u)]]", first_arg ? "" : ", ", k, 8 + k); first_arg = 0; }
+        }
         for (uint32_t k = 0; k < 14; k++) {
             if (cb_mask & (1U << k)) { sb_appendf(&sb, "%sconstant float4 *cb%u [[buffer(%u)]]", first_arg ? "" : ", ", k, 16 + k); first_arg = 0; }
         }
@@ -506,6 +509,9 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         int first_arg = 1;
         if (n_ps_in > 0) { sb_appendf(&sb, "PSIn in [[stage_in]]"); first_arg = 0; }
         if (has_ff) { sb_appendf(&sb, "%sbool _ff [[front_facing]]", first_arg ? "" : ", "); first_arg = 0; }
+        for (uint32_t k = 0; k < 8; k++) {
+            if (srv_buf_mask & (1U << k)) { sb_appendf(&sb, "%sconst device uint *tb%u [[buffer(%u)]]", first_arg ? "" : ", ", k, 8 + k); first_arg = 0; }
+        }
         for (uint32_t k = 0; k < 14; k++) {
             if (cb_mask & (1U << k)) { sb_appendf(&sb, "%sconstant float4 *cb%u [[buffer(%u)]]", first_arg ? "" : ", ", k, 16 + k); first_arg = 0; }
         }
