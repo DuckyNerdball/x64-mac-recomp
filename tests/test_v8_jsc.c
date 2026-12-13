@@ -407,6 +407,37 @@ int main(void) {
     assert(strstr(tr.msl_source, "as_type<float4>(in.v1)") != NULL);
     free(tr.msl_source);
 
+    /* 10b. DXBC SM5 regressions: CUSTOMDATA icb[], IADD integer-negation, RCP (129), texture_buffer + CS TGSM/SYNC (190)/_gidx (36) */
+    uint32_t cs_toks[] = {
+        0x00050050U, 0U, /* CS 5.0, len filled below */
+        (3U << 24) | 88U | (1U << 11), 0x00107000U, 0U, /* DCL_RESOURCE t0 BUFFER (dim=1), rtype=float */
+        (4U << 24) | 155U, 8U, 8U, 1U, /* DCL_THREAD_GROUP 8,8,1 */
+        (4U << 24) | 159U, 0x0011F000U, 0U, 64U, /* DCL_TGSM_RAW g0, 64 bytes */
+        (0U << 24) | 53U | (3U << 11), 6U, 0x3F800000U, 0U, 0U, 0U, /* CUSTOMDATA icb[1] */
+        (7U << 24) | 30U, 0x00100012U, 0U, 0x8010000AU, 0x00000041U, 0U, 0x0002400AU, /* iadd r0.x, -r0.x, vThreadIDInGroupFlattened.x */
+        (5U << 24) | 129U, 0x00100012U, 0U, 0x0010000AU, 0U, /* rcp r0.x, r0.x */
+        (1U << 24) | 190U | (3U << 11), /* sync_g_t */
+        (1U << 24) | 62U /* ret */
+    };
+    cs_toks[1] = (uint32_t)(sizeof(cs_toks) / 4);
+    uint8_t cs_dxbc[256];
+    memset(cs_dxbc, 0, sizeof(cs_dxbc));
+    memcpy(cs_dxbc, "DXBC", 4);
+    W32((uint64_t)(uintptr_t)cs_dxbc + 28, 1);
+    W32((uint64_t)(uintptr_t)cs_dxbc + 32, 36);
+    memcpy(cs_dxbc + 36, "SHEX", 4);
+    W32((uint64_t)(uintptr_t)cs_dxbc + 40, (uint32_t)sizeof(cs_toks));
+    memcpy(cs_dxbc + 44, cs_toks, sizeof(cs_toks));
+    assert(dxbc_to_msl(cs_dxbc, 44 + sizeof(cs_toks), &tr) == 0 && tr.msl_source != NULL && tr.is_compute == 1);
+    assert(strstr(tr.msl_source, "constant float4 _icb[1]") != NULL);
+    assert(strstr(tr.msl_source, "texture_buffer<float> t0") != NULL);
+    assert(strstr(tr.msl_source, "threadgroup uint g0[16u]") != NULL);
+    assert(strstr(tr.msl_source, "as_type<float>(-as_type<int>(") != NULL);
+    assert(strstr(tr.msl_source, "uint4(_gidx, 0u, 0u, 0u)") != NULL);
+    assert(strstr(tr.msl_source, "(1.0 / (") != NULL);
+    assert(strstr(tr.msl_source, "threadgroup_barrier") != NULL);
+    free(tr.msl_source);
+
     /* 11. Dynamic x86_64 thunk fallback, VEH + RtlCaptureContext, POSIX DNS, thread cleanup, CRC32C */
     uint8_t thunk1[32] = {
         0x48, 0x83, 0xE9, 0x10, /* sub rcx, 0x10 */

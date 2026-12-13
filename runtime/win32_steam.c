@@ -311,7 +311,7 @@ static SteamIfaceKind steam_classify_ver(const char *ver) {
 static int steam_is_csteamid_sret(SteamIfaceKind kind, size_t slot) {
     if (kind == ST_IFACE_USER && slot == 2) return 1;        /* GetSteamID */
     if (kind == ST_IFACE_APPS && slot == 17) return 1;       /* GetAppOwner */
-    if (kind == ST_IFACE_FRIENDS && (slot == 4 || slot == 12 || slot == 23 || slot == 24 || slot == 46 || slot == 56)) return 1;
+    if (kind == ST_IFACE_FRIENDS && (slot == 4 || slot == 12 || slot == 23 || slot == 46 || slot == 56)) return 1;
     if (kind == ST_IFACE_MATCHMAKING && (slot == 12 || slot == 18 || slot == 35)) return 1;
     return 0;
 }
@@ -506,7 +506,7 @@ static void steam_live_trampoline(CPU64 *c, void *ud) {
         uint64_t id = fn((uint64_t)(uintptr_t)px->real_obj,
                          steam_maybe_unwrap_arg(c->r8), steam_maybe_unwrap_arg(c->r9),
                          win64_arg_i(c, 4), win64_arg_i(c, 5), win64_arg_i(c, 6), 0, 0);
-        if (c->rdx) W64(c->rdx, id);
+        if (c->rdx && !(c->rdx >= 0x0110000000000000ULL && c->rdx < 0x0190000000000000ULL)) W64(c->rdx, id);
         c->rax = c->rdx;
         return;
     }
