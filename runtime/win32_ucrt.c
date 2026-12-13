@@ -674,15 +674,18 @@ static void w_PtInRect(CPU64 *c, void *ud) {
     c->rax = (x >= l && x < r && y >= t && y < b) ? 1 : 0;
 }
 extern void win32_get_hwnd_size(uint64_t hwnd, int *w, int *h);
+extern void win32_get_hwnd_pos(uint64_t hwnd, int *x, int *y);
 static void w_GetWindowPlacement(CPU64 *c, void *ud) {
     (void)ud;
     if (c->rdx) {
-        int w = 1280, h = 720;
+        int ox = 0, oy = 0, w = 1280, h = 720;
+        win32_get_hwnd_pos(c->rcx, &ox, &oy);
         win32_get_hwnd_size(c->rcx, &w, &h);
         memset((void *)(uintptr_t)c->rdx, 0, 44);
         W32(c->rdx + 0, 44);
         W32(c->rdx + 8, 1 /* SW_SHOWNORMAL */);
-        W32(c->rdx + 36, (uint32_t)w); W32(c->rdx + 40, (uint32_t)h);
+        W32(c->rdx + 28, (uint32_t)ox); W32(c->rdx + 32, (uint32_t)oy);
+        W32(c->rdx + 36, (uint32_t)(ox + w)); W32(c->rdx + 40, (uint32_t)(oy + h));
     }
     c->rax = 1;
 }

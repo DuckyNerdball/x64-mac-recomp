@@ -622,22 +622,44 @@ static void w_GetLastInputInfo(CPU64 *c, void *ud) {
     W32(c->rcx + 4, ms);
     c->rax = 1;
 }
+extern uint64_t win32_primary_hwnd(void);
+extern void win32_get_hwnd_pos(uint64_t hwnd, int *x, int *y);
+extern uint64_t win32_get_capture(void);
 static void w_GetMessagePos(CPU64 *c, void *ud) {
     (void)ud;
-    int x = 0, y = 0;
+    int x = 0, y = 0, ox = 0, oy = 0;
     win32_get_mouse_xy(&x, &y);
-    c->rax = ((uint64_t)(uint16_t)y << 16) | (uint16_t)x;
+    win32_get_hwnd_pos(win32_primary_hwnd(), &ox, &oy);
+    c->rax = ((uint64_t)(uint16_t)(oy + y) << 16) | (uint16_t)(ox + x);
 }
 static void w_GetCursorInfo(CPU64 *c, void *ud) {
     (void)ud;
     if (!c->rcx || R32(c->rcx) < 24) { c->rax = 0; return; }
-    int x = 0, y = 0;
+    int x = 0, y = 0, ox = 0, oy = 0;
     win32_get_mouse_xy(&x, &y);
+    win32_get_hwnd_pos(win32_primary_hwnd(), &ox, &oy);
     W32(c->rcx + 4, 1); /* CURSOR_SHOWING */
     W64(c->rcx + 8, 1); /* hCursor */
-    W32(c->rcx + 16, (uint32_t)x);
-    W32(c->rcx + 20, (uint32_t)y);
+    W32(c->rcx + 16, (uint32_t)(ox + x));
+    W32(c->rcx + 20, (uint32_t)(oy + y));
     c->rax = 1;
+}
+static void w_GetCapture(CPU64 *c, void *ud) { (void)ud; c->rax = win32_get_capture(); }
+static void w_MapWindowPoints(CPU64 *c, void *ud) {
+    (void)ud;
+    int fx = 0, fy = 0, tx = 0, ty = 0;
+    if (c->rcx) win32_get_hwnd_pos(c->rcx, &fx, &fy);
+    if (c->rdx) win32_get_hwnd_pos(c->rdx, &tx, &ty);
+    int dx = fx - tx, dy = fy - ty;
+    uint32_t n = (uint32_t)c->r9;
+    if (c->r8) {
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t p = c->r8 + (uint64_t)i * 8;
+            W32(p, (uint32_t)((int32_t)R32(p) + dx));
+            W32(p + 4, (uint32_t)((int32_t)R32(p + 4) + dy));
+        }
+    }
+    c->rax = ((uint64_t)(uint16_t)dy << 16) | (uint16_t)dx;
 }
 static void w_GetKeyboardLayoutNameW(CPU64 *c, void *ud) {
     (void)ud;
@@ -2075,10 +2097,10 @@ void rt_register_win32_compat(void) {
     REG("EndDeferWindowPos", w_c_ret1); REG("GetClassNameW", w_GetClassNameW);
     REG("MsgWaitForMultipleObjectsEx", w_MsgWaitForMultipleObjectsEx);
     REG("ChangeWindowMessageFilterEx", w_c_ret1); REG("DefRawInputProc", w_c_ret0);
-    REG("GetRawInputDeviceInfoW", w_c_ret0); REG("MapWindowPoints", w_c_ret0);
+    REG("GetRawInputDeviceInfoW", w_c_ret0); REG("MapWindowPoints", w_MapWindowPoints);
     REG("SendMessageTimeoutW", w_c_ret0); REG("SetClassLongPtrW", w_c_ret0);
     REG("GetClassInfoExW", w_c_ret0); REG("SetKeyboardState", w_c_ret1);
-    REG("GetQueueStatus", w_c_ret0); REG("GetCapture", w_c_ret0);
+    REG("GetQueueStatus", w_c_ret0); REG("GetCapture", w_GetCapture);
     REG("GetWindow", w_c_ret0); REG("GetWindowDC", w_c_ret1); REG("GetWindowRgn", w_c_ret0);
     REG("IsChild", w_c_ret0); REG("EnableWindow", w_c_ret1); REG("SetParent", w_c_ret0);
     REG("FindWindowW", w_c_ret0); REG("FindWindowExW", w_c_ret0); REG("EnumThreadWindows", w_c_ret1);
@@ -2107,9 +2129,9 @@ void rt_register_win32_compat(void) {
     REG("GetWorldTransform", w_GetWorldTransform); REG("SetWorldTransform", w_c_ret1);
     REG("ModifyWorldTransform", w_c_ret1); REG("GetClipBox", w_GetClipBox);
     REG("GetClipRgn", w_c_ret0); REG("SelectClipRgn", w_c_ret1); REG("IntersectClipRect", w_c_ret1);
-    REG("SelectClipPath", w_c_ret1); REG("CreateRectRgnIndirect", w_c_ret1);
-    REG("EqualRgn", w_c_ret0); REG("GetRgnBox", w_c_ret0); REG("GetRegionData", w_c_ret0);
-    REG("PtInRegion", w_c_ret0); REG("GetObjectW", w_c_ret0); REG("GetObjectType", w_c_ret0);
+    REG("SelectClipPath", w_c_ret1);
+    REG("EqualRgn", w_c_ret0); REG("GetRegionData", w_c_ret0);
+    REG("GetObjectW", w_c_ret0); REG("GetObjectType", w_c_ret0);
     REG("GetCurrentObject", w_c_ret1); REG("SaveDC", w_c_ret1); REG("RestoreDC", w_c_ret1);
     REG("CancelDC", w_c_ret1); REG("GdiFlush", w_c_ret1); REG("GdiComment", w_c_ret1);
     REG("GdiAlphaBlend", w_c_ret1); REG("AlphaBlend", w_c_ret1);
@@ -2550,7 +2572,6 @@ void rt_register_win32_compat(void) {
     REG("IIDFromString", w_IIDFromString);
     REG("CreateFX", w_c_ret_enotimpl);
     REG("IdnToAscii", w_IdnToAscii);
-    REG("CreateRoundRectRgn", w_c_ret1);
     REG("TextOutW", w_c_ret1);
     REG("ImmCreateContext", w_c_ret1);
     REG("ImmDestroyContext", w_c_ret1);

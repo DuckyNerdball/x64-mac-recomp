@@ -1250,6 +1250,7 @@ extern void win32_desktop_size(int *w, int *h);
 extern void win32_fit_window_size(SDL_Window *win, int req_w, int req_h);
 extern void win32_post_size(uint64_t hwnd, int w, int h);
 extern void win32_send_size_sync(CPU64 *c, uint64_t hwnd, int w, int h);
+extern void win32_send_move_sync(CPU64 *c, uint64_t hwnd, int x, int y);
 extern void win32_set_raw_mouse_registered(int reg);
 
 static void w_GetSystemMetrics(CPU64 *c, void *ud) {
@@ -1505,11 +1506,45 @@ static void w_SetWindowLongPtr(CPU64 *c, void *ud) {
 extern void win32_get_backbuffer_size(int *w, int *h);
 extern void win32_set_hwnd_size(uint64_t hwnd, int w, int h);
 extern void win32_get_hwnd_size(uint64_t hwnd, int *w, int *h);
+extern void win32_set_hwnd_pos(uint64_t hwnd, int x, int y);
+extern void win32_get_hwnd_pos(uint64_t hwnd, int *x, int *y);
+extern uint64_t win32_set_capture(uint64_t hwnd);
+extern void win32_release_capture(void);
 static void w_GetWindowRect(CPU64 *c, void *ud) {
     (void)ud;
-    int w = 1280, h = 720;
+    int ox = 0, oy = 0, w = 1280, h = 720;
+    win32_get_hwnd_pos(c->rcx, &ox, &oy);
     win32_get_hwnd_size(c->rcx, &w, &h);
-    if (c->rdx) { W32(c->rdx, 0); W32(c->rdx + 4, 0); W32(c->rdx + 8, (uint32_t)w); W32(c->rdx + 12, (uint32_t)h); }
+    if (c->rdx) {
+        W32(c->rdx, (uint32_t)ox);
+        W32(c->rdx + 4, (uint32_t)oy);
+        W32(c->rdx + 8, (uint32_t)(ox + w));
+        W32(c->rdx + 12, (uint32_t)(oy + h));
+    }
+    c->rax = 1;
+}
+static void w_ClientToScreen(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) {
+        int ox = 0, oy = 0;
+        win32_get_hwnd_pos(c->rcx, &ox, &oy);
+        int32_t x = (int32_t)R32(c->rdx) + ox;
+        int32_t y = (int32_t)R32(c->rdx + 4) + oy;
+        W32(c->rdx, (uint32_t)x);
+        W32(c->rdx + 4, (uint32_t)y);
+    }
+    c->rax = 1;
+}
+static void w_ScreenToClient(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) {
+        int ox = 0, oy = 0;
+        win32_get_hwnd_pos(c->rcx, &ox, &oy);
+        int32_t x = (int32_t)R32(c->rdx) - ox;
+        int32_t y = (int32_t)R32(c->rdx + 4) - oy;
+        W32(c->rdx, (uint32_t)x);
+        W32(c->rdx + 4, (uint32_t)y);
+    }
     c->rax = 1;
 }
 static void w_GetDC(CPU64 *c, void *ud) {
@@ -1527,13 +1562,21 @@ static void w_SetWindowPos(CPU64 *c, void *ud) {
     if (getenv("ELF64_IO_LOG"))
         fprintf(stderr, "[io] SetWindowPos hwnd=0x%llx (%d,%d) %dx%d flags=0x%x\n",
                 (unsigned long long)c->rcx, x, y, cx, cy, flags);
+    int moved = 0;
+    if (!(flags & 0x0002U /* SWP_NOMOVE */) && x >= -4096 && x <= 8192 && y >= -4096 && y <= 8192) {
+        win32_set_hwnd_pos(c->rcx, x, y);
+        moved = 1;
+    }
+    int resized = 0;
     if (win && !(flags & 0x0001U /* SWP_NOSIZE */) && cx > 64 && cy > 64 && cx <= 8192 && cy <= 8192) {
         win32_set_hwnd_size(c->rcx, cx, cy);
         win32_fit_window_size(win, cx, cy);
         int aw = cx, ah = cy;
         win32_get_hwnd_size(c->rcx, &aw, &ah);
         win32_send_size_sync(c, c->rcx, aw, ah);
+        resized = 1;
     }
+    if (moved && !resized) win32_send_move_sync(c, c->rcx, x, y);
     if (win && !getenv("ELF64_HEADLESS")) {
         if (flags & 0x0040U /* SWP_SHOWWINDOW */) { SDL_ShowWindow(win); SDL_RaiseWindow(win); }
         else if (flags & 0x0080U /* SWP_HIDEWINDOW */) { SDL_HideWindow(win); }
@@ -1549,6 +1592,8 @@ static void w_MoveWindow(CPU64 *c, void *ud) {
     SDL_Window *win = win32_hwnd_to_sdl(c->rcx);
     if (getenv("ELF64_IO_LOG"))
         fprintf(stderr, "[io] MoveWindow hwnd=0x%llx (%d,%d) %dx%d\n", (unsigned long long)c->rcx, x, y, w, h);
+    if (x >= -4096 && x <= 8192 && y >= -4096 && y <= 8192)
+        win32_set_hwnd_pos(c->rcx, x, y);
     if (win && w > 64 && h > 64 && w <= 8192 && h <= 8192) {
         win32_set_hwnd_size(c->rcx, w, h);
         win32_fit_window_size(win, w, h);
@@ -1677,9 +1722,10 @@ static void w_RegisterWindowMessageA(CPU64 *c, void *ud) {
 }
 static void w_GetCursorPos(CPU64 *c, void *ud) {
     (void)ud;
-    int x = 640, y = 360;
+    int x = 640, y = 360, ox = 0, oy = 0;
     win32_get_mouse_xy(&x, &y);
-    if (c->rcx) { W32(c->rcx, (uint32_t)x); W32(c->rcx + 4, (uint32_t)y); }
+    win32_get_hwnd_pos(win32_primary_hwnd(), &ox, &oy);
+    if (c->rcx) { W32(c->rcx, (uint32_t)(ox + x)); W32(c->rcx + 4, (uint32_t)(oy + y)); }
     c->rax = 1;
 }
 extern uint64_t win32_primary_hwnd(void);
@@ -1690,12 +1736,16 @@ extern uint32_t win32_get_raw_input_data(uint64_t hraw, uint32_t cmd, uint64_t p
 
 static void w_SetCursorPos(CPU64 *c, void *ud) {
     (void)ud;
+    int ox = 0, oy = 0;
+    win32_get_hwnd_pos(win32_primary_hwnd(), &ox, &oy);
+    int cx = (int)c->rcx - ox, cy = (int)c->rdx - oy;
     if (getenv("ELF64_IO_LOG"))
-        fprintf(stderr, "[io] SetCursorPos(%d,%d) rel=%d\n", (int)c->rcx, (int)c->rdx, (int)SDL_GetRelativeMouseMode());
-    win32_set_mouse_xy((int)c->rcx, (int)c->rdx);
+        fprintf(stderr, "[io] SetCursorPos(%d,%d) client=(%d,%d) rel=%d\n",
+                (int)c->rcx, (int)c->rdx, cx, cy, (int)SDL_GetRelativeMouseMode());
+    win32_set_mouse_xy(cx, cy);
     if (!SDL_GetRelativeMouseMode() && !getenv("ELF64_HEADLESS")) {
         SDL_Window *w = win32_hwnd_to_sdl(win32_primary_hwnd());
-        if (w) SDL_WarpMouseInWindow(w, (int)c->rcx, (int)c->rdx);
+        if (w) SDL_WarpMouseInWindow(w, cx, cy);
     }
     c->rax = 1;
 }
@@ -1745,12 +1795,13 @@ static void w_SetCapture(CPU64 *c, void *ud) {
     (void)ud;
     if (getenv("ELF64_IO_LOG"))
         fprintf(stderr, "[io] SetCapture(0x%llx)\n", (unsigned long long)c->rcx);
-    c->rax = c->rcx;
+    c->rax = win32_set_capture(c->rcx);
 }
 static void w_ReleaseCapture(CPU64 *c, void *ud) {
     (void)ud;
     if (getenv("ELF64_IO_LOG"))
         fprintf(stderr, "[io] ReleaseCapture()\n");
+    win32_release_capture();
     c->rax = 1;
 }
 static void w_GetKeyState(CPU64 *c, void *ud) {
@@ -1905,10 +1956,17 @@ static void w_GetKeyboardState(CPU64 *c, void *ud) {
 static void w_GetWindowInfo(CPU64 *c, void *ud) {
     (void)ud;
     if (c->rdx) {
+        int ox = 0, oy = 0, w = 1280, h = 720;
+        win32_get_hwnd_pos(c->rcx, &ox, &oy);
+        win32_get_hwnd_size(c->rcx, &w, &h);
         memset((void *)(uintptr_t)c->rdx, 0, 60);
         W32(c->rdx + 0, 60);
-        W32(c->rdx + 12, 1280); W32(c->rdx + 16, 720);
-        W32(c->rdx + 28, 1280); W32(c->rdx + 32, 720);
+        W32(c->rdx + 4, (uint32_t)ox);       W32(c->rdx + 8, (uint32_t)oy);
+        W32(c->rdx + 12, (uint32_t)(ox + w)); W32(c->rdx + 16, (uint32_t)(oy + h));
+        W32(c->rdx + 20, (uint32_t)ox);       W32(c->rdx + 24, (uint32_t)oy);
+        W32(c->rdx + 28, (uint32_t)(ox + w)); W32(c->rdx + 32, (uint32_t)(oy + h));
+        W32(c->rdx + 36, win32_get_hwnd_style(c->rcx));
+        W32(c->rdx + 44, 1 /* WS_ACTIVECAPTION */);
     }
     c->rax = 1;
 }
@@ -2897,7 +2955,7 @@ void rt_register_win32_extra(void) {
     REG("GetDeviceCaps", w_GetDeviceCaps); REG("GetWindowThreadProcessId", w_GetWindowThreadProcessId);
     REG("AdjustWindowRect", w_ret_1); REG("AdjustWindowRectEx", w_ret_1);
     REG("ChangeDisplaySettingsA", w_ret_0); REG("ChangeDisplaySettingsExA", w_ret_0);
-    REG("ClientToScreen", w_ret_1); REG("ScreenToClient", w_ret_1);
+    REG("ClientToScreen", w_ClientToScreen); REG("ScreenToClient", w_ScreenToClient);
     REG("BeginPaint", w_ret_1); REG("EndPaint", w_ret_1); REG("GetDC", w_GetDC); REG("ReleaseDC", w_ret_1);
     REG("InvalidateRect", w_ret_1); REG("IsIconic", w_ret_0); REG("IsWindowVisible", w_ret_1);
     REG("MoveWindow", w_MoveWindow); REG("SetWindowPos", w_SetWindowPos); REG("SetWindowTextA", w_SetWindowTextA);
@@ -2931,7 +2989,7 @@ void rt_register_win32_extra(void) {
     REG("GetCursorPos", w_GetCursorPos); REG("SetCursorPos", w_SetCursorPos);
     REG("GetFocus", w_GetForegroundWindow); REG("SetFocus", w_GetForegroundWindow);
     REG("GetForegroundWindow", w_GetForegroundWindow); REG("SetActiveWindow", w_GetForegroundWindow);
-    REG("GetParent", w_ret_0); REG("WindowFromPoint", w_GetForegroundWindow);
+    REG("GetParent", w_ret_0); REG("WindowFromPoint", w_GetForegroundWindow); REG("GetTopWindow", w_GetForegroundWindow);
     REG("IsWindowEnabled", w_ret_1); REG("ValidateRect", w_ret_1); REG("FlashWindow", w_ret_1);
     REG("SetWindowTextW", w_SetWindowTextW); REG("SetCapture", w_SetCapture); REG("SetCursor", w_SetCursor);
     REG("GetMessageA", w_ret_0); REG("GetGUIThreadInfo", w_ret_0);

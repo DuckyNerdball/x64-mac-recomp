@@ -1165,6 +1165,65 @@ int main(void) {
         }
     }
 
+    /* 12) Win32 GDI HRGN hit-testing, window screen coordinates, and mouse capture (UE4 Slate UI) */
+    {
+        call_shim("CreateRectRgn", 0, 0, 1280, 720, 0);
+        uint64_t rgn = g_cpu.rax;
+        assert(rgn != 0);
+        call_shim("PtInRegion", rgn, 620, 30, 0, 0);
+        assert(g_cpu.rax == 1);
+        call_shim("PtInRegion", rgn, 1280, 30, 0, 0);
+        assert(g_cpu.rax == 0);
+        call_shim("PtInRegion", rgn, -1, 30, 0, 0);
+        assert(g_cpu.rax == 0);
+        int32_t box[4] = {0};
+        call_shim("GetRgnBox", rgn, (uint64_t)(uintptr_t)box, 0, 0, 0);
+        assert(g_cpu.rax == 2 && box[0] == 0 && box[1] == 0 && box[2] == 1280 && box[3] == 720);
+        int32_t qr[4] = { 100, 100, 200, 200 };
+        call_shim("RectInRegion", rgn, (uint64_t)(uintptr_t)qr, 0, 0, 0);
+        assert(g_cpu.rax == 1);
+        call_shim("SetRectRgn", rgn, 10, 20, 30, 40);
+        call_shim("PtInRegion", rgn, 25, 35, 0, 0);
+        assert(g_cpu.rax == 1);
+        call_shim("PtInRegion", rgn, 5, 35, 0, 0);
+        assert(g_cpu.rax == 0);
+        call_shim("DeleteObject", rgn, 0, 0, 0, 0);
+        call_shim("PtInRegion", rgn, 25, 35, 0, 0);
+        assert(g_cpu.rax == 0);
+
+        /* Screen-coordinate consistency and capture state */
+        setenv("ELF64_HEADLESS", "1", 1);
+        call_shim("CreateWindowExA", 0, (uint64_t)(uintptr_t)"TestCls", (uint64_t)(uintptr_t)"Test", 0, 260);
+        uint64_t hw = g_cpu.rax;
+        assert(hw >= 0x1000ULL);
+        extern void win32_set_hwnd_pos(uint64_t hwnd, int x, int y);
+        extern void win32_set_hwnd_size(uint64_t hwnd, int w, int h);
+        extern void win32_set_mouse_xy(int x, int y);
+        win32_set_hwnd_pos(hw, 260, 224);
+        win32_set_hwnd_size(hw, 1280, 720);
+        int32_t wr[4] = {0};
+        call_shim("GetWindowRect", hw, (uint64_t)(uintptr_t)wr, 0, 0, 0);
+        assert(wr[0] == 260 && wr[1] == 224 && wr[2] == 1540 && wr[3] == 944);
+        uint8_t wi[60] = {0};
+        call_shim("GetWindowInfo", hw, (uint64_t)(uintptr_t)wi, 0, 0, 0);
+        assert(R32((uint64_t)(uintptr_t)wi + 20) == 260 && R32((uint64_t)(uintptr_t)wi + 24) == 224);
+        assert(R32((uint64_t)(uintptr_t)wi + 28) == 1540 && R32((uint64_t)(uintptr_t)wi + 32) == 944);
+        int32_t pt[2] = { 620, 30 };
+        call_shim("ClientToScreen", hw, (uint64_t)(uintptr_t)pt, 0, 0, 0);
+        assert(pt[0] == 880 && pt[1] == 254);
+        call_shim("ScreenToClient", hw, (uint64_t)(uintptr_t)pt, 0, 0, 0);
+        assert(pt[0] == 620 && pt[1] == 30);
+        win32_set_mouse_xy(620, 30);
+        call_shim("GetCursorPos", (uint64_t)(uintptr_t)pt, 0, 0, 0, 0);
+        assert(pt[0] == 880 && pt[1] == 254);
+        call_shim("SetCapture", hw, 0, 0, 0, 0);
+        call_shim("GetCapture", 0, 0, 0, 0, 0);
+        assert(g_cpu.rax == hw);
+        call_shim("ReleaseCapture", 0, 0, 0, 0, 0);
+        call_shim("GetCapture", 0, 0, 0, 0, 0);
+        assert(g_cpu.rax == 0);
+    }
+
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat+eos=ok)\n");
     return 0;
 }

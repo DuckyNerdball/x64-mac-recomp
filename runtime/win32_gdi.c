@@ -381,6 +381,92 @@ static void w_CreateDIBSection(CPU64 *c, void *ud) {
     pthread_mutex_unlock(&g_gdi_mu);
     c->rax = 0x50FFFULL;
 }
+#define GDI_MAX_RGNS 256
+typedef struct { int used; int32_t l, t, r, b; } GdiRgn;
+static GdiRgn g_gdi_rgns[GDI_MAX_RGNS];
+
+static uint64_t gdi_rgn_alloc(int32_t l, int32_t t, int32_t r, int32_t b) {
+    if (l > r) { int32_t tmp = l; l = r; r = tmp; }
+    if (t > b) { int32_t tmp = t; t = b; b = tmp; }
+    pthread_mutex_lock(&g_gdi_mu);
+    for (int i = 0; i < GDI_MAX_RGNS; i++) {
+        if (!g_gdi_rgns[i].used) {
+            g_gdi_rgns[i] = (GdiRgn){ 1, l, t, r, b };
+            pthread_mutex_unlock(&g_gdi_mu);
+            return 0x54000ULL + (uint64_t)i;
+        }
+    }
+    pthread_mutex_unlock(&g_gdi_mu);
+    return 0;
+}
+static void w_CreateRectRgn(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = gdi_rgn_alloc((int32_t)c->rcx, (int32_t)c->rdx, (int32_t)c->r8, (int32_t)c->r9);
+}
+static void w_CreateRectRgnIndirect(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0; return; }
+    c->rax = gdi_rgn_alloc((int32_t)R32(c->rcx), (int32_t)R32(c->rcx + 4),
+                           (int32_t)R32(c->rcx + 8), (int32_t)R32(c->rcx + 12));
+}
+static void w_SetRectRgn(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx >= 0x54000ULL && c->rcx < 0x54000ULL + GDI_MAX_RGNS) {
+        int32_t l = (int32_t)c->rdx, t = (int32_t)c->r8;
+        int32_t r = (int32_t)c->r9, b = (int32_t)win64_arg_i(c, 4);
+        if (l > r) { int32_t tmp = l; l = r; r = tmp; }
+        if (t > b) { int32_t tmp = t; t = b; b = tmp; }
+        pthread_mutex_lock(&g_gdi_mu);
+        g_gdi_rgns[c->rcx - 0x54000ULL] = (GdiRgn){ 1, l, t, r, b };
+        pthread_mutex_unlock(&g_gdi_mu);
+        c->rax = 1;
+        return;
+    }
+    c->rax = 0;
+}
+static void w_PtInRegion(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx >= 0x54000ULL && c->rcx < 0x54000ULL + GDI_MAX_RGNS) {
+        int32_t x = (int32_t)c->rdx, y = (int32_t)c->r8;
+        pthread_mutex_lock(&g_gdi_mu);
+        GdiRgn r = g_gdi_rgns[c->rcx - 0x54000ULL];
+        pthread_mutex_unlock(&g_gdi_mu);
+        c->rax = (r.used && x >= r.l && x < r.r && y >= r.t && y < r.b) ? 1 : 0;
+        return;
+    }
+    c->rax = 0;
+}
+static void w_RectInRegion(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx >= 0x54000ULL && c->rcx < 0x54000ULL + GDI_MAX_RGNS && c->rdx) {
+        int32_t ql = (int32_t)R32(c->rdx), qt = (int32_t)R32(c->rdx + 4);
+        int32_t qr = (int32_t)R32(c->rdx + 8), qb = (int32_t)R32(c->rdx + 12);
+        pthread_mutex_lock(&g_gdi_mu);
+        GdiRgn r = g_gdi_rgns[c->rcx - 0x54000ULL];
+        pthread_mutex_unlock(&g_gdi_mu);
+        c->rax = (r.used && ql < r.r && qr > r.l && qt < r.b && qb > r.t) ? 1 : 0;
+        return;
+    }
+    c->rax = 0;
+}
+static void w_GetRgnBox(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx >= 0x54000ULL && c->rcx < 0x54000ULL + GDI_MAX_RGNS) {
+        pthread_mutex_lock(&g_gdi_mu);
+        GdiRgn r = g_gdi_rgns[c->rcx - 0x54000ULL];
+        pthread_mutex_unlock(&g_gdi_mu);
+        if (r.used) {
+            if (c->rdx) {
+                W32(c->rdx, (uint32_t)r.l); W32(c->rdx + 4, (uint32_t)r.t);
+                W32(c->rdx + 8, (uint32_t)r.r); W32(c->rdx + 12, (uint32_t)r.b);
+            }
+            c->rax = (r.l < r.r && r.t < r.b) ? 2 /* SIMPLEREGION */ : 1 /* NULLREGION */;
+            return;
+        }
+    }
+    c->rax = 0;
+}
+
 static void w_DeleteObject(CPU64 *c, void *ud) {
     (void)ud;
     pthread_mutex_lock(&g_gdi_mu);
@@ -392,6 +478,8 @@ static void w_DeleteObject(CPU64 *c, void *ud) {
         size_t idx = (size_t)(c->rcx - 0x52000ULL);
         if (g_gdi_fonts[idx].ct) CFRelease(g_gdi_fonts[idx].ct);
         memset(&g_gdi_fonts[idx], 0, sizeof(g_gdi_fonts[idx]));
+    } else if (c->rcx >= 0x54000ULL && c->rcx < 0x54000ULL + GDI_MAX_RGNS) {
+        memset(&g_gdi_rgns[c->rcx - 0x54000ULL], 0, sizeof(GdiRgn));
     }
     pthread_mutex_unlock(&g_gdi_mu);
     c->rax = 1;
@@ -726,7 +814,10 @@ void rt_register_win32_gdi(void) {
     REG("CreateCompatibleDC", w_CreateCompatibleDC); REG("DeleteDC", w_DeleteDC);
     REG("CreateBitmap", w_gdi_ret1); REG("CreateCompatibleBitmap", w_gdi_ret1);
     REG("CreateFontA", w_CreateFontA); REG("CreatePen", w_gdi_ret1);
-    REG("CreateRectRgn", w_gdi_ret1); REG("CreateSolidBrush", w_gdi_ret1);
+    REG("CreateRectRgn", w_CreateRectRgn); REG("CreateRectRgnIndirect", w_CreateRectRgnIndirect);
+    REG("CreateRoundRectRgn", w_CreateRectRgn); REG("PtInRegion", w_PtInRegion);
+    REG("RectInRegion", w_RectInRegion); REG("GetRgnBox", w_GetRgnBox);
+    REG("CreateSolidBrush", w_gdi_ret1);
     REG("SelectObject", w_SelectObject);
     REG("AddFontResourceA", w_AddFontResourceA); REG("AddFontMemResourceEx", w_AddFontMemResourceEx);
     REG("RemoveFontMemResourceEx", w_gdi_ret1); REG("RemoveFontResourceA", w_gdi_ret1);
@@ -735,7 +826,7 @@ void rt_register_win32_gdi(void) {
     REG("ExtTextOutA", w_ExtTextOutA); REG("ExtTextOutW", w_ExtTextOutW);
     REG("GetBkColor", w_GetBkColor); REG("SetBkColor", w_SetBkColor); REG("SetBkMode", w_SetBkMode);
     REG("GetTextColor", w_GetTextColor); REG("SetTextColor", w_SetTextColor); REG("SetTextAlign", w_SetTextAlign);
-    REG("SetMapMode", w_gdi_ret1); REG("SetRectRgn", w_gdi_ret1); REG("SetViewportOrgEx", w_gdi_ret1);
+    REG("SetMapMode", w_gdi_ret1); REG("SetRectRgn", w_SetRectRgn); REG("SetViewportOrgEx", w_gdi_ret1);
     REG("MoveToEx", w_MoveToEx); REG("Polygon", w_gdi_ret1); REG("Polyline", w_gdi_ret1);
     #undef REG
 }
