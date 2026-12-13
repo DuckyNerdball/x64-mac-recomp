@@ -6,6 +6,7 @@ Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple
 
 - [Overview](#overview)
 - [Demos](#demos)
+  - [Unreal Engine 4/5](#unreal-engine-45)
   - [Team Fortress 2](#team-fortress-2)
   - [Portal: Revolution](#portal-revolution)
   - [Godot Games (Any Windows .exe)](#godot-games-any-windows-exe)
@@ -31,6 +32,14 @@ Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple
 - **Native Capstone Binary Lifter and Broad ISA Coverage**: Decodes x86 and x86-64 directly from raw section bytes through a compiled Capstone C bridge (`tools/x86dec.c`, 3.9x faster disassembly than `objdump` with automatic `objdump` fallback), with leaf-function GPR local register promotion (`ARM64 x0..x15`), statically linked MSVC `_setjmp`/`longjmp` lifting, parallel C shard emission, general-purpose 8/16/32/64-bit ops, atomics, string ops, x87 FPU, MMX, SSE/SSE2/SSE3/SSSE3/SSE4.1/SSE4.2, AVX/AVX2, FMA3, F16C, AES-NI, SHA-NI, PCLMULQDQ, BMI1/BMI2, ADX, and FSGSBASE.
 
 ## Demos
+
+### Unreal Engine 4/5
+
+*MacBook Pro M4 Pro, native ARM64 Direct3D 11 SM5 graphics and compute on Apple Metal (shown: One-armed cook)*
+
+![One-armed cook (Unreal Engine 4 Windows .exe) 3D character, lighting, and interactive Slate/UMG inventory running natively on Apple Silicon Metal](docs/ue4_oac_demo.jpg)
+
+<sub>Statically recompiles the official Windows 64-bit **One-armed cook** Unreal Engine 4 build (`OAC-Win64-Shipping.exe`, 78 MB, plus 13 ThirdParty DLLs including PhysX3, APEX, NvCloth, Ogg, Vorbis, and TBB) directly to native ARM64 macOS. Runs UE4's full D3D11 SM5 deferred renderer on Apple Metal (GBuffer MRTs, typed `texture_buffer` skeletal bone skinning, `GPUScene` compute shaders, TemporalAA compute with threadgroup shared memory, 3D `32x32x32` ACES filmic tonemapping LUTs, and RGB10A2/RGBA8 swapchain presentation), interactive Slate/UMG UI via Win32 GDI HRGN hit-testing and screen-space input, and live native macOS Steamworks (`libsteam_api.dylib`) matchmaking and P2P networking. Also includes UE4/UE5 project layout staging and a dynamic native ARM64 Epic Online Services (EOS) and Anti-Cheat bridge (`runtime/win32_eos.c`).</sub>
 
 ### Team Fortress 2
 
@@ -66,7 +75,6 @@ Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple
 
 - **Portal 2** (`portal2.exe` and 26 Windows PE32 DLLs): Renders the live 1280x720 loading screen, 3D animated flipping panels, and overgrown GLaDOS chamber main menu with full CoreText VGUI2 menu text on Apple Metal at `120+` FPS (`28,000+` Metal draw calls, SM2/SM3 vertex and pixel shaders compiled to MSL with zero crashes).
 - **Portal 1** (`hl2.exe` and 28 Windows PE32 DLLs): Launches directly with standard CLI arguments (`-game portal`), passes full engine, `client.dll`, and `ServerBrowser.dll` initialization, and renders live 1280x720 Relaxation Vault Metal frames with zero crashes.
-- **Unreal Engine 4 (One-armed cook)**: Statically recompiles `OAC-Win64-Shipping.exe` (78 MB) and 13 Engine ThirdParty DLLs (PhysX3, APEX, NvCloth, Ogg, Vorbis, TBB) into native ARM64 Mach-O, mounts `OAC-WindowsNoEditor.pak`, connects live native macOS Steamworks (`steamclient.dylib`), creates D3D11 1D/2D/3D Metal textures and shaders, and renders 300+ live animated 1280x720 Slate/UMG frames cleanly on Apple Metal with zero crashes.
 - *Current limitation*: DRM-encrypted binaries (such as SteamStub `.bind`, Denuvo, or kernel anti-cheat) are flagged upfront by the static pre-flight scanner and are not unpacked or bypassed.
 
 ## Requirements
@@ -196,4 +204,4 @@ CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=unde
 - **Clean-room interoperability tool**: `x64-mac-recomp` is an independent, MIT-licensed static recompiler and runtime bridge. It contains **no copyrighted game assets, binaries, source code, shaders, or proprietary SDK files** from Valve Corporation, Second Face Software, Mike Klubnika, Microsoft, or any third party.
 - **Legally owned copies only**: End users must supply their own legally obtained copy of any game they recompile. The Steamworks bridge delegates authentication and initialization (`SteamAPI_InitSafe`) to the user's locally installed native macOS Steam client and does not bypass DRM or ownership checks.
 - **Third-party licenses**: The generated Vulkan bridge (`tools/gen_vulkan64.py`) parses Khronos `vk.xml` (Apache-2.0) at build time. When packaging a local `.app` or `.dmg` with `tools/package_macos_app.py`, third-party libraries (SDL2/SDL3 under zlib, Cairo/Pango/GLib/FriBidi under LGPL-2.1, FreeType under FTL/GPL-2.0, and HarfBuzz/Pixman/Fontconfig/libpng under MIT/BSD/zlib) are dynamically linked as separate `.dylib` files inside `Contents/Frameworks/`. Do not redistribute bundles containing third-party copyrighted game files.
-- **Trademarks**: *Team Fortress 2*, *Portal*, *Portal 2*, *Steam*, and *Source* are trademarks of Valve Corporation. *Portal: Revolution* and *Strata Source* are trademarks of their respective owners (Second Face Software / Strata Source team). *Buckshot Roulette* is a trademark of Mike Klubnika / CRITICAL REFLEX. *DirectX* and *Windows* are trademarks of Microsoft Corporation. *macOS*, *Apple Silicon*, and *Metal* are trademarks of Apple Inc. This project is unofficial and not affiliated with or endorsed by any of these entities.
+- **Trademarks**: *Team Fortress 2*, *Portal*, *Portal 2*, *Steam*, and *Source* are trademarks of Valve Corporation. *Portal: Revolution* and *Strata Source* are trademarks of their respective owners (Second Face Software / Strata Source team). *Unreal Engine* is a trademark of Epic Games, Inc. *One-armed cook* is a trademark of Duhndal. *Buckshot Roulette* is a trademark of Mike Klubnika / CRITICAL REFLEX. *DirectX* and *Windows* are trademarks of Microsoft Corporation. *macOS*, *Apple Silicon*, and *Metal* are trademarks of Apple Inc. This project is unofficial and not affiliated with or endorsed by any of these entities.
