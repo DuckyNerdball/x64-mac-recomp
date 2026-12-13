@@ -375,6 +375,12 @@ static MTLPixelFormat dxgi_to_mtl_pixel(uint32_t fmt) {
     }
 }
 
+static int mtl_is_depth_fmt(MTLPixelFormat mf) {
+    return mf == MTLPixelFormatDepth16Unorm ||
+           mf == MTLPixelFormatDepth32Float ||
+           mf == MTLPixelFormatDepth32Float_Stencil8;
+}
+
 static uint32_t mtl_min_row_pitch(MTLPixelFormat mf, uint32_t w) {
     if (w == 0) w = 1;
     switch (mf) {
@@ -834,7 +840,15 @@ static void dev_CreateTexture2D(CPU64 *c, void *ud) {
     uint32_t fmt = R32(desc_va + 16);
     uint32_t samples = R32(desc_va + 20);
     uint32_t usage = R32(desc_va + 28);
+    uint32_t bind = R32(desc_va + 32);
     uint32_t misc = R32(desc_va + 40);
+    /* Typeless depth-stencil textures (e.g. UE4 R16_TYPELESS shadow maps) must use Metal depth formats. */
+    if (bind & 0x40U /* D3D11_BIND_DEPTH_STENCIL */) {
+        if (fmt == 53) fmt = 55; /* R16_TYPELESS -> D16_UNORM */
+        else if (fmt == 39) fmt = 40; /* R32_TYPELESS -> D32_FLOAT */
+        else if (fmt == 44) fmt = 45; /* R24G8_TYPELESS -> D24_UNORM_S8_UINT */
+        else if (fmt == 19) fmt = 20; /* R32G8X24_TYPELESS -> D32_FLOAT_S8X24_UINT */
+    }
     if (getenv("ELF64_D3D11_TRACE") && (arr > 1 || samples > 1 || (misc & 4))) {
         static int cnt = 0;
         if (cnt++ < 25) fprintf(stderr, "[d3d11] CreateTexture2D %ux%u fmt=%u arr=%u samples=%u misc=0x%x\n", w, h, fmt, arr, samples, misc);
@@ -1451,7 +1465,8 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             }
         }
     }
-    D3D11Texture2DObj *dt = (ctx->dsv && ctx->dsv->tex && ctx->dsv->tex->mtl_tex) ? ctx->dsv->tex : NULL;
+    D3D11Texture2DObj *dt = (ctx->dsv && ctx->dsv->tex && ctx->dsv->tex->mtl_tex &&
+                             mtl_is_depth_fmt(ctx->dsv->tex->mtl_fmt)) ? ctx->dsv->tex : NULL;
     if (nrt > 0 && dt && (dt->width != ref_w || dt->height != ref_h)) dt = NULL;
     if (nrt == 0 && !dt) return;
     if (nrt == 0) { ref_w = dt->width; ref_h = dt->height; }

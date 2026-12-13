@@ -312,7 +312,7 @@ static int steam_is_csteamid_sret(SteamIfaceKind kind, size_t slot) {
     if (kind == ST_IFACE_USER && slot == 2) return 1;        /* GetSteamID */
     if (kind == ST_IFACE_APPS && slot == 17) return 1;       /* GetAppOwner */
     if (kind == ST_IFACE_FRIENDS && (slot == 4 || slot == 12 || slot == 23 || slot == 24 || slot == 46 || slot == 56)) return 1;
-    if (kind == ST_IFACE_MATCHMAKING && (slot == 12 || slot == 17 || slot == 29)) return 1;
+    if (kind == ST_IFACE_MATCHMAKING && (slot == 12 || slot == 18 || slot == 35)) return 1;
     return 0;
 }
 
@@ -367,11 +367,76 @@ static void steam_invoke_guest_cb_run3(CPU64 *c, uint64_t guest_cb, void *pvPara
     }
 }
 
+/* Valve Steamworks SDK uses #pragma pack(4) on macOS/Linux vs #pragma pack(8) on Win64.
+ * Convert macOS callback structs whose uint64 fields shift under pack(8) (e.g. LobbyCreated_t 513). */
+static int steam_cb_mac_size(int32_t cb_id, int win_sz) {
+    if (cb_id == 513 && win_sz == 16) return 12; /* LobbyCreated_t */
+    if (cb_id == 504 && win_sz == 24) return 20; /* LobbyEnter_t */
+    if (cb_id == 505 && win_sz == 24) return 20; /* LobbyDataUpdate_t */
+    if (cb_id == 1106 && win_sz == 32) return 28; /* LeaderboardScoreUploaded_t */
+    if (cb_id == 1307 && win_sz == 280) return 276; /* RemoteStorageFileShareResult_t */
+    return win_sz;
+}
+
+static void steam_cb_unpack_to_win64(int32_t cb_id, const void *src, void *dst, int win_sz) {
+    if (!src || !dst || win_sz <= 0) return;
+    if (cb_id == 513 && win_sz >= 16) {
+        /* LobbyCreated_t: mac (+0 EResult, +4 uint64 lobby) -> win64 (+0 EResult, +8 uint64 lobby) */
+        const uint8_t *s = (const uint8_t *)src;
+        uint8_t *d = (uint8_t *)dst;
+        memset(d, 0, 16);
+        memcpy(d + 0, s + 0, 4);
+        memcpy(d + 8, s + 4, 8);
+        return;
+    }
+    if (cb_id == 1106 && win_sz >= 32) {
+        const uint8_t *s = (const uint8_t *)src;
+        uint8_t *d = (uint8_t *)dst;
+        memset(d, 0, 32);
+        d[0] = s[0];
+        memcpy(d + 8, s + 4, 24);
+        return;
+    }
+    if (cb_id == 1307 && win_sz >= 280) {
+        const uint8_t *s = (const uint8_t *)src;
+        uint8_t *d = (uint8_t *)dst;
+        memset(d, 0, 280);
+        memcpy(d + 0, s + 0, 4);
+        memcpy(d + 8, s + 4, 272);
+        return;
+    }
+    int msz = steam_cb_mac_size(cb_id, win_sz);
+    memset(dst, 0, (size_t)win_sz);
+    memcpy(dst, src, (size_t)(msz < win_sz ? msz : win_sz));
+}
+
 static void host_cb_run1(HostCallbackProxy *self, void *pvParam) {
-    if (self && g_tls_cpu) steam_invoke_guest_cb_run1(g_tls_cpu, self->guest_cb, pvParam);
+    if (getenv("ELF64_STEAM_TRACE"))
+        fprintf(stderr, "[steam] run1 cb_id=%d guest=0x%llx pv=%p\n", self ? self->callback_id : -1,
+                (unsigned long long)(self ? self->guest_cb : 0), pvParam);
+    if (!self || !g_tls_cpu) return;
+    if (pvParam && (self->callback_id == 513 || self->callback_id == 1106 || self->callback_id == 1307)) {
+        uint8_t tmp[320];
+        int wsz = (self->callback_id == 513) ? 16 : (self->callback_id == 1106 ? 32 : 280);
+        steam_cb_unpack_to_win64(self->callback_id, pvParam, tmp, wsz);
+        steam_invoke_guest_cb_run1(g_tls_cpu, self->guest_cb, tmp);
+        return;
+    }
+    steam_invoke_guest_cb_run1(g_tls_cpu, self->guest_cb, pvParam);
 }
 static void host_cb_run3(HostCallbackProxy *self, void *pvParam, bool bIOFail, uint64_t hCall) {
-    if (self && g_tls_cpu) steam_invoke_guest_cb_run3(g_tls_cpu, self->guest_cb, pvParam, bIOFail, hCall);
+    if (getenv("ELF64_STEAM_TRACE"))
+        fprintf(stderr, "[steam] run3 cb_id=%d hcall=%llu fail=%d guest=0x%llx\n", self ? self->callback_id : -1,
+                (unsigned long long)hCall, (int)bIOFail, (unsigned long long)(self ? self->guest_cb : 0));
+    if (!self || !g_tls_cpu) return;
+    if (pvParam && (self->callback_id == 513 || self->callback_id == 1106 || self->callback_id == 1307)) {
+        uint8_t tmp[320];
+        int wsz = (self->callback_id == 513) ? 16 : (self->callback_id == 1106 ? 32 : 280);
+        steam_cb_unpack_to_win64(self->callback_id, pvParam, tmp, wsz);
+        steam_invoke_guest_cb_run3(g_tls_cpu, self->guest_cb, tmp, bIOFail, hCall);
+        return;
+    }
+    steam_invoke_guest_cb_run3(g_tls_cpu, self->guest_cb, pvParam, bIOFail, hCall);
 }
 static int host_cb_get_size(HostCallbackProxy *self) {
     if (!self || !self->guest_cb || !g_tls_cpu) return 0;
@@ -445,10 +510,32 @@ static void steam_live_trampoline(CPU64 *c, void *ud) {
         c->rax = c->rdx;
         return;
     }
+    if (px->kind == ST_IFACE_UTILS && slot == 13 && c->r8) {
+        /* ISteamUtils::GetAPICallResult(hCall, pCallback, cubCallback, iCallbackExpected, pbFailed) */
+        int win_sz = (int)(uint32_t)c->r9;
+        int32_t cb_id = (int32_t)(uint32_t)win64_arg_i(c, 4);
+        int mac_sz = steam_cb_mac_size(cb_id, win_sz);
+        if (mac_sz != win_sz && win_sz > 0 && win_sz <= 512) {
+            uint8_t tmp[512];
+            memset(tmp, 0, sizeof(tmp));
+            uint64_t r = fn((uint64_t)(uintptr_t)px->real_obj, c->rdx, (uint64_t)(uintptr_t)tmp,
+                            (uint64_t)(uint32_t)mac_sz, (uint64_t)(uint32_t)cb_id, win64_arg_i(c, 5), 0, 0);
+            if (r & 0xFF) {
+                steam_cb_unpack_to_win64(cb_id, tmp, (void *)(uintptr_t)c->r8, win_sz);
+            }
+            c->rax = r;
+            return;
+        }
+    }
     uint64_t r = fn((uint64_t)(uintptr_t)px->real_obj,
                     steam_maybe_unwrap_arg(c->rdx), steam_maybe_unwrap_arg(c->r8),
                     steam_maybe_unwrap_arg(c->r9),
                     win64_arg_i(c, 4), win64_arg_i(c, 5), win64_arg_i(c, 6), win64_arg_i(c, 7));
+    if (getenv("ELF64_STEAM_TRACE") && (px->kind == ST_IFACE_MATCHMAKING || px->kind == ST_IFACE_USER || px->kind == ST_IFACE_UTILS || px->kind == ST_IFACE_NETWORKING || px->kind == ST_IFACE_NETSOCKETS)) {
+        fprintf(stderr, "[steam] %s[%zu](0x%llx,0x%llx,0x%llx,0x%llx) -> 0x%llx\n", px->ver, slot,
+                (unsigned long long)c->rdx, (unsigned long long)c->r8, (unsigned long long)c->r9,
+                (unsigned long long)win64_arg_i(c, 4), (unsigned long long)r);
+    }
     if (r && px->kind == ST_IFACE_CLIENT) {
         const char *subver = NULL;
         if (looks_like_steam_ver(c->r9)) subver = (const char *)(uintptr_t)c->r9;

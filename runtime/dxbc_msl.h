@@ -18,9 +18,9 @@ typedef struct {
     int         is_compute; /* 1 = compute shader (cs_5_0/5_1/6_x) */
     int         is_dxil;    /* 1 if container holds SM6 DXIL chunk (no SHDR/SHEX) */
     uint32_t    cs_threads[3]; /* threadgroup size (x, y, z) for compute shaders */
-    DxbcSigElem inputs[16];
+    DxbcSigElem inputs[32];
     int         num_inputs;
-    DxbcSigElem outputs[16];
+    DxbcSigElem outputs[32];
     int         num_outputs;
     char       *msl_source; /* heap-allocated MSL source string */
 } DxbcTranslated;

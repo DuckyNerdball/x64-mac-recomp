@@ -901,8 +901,10 @@ void rt_register_win32_audio(void) {
     REG("mixerGetDevCapsA", w_aud_ret_err2); REG("mixerGetLineInfoA", w_aud_ret_err2);
     REG("mixerGetLineControlsA", w_aud_ret_err2); REG("mixerGetControlDetailsA", w_aud_ret_err2);
     REG("mixerSetControlDetails", w_aud_ret_err2);
-    REG("dsound.dll!#2", w_aud_ret0); REG("dsound.dll!#9", w_aud_ret0);
-    REG("dsound.dll!#11", w_aud_ret_err2); REG("dsound.dll!#12", w_aud_ret_err2);
+    REG("dsound.dll!#1", w_aud_ret_inv); REG("dsound.dll!#2", w_aud_ret0);
+    REG("dsound.dll!#3", w_aud_ret0); REG("dsound.dll!#6", w_aud_ret_inv);
+    REG("dsound.dll!#8", w_aud_ret0); REG("dsound.dll!#9", w_aud_ret0);
+    REG("dsound.dll!#11", w_aud_ret_inv); REG("dsound.dll!#12", w_aud_ret_inv);
     REG("DirectSoundEnumerateA", w_aud_ret0); REG("DirectSoundCreate", w_aud_ret_inv);
     REG("DirectSoundCaptureCreate", w_aud_ret_inv);
     REG("xaudio2_9redist.dll!#1", w_XAudio2Create); REG("XAudio2Create", w_XAudio2Create);

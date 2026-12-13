@@ -1309,6 +1309,7 @@ void rt_register_win32_godot(void) {
     /* XInput & DirectInput8 (SDL2 GameController / Keyboard / Mouse) */
     REG("XInputGetState", w_XInputGetState); REG("XInputGetStateEx", w_XInputGetState);
     REG("xinput1_4.dll!#100", w_XInputGetState); REG("xinput1_3.dll!#100", w_XInputGetState);
+    REG("xinput1_3.dll!#2", w_XInputGetState); REG("xinput1_3.dll!#3", w_XInputSetState);
     REG("xinput9_1_0.dll!#100", w_XInputGetState);
     REG("XInputSetState", w_XInputSetState); REG("XInputGetCapabilities", w_XInputGetCapabilities);
     REG("XInputEnable", w_gd_ret0); REG("XInputGetBatteryInformation", w_XInputGetBatteryInformation);

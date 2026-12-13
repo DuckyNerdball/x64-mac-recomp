@@ -39,7 +39,7 @@ static void parse_sig(const uint8_t *payload, uint32_t sz, DxbcSigElem *arr, int
     *out_n = 0;
     if (sz < 8) return;
     uint32_t count = rd32(payload);
-    if (count > 16) count = 16;
+    if (count > 32) count = 32;
     uint32_t stride = v1 ? 32U : 24U;
     uint32_t base = v1 ? 4U : 0U; /* ISG1/OSG1 prefix each element with uint32 Stream */
     for (uint32_t i = 0; i < count; i++) {
@@ -551,6 +551,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
     }
 
     /* Decode SM4/SM5 instruction stream */
+    int emitted_ret = 0;
     for (size_t p = 2; p < ntoks; ) {
         uint32_t tok0 = toks[p];
         uint32_t tok = tok0;
@@ -566,6 +567,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
 
         if (opc >= 88 && opc != 119 && opc != 128 && !(opc >= 163 && opc <= 169)) { p = end; continue; } /* Declarations */
         if (opc == 62) { /* RET */
+            emitted_ret = 1;
             if (out->is_compute) {
                 sb_appendf(&sb, "    return;\n");
             } else if (!out->is_pixel) {
@@ -950,6 +952,27 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         p = end;
     }
 
+    if (!emitted_ret && !out->is_compute) {
+        if (!out->is_pixel) {
+            uint32_t seen_out2 = 0;
+            sb_appendf(&sb, "    VSOut _out;\n");
+            for (int i = 0; i < out->num_outputs; i++) {
+                uint32_t r = out->outputs[i].reg & 31U;
+                if (seen_out2 & (1U << r)) continue;
+                seen_out2 |= (1U << r);
+                sb_appendf(&sb, "    _out.o%u = o%u;\n", r, r);
+            }
+            if (clip_reg >= 0) sb_appendf(&sb, "    _out._clip = o%d.x;\n", clip_reg);
+            sb_appendf(&sb, "    return _out;\n");
+        } else if (ps_rt_count > 1) {
+            sb_appendf(&sb, "    PSOut _pout;\n");
+            for (int i = 0; i < ps_rt_count; i++)
+                sb_appendf(&sb, "    _pout.o%d = o%d;\n", i, i);
+            sb_appendf(&sb, "    return _pout;\n");
+        } else {
+            sb_appendf(&sb, "    return o0;\n");
+        }
+    }
     sb_appendf(&sb, "}\n");
     out->msl_source = sb.data;
     return 0;
