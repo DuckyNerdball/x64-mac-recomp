@@ -2701,7 +2701,7 @@ static void steam32_thiscall_vcall(CPU64 *c, void *ud) {
         return;
     }
     if (kind == 1U /* User */) {
-        if (slot == 1) { c->rax = 1; return; } /* BLoggedOn */
+        if (slot == 0 || slot == 1) { c->rax = 1; return; } /* GetHSteamUser / BLoggedOn */
         if (slot == 2) { /* GetSteamID(hidden sret at [esp+4], cleans 1 arg) */
             uint32_t sret = x86_arg(c, 0);
             stdcall_clean(c, 1);
@@ -2799,6 +2799,13 @@ static void steam32_thiscall_vcall(CPU64 *c, void *ud) {
         else if (slot == 79) stdcall_clean(c, 3);
         c->rax = 0; c->rdx = 0;
         return;
+    } else if (kind == 13U /* MatchmakingServers */) {
+        static const uint8_t k_mms_args[17] = {
+            4,2,4,4,4,4, 1,2,1,1,1,1,2, 3,3,3,1
+        };
+        if (slot < sizeof(k_mms_args) && k_mms_args[slot]) stdcall_clean(c, k_mms_args[slot]);
+        c->rax = 0;
+        return;
     }
     c->rax = 0;
 }
@@ -2827,7 +2834,8 @@ static uint32_t steam32_kind_from_name(const char *ver) {
     if (strstr(ver, "STEAMREMOTESTORAGE")) return 6U;
     if (strstr(ver, "SteamController") || strstr(ver, "STEAMCONTROLLER") || strstr(ver, "SteamInput")) return 8U;
     if (strstr(ver, "SteamNetworking")) return 9U;
-    if (strstr(ver, "SteamMatchMaking") && !strstr(ver, "Servers")) return 10U;
+    if (strstr(ver, "SteamMatchMakingServers")) return 13U;
+    if (strstr(ver, "SteamMatchMaking")) return 10U;
     if (strstr(ver, "STEAMTIMELINE") || strstr(ver, "SteamTimeline")) return 11U;
     if (strstr(ver, "STEAMUGC") || strstr(ver, "SteamUGC")) return 12U;
     return 7U;
@@ -2859,7 +2867,7 @@ static void s32_SteamInternal_CreateInterface(CPU64 *c, void *ud) {
 static void s32_SteamInternal_FindOrCreateUserInterface(CPU64 *c, void *ud) {
     (void)ud;
     const char *ver = x86_cstr(x86_arg(c, 1));
-    if (ver && (strstr(ver, "STEAMUGC") || strstr(ver, "SteamUGC") || strstr(ver, "SteamMatchMakingServers"))) {
+    if (ver && (strstr(ver, "STEAMUGC") || strstr(ver, "SteamUGC"))) {
         c->rax = 0;
         return;
     }
