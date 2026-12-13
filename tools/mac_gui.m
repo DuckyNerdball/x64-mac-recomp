@@ -7,21 +7,82 @@
 @interface DropZoneView : NSView
 @property (weak) id<DropZoneDelegate> delegate;
 @property (assign) BOOL highlighted;
+@property (assign) BOOL hasFile;
 @property (strong) NSTextField *titleLabel;
 @property (strong) NSTextField *pathLabel;
 @property (strong) NSTextField *statusLabel;
 @end
+
+typedef struct {
+    char ch;
+    int width;
+    uint8_t rows[9];
+} DotGlyph;
+
+static const DotGlyph kDotGlyphs[] = {
+    {'D', 5, {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E, 0x00, 0x00}},
+    {'r', 4, {0x00, 0x00, 0x0B, 0x0C, 0x08, 0x08, 0x08, 0x00, 0x00}},
+    {'o', 5, {0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E, 0x00, 0x00}},
+    {'p', 5, {0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x1E, 0x10, 0x10}},
+    {'f', 4, {0x03, 0x04, 0x0E, 0x04, 0x04, 0x04, 0x04, 0x00, 0x00}},
+    {'i', 1, {0x01, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00}},
+    {'l', 1, {0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00}},
+    {'e', 5, {0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E, 0x00, 0x00}},
+    {'d', 5, {0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F, 0x00, 0x00}},
+    {' ', 3, {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
+};
+
+static const DotGlyph *findDotGlyph(char c) {
+    for (size_t i = 0; i < sizeof(kDotGlyphs) / sizeof(kDotGlyphs[0]); i++) {
+        if (kDotGlyphs[i].ch == c) return &kDotGlyphs[i];
+    }
+    return &kDotGlyphs[(sizeof(kDotGlyphs) / sizeof(kDotGlyphs[0])) - 1];
+}
+
+static void drawDotMatrixText(const char *text, NSRect bounds, NSColor *color) {
+    int totalCols = 0;
+    size_t len = strlen(text);
+    for (size_t i = 0; i < len; i++) {
+        totalCols += findDotGlyph(text[i])->width;
+        if (i + 1 < len) totalCols += 2;
+    }
+    const CGFloat step = 3.2;
+    const CGFloat dot = 2.4;
+    const CGFloat totalW = (totalCols - 1) * step + dot;
+    const CGFloat capH = 6 * step + dot; // visually center on the 7-row body
+    const CGFloat startX = NSMidX(bounds) - totalW * 0.5;
+    const CGFloat topY = NSMidY(bounds) + capH * 0.5 - dot;
+
+    [color setFill];
+    int colOffset = 0;
+    for (size_t i = 0; i < len; i++) {
+        const DotGlyph *g = findDotGlyph(text[i]);
+        for (int r = 0; r < 9; r++) {
+            uint8_t bits = g->rows[r];
+            if (!bits) continue;
+            for (int c = 0; c < g->width; c++) {
+                if (bits & (1u << (g->width - 1 - c))) {
+                    CGFloat x = startX + (colOffset + c) * step;
+                    CGFloat y = topY - r * step;
+                    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(x, y, dot, dot)] fill];
+                }
+            }
+        }
+        colOffset += g->width + 2;
+    }
+}
 
 @implementation DropZoneView
 - (instancetype)initWithFrame:(NSRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
         [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
-        self.titleLabel = [NSTextField labelWithString:@"Drop file or folder"];
+        self.titleLabel = [NSTextField labelWithString:@""];
         self.titleLabel.alignment = NSTextAlignmentCenter;
         self.titleLabel.font = [NSFont systemFontOfSize:15.0 weight:NSFontWeightSemibold];
         self.titleLabel.frame = NSMakeRect(16, frame.size.height - 42, frame.size.width - 32, 22);
         self.titleLabel.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+        self.titleLabel.hidden = YES;
         [self addSubview:self.titleLabel];
 
         self.pathLabel = [NSTextField labelWithString:@""];
@@ -31,6 +92,7 @@
         self.pathLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
         self.pathLabel.frame = NSMakeRect(16, frame.size.height - 66, frame.size.width - 32, 18);
         self.pathLabel.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+        self.pathLabel.hidden = YES;
         [self addSubview:self.pathLabel];
 
         self.statusLabel = [NSTextField labelWithString:@""];
@@ -39,6 +101,7 @@
         self.statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
         self.statusLabel.frame = NSMakeRect(16, 12, frame.size.width - 32, 20);
         self.statusLabel.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+        self.statusLabel.hidden = YES;
         [self addSubview:self.statusLabel];
     }
     return self;
@@ -56,6 +119,11 @@
     [p setLineWidth:self.highlighted ? 2.5 : 1.5];
     [(self.highlighted ? [NSColor controlAccentColor] : [NSColor separatorColor]) setStroke];
     [p stroke];
+
+    if (!self.hasFile) {
+        NSColor *c = self.highlighted ? [NSColor controlAccentColor] : [NSColor labelColor];
+        drawDotMatrixText("Drop file or folder", r, c);
+    }
 }
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
@@ -218,9 +286,14 @@
 
 - (void)dropZoneDidReceiveFile:(NSString *)path {
     self.selectedPath = path;
+    self.dropZone.hasFile = YES;
+    self.dropZone.titleLabel.hidden = NO;
+    self.dropZone.pathLabel.hidden = NO;
+    self.dropZone.statusLabel.hidden = NO;
     self.dropZone.titleLabel.stringValue = [path lastPathComponent];
     self.dropZone.pathLabel.stringValue = [path stringByDeletingLastPathComponent];
     self.dropZone.statusLabel.stringValue = @"Checking...";
+    [self.dropZone setNeedsDisplay:YES];
     self.dropZone.statusLabel.textColor = [NSColor secondaryLabelColor];
     self.auditBtn.enabled = YES;
     self.buildBtn.enabled = YES;
