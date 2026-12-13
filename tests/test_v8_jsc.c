@@ -1222,6 +1222,18 @@ int main(void) {
         call_shim("ReleaseCapture", 0, 0, 0, 0, 0);
         call_shim("GetCapture", 0, 0, 0, 0, 0);
         assert(g_cpu.rax == 0);
+
+        /* ISteamFriends slot 46 (GetFriendRichPresenceKeyCount) must return int count, not CSteamID sret */
+        setenv("ELF64_STEAM_OFFLINE", "1", 1);
+        call_shim("SteamFriends", 0, 0, 0, 0, 0);
+        uint64_t sf = g_cpu.rax;
+        assert(sf != 0);
+        uint64_t sf_vt = R64(sf);
+        uint64_t fn46 = R64(sf_vt + 46ULL * 8ULL);
+        uint64_t fid = 0x0110000143084CC6ULL;
+        uint64_t cnt = rt_invoke_win64(&g_cpu, fn46, sf, fid, 0, 0, 0, 0);
+        assert(cnt == 0);
+        unsetenv("ELF64_STEAM_OFFLINE");
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat+eos=ok)\n");

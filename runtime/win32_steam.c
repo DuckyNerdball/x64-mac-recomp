@@ -34,7 +34,7 @@
  * ============================================================================ */
 
 #define STEAM_MAX_PROXIES   96
-#define STEAM_MAX_CBS       128
+#define STEAM_MAX_CBS       512
 #define STEAM_MAX_QEVENTS   64
 #define STEAM_MAX_STATS     256
 #define STEAM_MAX_ACHS      256
@@ -311,7 +311,9 @@ static SteamIfaceKind steam_classify_ver(const char *ver) {
 static int steam_is_csteamid_sret(SteamIfaceKind kind, size_t slot) {
     if (kind == ST_IFACE_USER && slot == 2) return 1;        /* GetSteamID */
     if (kind == ST_IFACE_APPS && slot == 17) return 1;       /* GetAppOwner */
-    if (kind == ST_IFACE_FRIENDS && (slot == 4 || slot == 12 || slot == 23 || slot == 46 || slot == 56)) return 1;
+    /* ISteamFriends015..017: GetFriendByIndex(4), GetClanByIndex(19), GetFriendFromSourceByIndex(25),
+       GetCoplayFriend(51), GetClanOfficerByIndex(57), GetClanOwner(58). */
+    if (kind == ST_IFACE_FRIENDS && (slot == 4 || slot == 19 || slot == 25 || slot == 51 || slot == 57 || slot == 58)) return 1;
     if (kind == ST_IFACE_MATCHMAKING && (slot == 12 || slot == 18 || slot == 35)) return 1;
     return 0;
 }
@@ -370,10 +372,13 @@ static void steam_invoke_guest_cb_run3(CPU64 *c, uint64_t guest_cb, void *pvPara
 /* Valve Steamworks SDK uses #pragma pack(4) on macOS/Linux vs #pragma pack(8) on Win64.
  * Convert macOS callback structs whose uint64 fields shift under pack(8) (e.g. LobbyCreated_t 513). */
 static int steam_cb_mac_size(int32_t cb_id, int win_sz) {
+    if (cb_id == 304 && win_sz == 16) return 12; /* PersonaStateChange_t */
     if (cb_id == 513 && win_sz == 16) return 12; /* LobbyCreated_t */
     if (cb_id == 504 && win_sz == 24) return 20; /* LobbyEnter_t */
     if (cb_id == 505 && win_sz == 24) return 20; /* LobbyDataUpdate_t */
+    if (cb_id == 506 && win_sz == 32) return 28; /* LobbyChatUpdate_t */
     if (cb_id == 1106 && win_sz == 32) return 28; /* LeaderboardScoreUploaded_t */
+    if (cb_id == 1203 && win_sz == 16) return 12; /* P2PSessionConnectFail_t */
     if (cb_id == 1307 && win_sz == 280) return 276; /* RemoteStorageFileShareResult_t */
     return win_sz;
 }
@@ -410,14 +415,32 @@ static void steam_cb_unpack_to_win64(int32_t cb_id, const void *src, void *dst, 
     memcpy(dst, src, (size_t)(msz < win_sz ? msz : win_sz));
 }
 
+static int steam_cb_win_size_if_packed(int32_t cb_id) {
+    if (cb_id == 304 || cb_id == 513 || cb_id == 1203) return 16;
+    if (cb_id == 504 || cb_id == 505) return 24;
+    if (cb_id == 506 || cb_id == 1106) return 32;
+    if (cb_id == 1307) return 280;
+    return 0;
+}
+
 static void host_cb_run1(HostCallbackProxy *self, void *pvParam) {
-    if (getenv("ELF64_STEAM_TRACE"))
-        fprintf(stderr, "[steam] run1 cb_id=%d guest=0x%llx pv=%p\n", self ? self->callback_id : -1,
-                (unsigned long long)(self ? self->guest_cb : 0), pvParam);
+    if (getenv("ELF64_STEAM_TRACE")) {
+        if (self && self->callback_id == 1203 && pvParam) {
+            fprintf(stderr, "[steam] run1 cb_id=1203 P2PSessionConnectFail remote=0x%llx err=%u\n",
+                    (unsigned long long)R64((uint64_t)(uintptr_t)pvParam),
+                    (unsigned)R8((uint64_t)(uintptr_t)pvParam + 8));
+        } else if (self && self->callback_id == 1202 && pvParam) {
+            fprintf(stderr, "[steam] run1 cb_id=1202 P2PSessionRequest remote=0x%llx\n",
+                    (unsigned long long)R64((uint64_t)(uintptr_t)pvParam));
+        } else {
+            fprintf(stderr, "[steam] run1 cb_id=%d guest=0x%llx pv=%p\n", self ? self->callback_id : -1,
+                    (unsigned long long)(self ? self->guest_cb : 0), pvParam);
+        }
+    }
     if (!self || !g_tls_cpu) return;
-    if (pvParam && (self->callback_id == 513 || self->callback_id == 1106 || self->callback_id == 1307)) {
+    int wsz = steam_cb_win_size_if_packed(self->callback_id);
+    if (pvParam && wsz > 0) {
         uint8_t tmp[320];
-        int wsz = (self->callback_id == 513) ? 16 : (self->callback_id == 1106 ? 32 : 280);
         steam_cb_unpack_to_win64(self->callback_id, pvParam, tmp, wsz);
         steam_invoke_guest_cb_run1(g_tls_cpu, self->guest_cb, tmp);
         return;
@@ -429,9 +452,9 @@ static void host_cb_run3(HostCallbackProxy *self, void *pvParam, bool bIOFail, u
         fprintf(stderr, "[steam] run3 cb_id=%d hcall=%llu fail=%d guest=0x%llx\n", self ? self->callback_id : -1,
                 (unsigned long long)hCall, (int)bIOFail, (unsigned long long)(self ? self->guest_cb : 0));
     if (!self || !g_tls_cpu) return;
-    if (pvParam && (self->callback_id == 513 || self->callback_id == 1106 || self->callback_id == 1307)) {
+    int wsz = steam_cb_win_size_if_packed(self->callback_id);
+    if (pvParam && wsz > 0) {
         uint8_t tmp[320];
-        int wsz = (self->callback_id == 513) ? 16 : (self->callback_id == 1106 ? 32 : 280);
         steam_cb_unpack_to_win64(self->callback_id, pvParam, tmp, wsz);
         steam_invoke_guest_cb_run3(g_tls_cpu, self->guest_cb, tmp, bIOFail, hCall);
         return;
@@ -442,7 +465,8 @@ static int host_cb_get_size(HostCallbackProxy *self) {
     if (!self || !self->guest_cb || !g_tls_cpu) return 0;
     uint64_t vtbl = R64(self->guest_cb);
     uint64_t fn = vtbl ? R64(vtbl + 16ULL) : 0; /* slot 2 in both MSVC and Itanium */
-    return (fn && rt_is_lifted_code(fn)) ? (int)rt_invoke_win64(g_tls_cpu, fn, self->guest_cb, 0, 0, 0, 0, 0) : 0;
+    int win_sz = (fn && rt_is_lifted_code(fn)) ? (int)rt_invoke_win64(g_tls_cpu, fn, self->guest_cb, 0, 0, 0, 0, 0) : 0;
+    return steam_cb_mac_size(self->callback_id, win_sz);
 }
 static void *g_host_cb_vtbl[3] = {
     (void *)host_cb_run1,
@@ -506,6 +530,9 @@ static void steam_live_trampoline(CPU64 *c, void *ud) {
         uint64_t id = fn((uint64_t)(uintptr_t)px->real_obj,
                          steam_maybe_unwrap_arg(c->r8), steam_maybe_unwrap_arg(c->r9),
                          win64_arg_i(c, 4), win64_arg_i(c, 5), win64_arg_i(c, 6), 0, 0);
+        if (getenv("ELF64_STEAM_TRACE") && px->kind == ST_IFACE_MATCHMAKING)
+            fprintf(stderr, "[steam] %s[%zu] sret(0x%llx,0x%llx) -> 0x%llx\n", px->ver, slot,
+                    (unsigned long long)c->r8, (unsigned long long)c->r9, (unsigned long long)id);
         if (c->rdx && !(c->rdx >= 0x0110000000000000ULL && c->rdx < 0x0190000000000000ULL)) W64(c->rdx, id);
         c->rax = c->rdx;
         return;
@@ -523,6 +550,13 @@ static void steam_live_trampoline(CPU64 *c, void *ud) {
             if (r & 0xFF) {
                 steam_cb_unpack_to_win64(cb_id, tmp, (void *)(uintptr_t)c->r8, win_sz);
             }
+            if (getenv("ELF64_STEAM_TRACE"))
+                fprintf(stderr, "[steam] GetAPICallResult(cb=%d win=%d mac=%d) -> %llu fail=%u d0=0x%llx d1=0x%llx d2=0x%llx\n",
+                        cb_id, win_sz, mac_sz, (unsigned long long)(r & 0xFF),
+                        win64_arg_i(c, 5) ? R8(win64_arg_i(c, 5)) : 0,
+                        (unsigned long long)R64(c->r8),
+                        win_sz >= 16 ? (unsigned long long)R64(c->r8 + 8) : 0ULL,
+                        win_sz >= 24 ? (unsigned long long)R64(c->r8 + 16) : 0ULL);
             c->rax = r;
             return;
         }
@@ -531,10 +565,56 @@ static void steam_live_trampoline(CPU64 *c, void *ud) {
                     steam_maybe_unwrap_arg(c->rdx), steam_maybe_unwrap_arg(c->r8),
                     steam_maybe_unwrap_arg(c->r9),
                     win64_arg_i(c, 4), win64_arg_i(c, 5), win64_arg_i(c, 6), win64_arg_i(c, 7));
-    if (getenv("ELF64_STEAM_TRACE") && (px->kind == ST_IFACE_MATCHMAKING || px->kind == ST_IFACE_USER || px->kind == ST_IFACE_UTILS || px->kind == ST_IFACE_NETWORKING || px->kind == ST_IFACE_NETSOCKETS)) {
-        fprintf(stderr, "[steam] %s[%zu](0x%llx,0x%llx,0x%llx,0x%llx) -> 0x%llx\n", px->ver, slot,
-                (unsigned long long)c->rdx, (unsigned long long)c->r8, (unsigned long long)c->r9,
-                (unsigned long long)win64_arg_i(c, 4), (unsigned long long)r);
+    if (getenv("ELF64_STEAM_TRACE")) {
+        if (px->kind == ST_IFACE_FRIENDS && slot == 3) {
+            fprintf(stderr, "[steam] GetFriendCount(0x%llx) -> %lld\n", (unsigned long long)c->rdx, (long long)(int32_t)r);
+        }
+        if (px->kind == ST_IFACE_NETWORKING && slot == 2) {
+            static int last_rch = -999999;
+            int ch = (int)win64_arg_i(c, 5);
+            if (ch != last_rch || (r & 0xFF)) {
+                last_rch = ch;
+                fprintf(stderr, "[steam] ReadP2PPacket(ch=%d sz=%u src=0x%llx) -> %llu\n",
+                        ch, c->r9 ? R32(c->r9) : 0U,
+                        win64_arg_i(c, 4) ? (unsigned long long)R64(win64_arg_i(c, 4)) : 0ULL,
+                        (unsigned long long)(r & 0xFF));
+            }
+        }
+        int skip = (px->kind == ST_IFACE_NETWORKING && slot == 2)
+                || (px->kind == ST_IFACE_UTILS && (slot == 5 || slot == 6 || (slot == 11 && r == 0)))
+                || (px->kind == ST_IFACE_USER && slot == 1)
+                || (px->kind == ST_IFACE_FRIENDS);
+        if (!skip && (px->kind == ST_IFACE_MATCHMAKING || px->kind == ST_IFACE_USER || px->kind == ST_IFACE_UTILS || px->kind == ST_IFACE_NETWORKING || px->kind == ST_IFACE_NETSOCKETS)) {
+            if (px->kind == ST_IFACE_MATCHMAKING && slot == 20 && c->r8 && c->r9) {
+                fprintf(stderr, "[steam] SetLobbyData(0x%llx, '%s', '%s') -> %llu\n",
+                        (unsigned long long)c->rdx, (const char *)(uintptr_t)c->r8, (const char *)(uintptr_t)c->r9, (unsigned long long)r);
+            } else if (px->kind == ST_IFACE_MATCHMAKING && slot == 19 && c->r8) {
+                fprintf(stderr, "[steam] GetLobbyData(0x%llx, '%s') -> '%s'\n",
+                        (unsigned long long)c->rdx, (const char *)(uintptr_t)c->r8, r ? (const char *)(uintptr_t)r : "(null)");
+            } else if (px->kind == ST_IFACE_NETWORKING && slot == 0) {
+                fprintf(stderr, "[steam] SendP2PPacket(dst=0x%llx len=%u type=%u ch=%d) -> %llu\n",
+                        (unsigned long long)c->rdx, (uint32_t)c->r9, (uint32_t)win64_arg_i(c, 4), (int)win64_arg_i(c, 5), (unsigned long long)(r & 0xFF));
+            } else if (px->kind == ST_IFACE_NETWORKING && slot == 2) {
+                fprintf(stderr, "[steam] ReadP2PPacket(sz=%u src=0x%llx ch=%d) -> %llu\n",
+                        c->r9 ? R32(c->r9) : 0U, win64_arg_i(c, 4) ? (unsigned long long)R64(win64_arg_i(c, 4)) : 0ULL,
+                        (int)win64_arg_i(c, 5), (unsigned long long)(r & 0xFF));
+            } else if (px->kind == ST_IFACE_NETWORKING && slot == 6 && c->r8) {
+                static uint64_t last_sig = ~0ULL;
+                uint64_t p = c->r8;
+                uint64_t sig = ((uint64_t)R8(p) << 0) | ((uint64_t)R8(p+1) << 8) | ((uint64_t)R8(p+2) << 16)
+                             | ((uint64_t)R8(p+3) << 24) | ((uint64_t)R32(p+12) << 32);
+                if (sig != last_sig) {
+                    last_sig = sig;
+                    fprintf(stderr, "[steam] GetP2PSessionState(0x%llx) -> ok=%llu act=%u conn=%u err=%u relay=%u qB=%d qP=%d ip=0x%x port=%u\n",
+                            (unsigned long long)c->rdx, (unsigned long long)(r & 0xFF),
+                            R8(p), R8(p+1), R8(p+2), R8(p+3), (int32_t)R32(p+4), (int32_t)R32(p+8), R32(p+12), R16(p+16));
+                }
+            } else {
+                fprintf(stderr, "[steam] %s[%zu](0x%llx,0x%llx,0x%llx,0x%llx,0x%llx) -> 0x%llx\n", px->ver, slot,
+                        (unsigned long long)c->rdx, (unsigned long long)c->r8, (unsigned long long)c->r9,
+                        (unsigned long long)win64_arg_i(c, 4), (unsigned long long)win64_arg_i(c, 5), (unsigned long long)r);
+            }
+        }
     }
     if (r && px->kind == ST_IFACE_CLIENT) {
         const char *subver = NULL;
@@ -878,6 +958,7 @@ static void w_SteamAPI_RegisterCallback(CPU64 *c, void *ud) {
     uint64_t guest_cb = c->rcx;
     int32_t cb_id = (int32_t)c->rdx;
     if (!guest_cb) return;
+    W8(guest_cb + 8ULL, R8(guest_cb + 8ULL) | 1U);
     W32(guest_cb + 12ULL, (uint32_t)cb_id);
     pthread_mutex_lock(&g_steam_mu);
     HostCallbackProxy *hp = NULL;
