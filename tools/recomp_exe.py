@@ -71,7 +71,8 @@ HOST_SHIMMED_DLLS: Set[str] = {
     "oleacc.dll", "wtsapi32.dll", "dnsapi.dll", "pdh.dll", "wevtapi.dll",
     "normaliz.dll", "msi.dll", "sensapi.dll", "wldap32.dll",
     "nvapi64.dll", "amd_ags_x64.dll", "atiadlxx.dll", "sl.interposer.dll",
-    "gfsdk_aftermath_lib.x64.dll",
+    "gfsdk_aftermath_lib.x64.dll", "gfnruntimesdk.dll", "openxr_loader.dll",
+    "openimagedenoise.dll", "eossdk-win64-shipping.dll",
     "steam_api64.dll", "mono-2.0-bdwgc.dll", "mono-2.0-sgen.dll", "mono.dll",
     "ucrtbase.dll", "msvcrt.dll", "vcruntime140.dll", "vcruntime140_1.dll",
     "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
@@ -475,6 +476,15 @@ def analyze_exe(exe_path: str) -> ExePlan:
         sd = os.path.join(game_root, sub)
         if os.path.isdir(sd):
             scan_dirs.append(sd)
+    if plan.is_unreal:
+        tp_root = os.path.join(game_root, "Engine", "Binaries", "ThirdParty")
+        if os.path.isdir(tp_root):
+            for dp, _, fns in os.walk(tp_root):
+                dp_low = dp.lower()
+                if "win32" in dp_low or "x86" in dp_low and "x86_64" not in dp_low:
+                    continue
+                if any(fn.lower().endswith(".dll") for fn in fns):
+                    scan_dirs.append(dp)
     if plan.is_unity:
         for sub in (
             os.path.join("MonoBleedingEdge", "EmbedRuntime"),

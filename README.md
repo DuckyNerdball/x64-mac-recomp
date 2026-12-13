@@ -66,6 +66,7 @@ Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple
 
 - **Portal 2** (`portal2.exe` and 26 Windows PE32 DLLs): Renders the live 1280x720 loading screen, 3D animated flipping panels, and overgrown GLaDOS chamber main menu with full CoreText VGUI2 menu text on Apple Metal at `120+` FPS (`28,000+` Metal draw calls, SM2/SM3 vertex and pixel shaders compiled to MSL with zero crashes).
 - **Portal 1** (`hl2.exe` and 28 Windows PE32 DLLs): Launches directly with standard CLI arguments (`-game portal`), passes full engine, `client.dll`, and `ServerBrowser.dll` initialization, and renders live 1280x720 Relaxation Vault Metal frames with zero crashes.
+- **Unreal Engine 4 (One-armed cook)**: Statically recompiles `OAC-Win64-Shipping.exe` (78 MB) and 13 Engine ThirdParty DLLs (PhysX3, APEX, NvCloth, Ogg, Vorbis, TBB) into native ARM64 Mach-O, mounts `OAC-WindowsNoEditor.pak`, connects live native macOS Steamworks (`steamclient.dylib`), creates D3D11 1D/2D/3D Metal textures and shaders, and renders 300+ live animated 1280x720 Slate/UMG frames cleanly on Apple Metal with zero crashes.
 - *Current limitation*: DRM-encrypted binaries (such as SteamStub `.bind`, Denuvo, or kernel anti-cheat) are flagged upfront by the static pre-flight scanner and are not unpacked or bypassed.
 
 ## Requirements

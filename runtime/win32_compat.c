@@ -21,7 +21,10 @@
 #include <unistd.h>
 #include <wctype.h>
 
+extern void win32_set_last_error(uint32_t err);
+
 static void w_c_ret0(CPU64 *c, void *ud)       { (void)ud; c->rax = 0; }
+static void w_c_ret0_nomore(CPU64 *c, void *ud) { (void)ud; win32_set_last_error(259U /* ERROR_NO_MORE_ITEMS */); c->rax = 0; }
 static void w_c_ret1(CPU64 *c, void *ud)       { (void)ud; c->rax = 1; }
 static void w_c_ret_inv(CPU64 *c, void *ud)    { (void)ud; c->rax = ~0ULL; }
 static void w_c_ret_err2(CPU64 *c, void *ud)   { (void)ud; c->rax = 2; }
@@ -1775,6 +1778,215 @@ static void w_CheckTokenMembership(CPU64 *c, void *ud) {
     c->rax = 1;
 }
 
+/* Additional UCRT / VCRuntime / UE4 Win64 helpers */
+static void w_crt_wcstoi64(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *w = (const uint16_t *)(uintptr_t)c->rcx;
+    uint64_t endp = c->rdx;
+    int base = (int)c->r8;
+    if (!w) { if (endp) W64(endp, 0); c->rax = 0; return; }
+    char buf[128];
+    size_t i = 0;
+    while (w[i] && i + 1 < sizeof(buf)) { buf[i] = (char)(w[i] & 0x7F); i++; }
+    buf[i] = '\0';
+    char *ep = NULL;
+    int64_t v = strtoll(buf, &ep, base);
+    if (endp) W64(endp, c->rcx + (uint64_t)(ep - buf) * 2ULL);
+    c->rax = (uint64_t)v;
+}
+
+static void w_crt_wtoi64(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *w = (const uint16_t *)(uintptr_t)c->rcx;
+    if (!w) { c->rax = 0; return; }
+    char buf[128];
+    size_t i = 0;
+    while (w[i] && i + 1 < sizeof(buf)) { buf[i] = (char)(w[i] & 0x7F); i++; }
+    buf[i] = '\0';
+    c->rax = (uint64_t)strtoll(buf, NULL, 10);
+}
+
+static void w_crt_wtof(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *w = (const uint16_t *)(uintptr_t)c->rcx;
+    double v = 0.0;
+    if (w) {
+        char buf[128];
+        size_t i = 0;
+        while (w[i] && i + 1 < sizeof(buf)) { buf[i] = (char)(w[i] & 0x7F); i++; }
+        buf[i] = '\0';
+        v = strtod(buf, NULL);
+    }
+    c->xmm[0].df[0] = v;
+}
+
+static void w_crt_div(CPU64 *c, void *ud) {
+    (void)ud;
+    int32_t num = (int32_t)c->rcx, den = (int32_t)c->rdx;
+    int32_t q = den ? (num / den) : 0;
+    int32_t r = den ? (num % den) : 0;
+    c->rax = ((uint64_t)(uint32_t)q) | (((uint64_t)(uint32_t)r) << 32);
+}
+
+static void w_crt_wcsrchr(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *w = (const uint16_t *)(uintptr_t)c->rcx;
+    uint16_t ch = (uint16_t)c->rdx;
+    if (!w) { c->rax = 0; return; }
+    const uint16_t *last = NULL;
+    for (;;) {
+        if (*w == ch) last = w;
+        if (*w == 0) break;
+        w++;
+    }
+    c->rax = (uint64_t)(uintptr_t)last;
+}
+
+static void w_crt_dtest(CPU64 *c, void *ud) {
+    (void)ud;
+    double v = 0.0;
+    if (c->rcx) memcpy(&v, (const void *)(uintptr_t)c->rcx, sizeof(double));
+    int cls = fpclassify(v);
+    c->rax = (cls == FP_NAN) ? 2 : (cls == FP_INFINITE) ? 1 : (cls == FP_ZERO) ? 0 : (uint64_t)-1;
+}
+
+static void w_crt_fpclass(CPU64 *c, void *ud) {
+    (void)ud;
+    double v = c->xmm[0].df[0];
+    if (isnan(v)) c->rax = 0x0002; /* _FPCLASS_QNAN */
+    else if (isinf(v)) c->rax = signbit(v) ? 0x0004 : 0x0200;
+    else if (v == 0.0) c->rax = signbit(v) ? 0x0020 : 0x0040;
+    else c->rax = signbit(v) ? 0x0008 : 0x0100;
+}
+
+static void w_std_type_info_name(CPU64 *c, void *ud) {
+    (void)ud;
+    /* __std_type_info_data: { const char *_UndecoratedName; char _DecoratedName[1]; } */
+    uint64_t data = c->rcx;
+    if (!data) { c->rax = (uint64_t)(uintptr_t)"unknown"; return; }
+    uint64_t undec = R64(data);
+    c->rax = undec ? undec : (data + 8);
+}
+
+static void w_std_type_info_compare(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t a = c->rcx, b = c->rdx;
+    if (a == b) { c->rax = 0; return; }
+    if (!a || !b) { c->rax = a ? 1 : (uint64_t)(int64_t)-1; return; }
+    int r = strcmp((const char *)(uintptr_t)(a + 8), (const char *)(uintptr_t)(b + 8));
+    c->rax = (uint64_t)(int64_t)r;
+}
+
+static void w_PathAppendW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint16_t *dst = (uint16_t *)(uintptr_t)c->rcx;
+    const uint16_t *more = (const uint16_t *)(uintptr_t)c->rdx;
+    if (!dst || !more) { c->rax = 0; return; }
+    size_t n = 0;
+    while (dst[n] && n < 250) n++;
+    if (n > 0 && dst[n - 1] != '\\' && dst[n - 1] != '/' && more[0] != '\\' && more[0] != '/') {
+        dst[n++] = '\\';
+    }
+    size_t j = 0;
+    while (more[j] && n + 1 < 260) dst[n++] = more[j++];
+    dst[n] = 0;
+    c->rax = 1;
+}
+
+static void w_PathRemoveFileSpecW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint16_t *p = (uint16_t *)(uintptr_t)c->rcx;
+    if (!p) { c->rax = 0; return; }
+    size_t n = 0, last = (size_t)-1;
+    while (p[n]) {
+        if (p[n] == '\\' || p[n] == '/') last = n;
+        n++;
+    }
+    if (last != (size_t)-1) { p[last] = 0; c->rax = 1; }
+    else { c->rax = 0; }
+}
+
+static void w_GetUserPreferredUILanguages(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) W32(c->rdx, 1);
+    static const uint16_t kEnUs[7] = {'e', 'n', '-', 'U', 'S', 0, 0};
+    uint64_t p_sz = c->r9;
+    uint32_t cap = p_sz ? R32(p_sz) : 0;
+    if (p_sz) W32(p_sz, 7);
+    if (c->r8 && cap >= 7) {
+        memcpy((void *)(uintptr_t)c->r8, kEnUs, sizeof(kEnUs));
+        c->rax = 1;
+    } else if (!c->r8) {
+        c->rax = 1;
+    } else {
+        c->rax = 0;
+    }
+}
+
+static void w_IdnToAscii(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint16_t *src = (const uint16_t *)(uintptr_t)c->rdx;
+    int slen = (int)c->r8;
+    uint16_t *dst = (uint16_t *)(uintptr_t)c->r9;
+    int dcap = (int)win64_arg_i(c, 4);
+    if (!src) { c->rax = 0; return; }
+    int n = 0;
+    while ((slen < 0 ? src[n] != 0 : n < slen)) n++;
+    if (slen < 0) n++; /* include NUL */
+    if (dst && dcap >= n) memcpy(dst, src, (size_t)n * 2U);
+    c->rax = (uint64_t)n;
+}
+
+static void w_IIDFromString(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) memset((void *)(uintptr_t)c->rdx, 0, 16);
+    c->rax = 0;
+}
+
+/* MSVC std::call_once (?_Execute_once@std@@...) + __ExceptionPtr* */
+static pthread_mutex_t g_std_once_mu = PTHREAD_MUTEX_INITIALIZER;
+static void w_std_Execute_once(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t flag_va = c->rcx;
+    uint64_t cb_va   = c->rdx;
+    uint64_t pv      = c->r8;
+    if (!flag_va) { c->rax = 0; return; }
+    if (__atomic_load_n((uint64_t *)(uintptr_t)flag_va, __ATOMIC_ACQUIRE) != 0) {
+        c->rax = 1;
+        return;
+    }
+    pthread_mutex_lock(&g_std_once_mu);
+    if (__atomic_load_n((uint64_t *)(uintptr_t)flag_va, __ATOMIC_RELAXED) == 0) {
+        uint64_t ctx_out = 0;
+        if (cb_va) {
+            rt_invoke_win64(c, cb_va, flag_va, pv, (uint64_t)(uintptr_t)&ctx_out, 0, 0, 0);
+        }
+        __atomic_store_n((uint64_t *)(uintptr_t)flag_va, 1ULL, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_std_once_mu);
+    c->rax = 1;
+}
+
+static void w_ExceptionPtrCreate(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) memset((void *)(uintptr_t)c->rcx, 0, 16);
+    c->rax = 0;
+}
+static void w_ExceptionPtrDestroy(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) memset((void *)(uintptr_t)c->rcx, 0, 16);
+    c->rax = 0;
+}
+static void w_ExceptionPtrToBool(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = (c->rcx && R64(c->rcx) != 0) ? 1 : 0;
+}
+static void w_ExceptionPtrCopy(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx && c->rdx) memcpy((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, 16);
+    c->rax = 0;
+}
+
 void rt_register_win32_compat(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
 
@@ -2021,7 +2233,7 @@ void rt_register_win32_compat(void) {
 
     /* Hardware / Device / Print / Media / D3D9Ex stubs */
     REG("SetupDiCreateDeviceInfoList", w_c_ret_inv); REG("SetupDiDeleteDeviceInfo", w_c_ret0);
-    REG("SetupDiDestroyDeviceInfoList", w_c_ret1); REG("SetupDiEnumDeviceInfo", w_c_ret0);
+    REG("SetupDiDestroyDeviceInfoList", w_c_ret1); REG("SetupDiEnumDeviceInfo", w_c_ret0_nomore);
     REG("SetupDiEnumDeviceInterfaces", w_c_ret0); REG("SetupDiGetClassDevsA", w_c_ret_inv);
     REG("SetupDiGetClassDevsW", w_c_ret_inv); REG("SetupDiGetDeviceInstanceIdW", w_c_ret0);
     REG("SetupDiGetDeviceInterfaceDetailA", w_c_ret0); REG("SetupDiGetDeviceInterfaceDetailW", w_c_ret0);
@@ -2317,6 +2529,68 @@ void rt_register_win32_compat(void) {
     REG("CheckTokenMembership", w_CheckTokenMembership);
     REG("LookupAccountSidW", w_c_ret0);
     REG("IsValidLocaleName", w_c_ret1);
+
+    /* Additional UCRT / VCRuntime / UE4 shims */
+    REG("_wcstoi64", w_crt_wcstoi64);
+    REG("_wtoi64", w_crt_wtoi64);
+    REG("_wtof", w_crt_wtof);
+    REG("div", w_crt_div);
+    REG("wcsrchr", w_crt_wcsrchr);
+    REG("_dtest", w_crt_dtest);
+    REG("_fpclass", w_crt_fpclass);
+    REG("_get_heap_handle", w_c_ret1);
+    REG("_heapchk", w_c_ret_inv);
+    REG("_cputs", w_c_ret0);
+    REG("__RTtypeid", w_c_ret0);
+    REG("__std_type_info_name", w_std_type_info_name);
+    REG("__std_type_info_compare", w_std_type_info_compare);
+    REG("_set_purecall_handler", w_c_ret0);
+    REG("PathAppendW", w_PathAppendW);
+    REG("PathRemoveFileSpecW", w_PathRemoveFileSpecW);
+    REG("IIDFromString", w_IIDFromString);
+    REG("CreateFX", w_c_ret_enotimpl);
+    REG("IdnToAscii", w_IdnToAscii);
+    REG("CreateRoundRectRgn", w_c_ret1);
+    REG("TextOutW", w_c_ret1);
+    REG("ImmCreateContext", w_c_ret1);
+    REG("ImmDestroyContext", w_c_ret1);
+    REG("ImmGetDescriptionW", w_c_ret0);
+    REG("GetUserPreferredUILanguages", w_GetUserPreferredUILanguages);
+    REG("K32EnumProcessModulesEx", w_c_ret0);
+    REG("K32GetModuleFileNameExA", w_c_ret0);
+    REG("GetDllDirectoryW", w_c_ret0);
+    REG("WinHttpGetDefaultProxyConfiguration", w_c_ret0);
+    REG("CertGetNameStringW", w_c_ret0);
+    REG("SymUnloadModule64", w_c_ret1);
+    REG("D3DPERF_BeginEvent", w_c_ret0);
+    REG("D3DPERF_EndEvent", w_c_ret0);
+    REG("SetupDiGetClassDevsExW", w_c_ret_inv);
+    REG("SetupGetInfDriverStoreLocationW", w_c_ret0);
+    REG("MFCreateAudioRendererActivate", w_c_ret_enotimpl);
+    REG("MFCreateMediaSession", w_c_ret_enotimpl);
+    REG("MFCreateSampleGrabberSinkActivate", w_c_ret_enotimpl);
+    REG("MFCreateTopology", w_c_ret_enotimpl);
+    REG("MFCreateTopologyNode", w_c_ret_enotimpl);
+    REG("MFCreateEventQueue", w_c_ret_enotimpl);
+    REG("MFCreateSourceResolver", w_c_ret_enotimpl);
+    REG("MFInvokeCallback", w_c_ret0);
+    REG("MFPutWaitingWorkItem", w_c_ret0);
+    REG("MFPutWorkItem", w_c_ret0);
+    REG("MFCreateSinkWriterFromURL", w_c_ret_enotimpl);
+    REG("?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z", w_std_Execute_once);
+    REG("?__ExceptionPtrCreate@@YAXPEAX@Z", w_ExceptionPtrCreate);
+    REG("?__ExceptionPtrDestroy@@YAXPEAX@Z", w_ExceptionPtrDestroy);
+    REG("?__ExceptionPtrToBool@@YA_NPEBX@Z", w_ExceptionPtrToBool);
+    REG("?__ExceptionPtrCopy@@YAXPEAXPEBX@Z", w_ExceptionPtrCopy);
+    REG("?__ExceptionPtrAssign@@YAXPEAXPEBX@Z", w_ExceptionPtrCopy);
+    REG("?__ExceptionPtrCurrentException@@YAXPEAX@Z", w_ExceptionPtrCreate);
+    REG("?__ExceptionPtrRethrow@@YAXPEBX@Z", w_c_ret0);
+    REG("?_XGetLastError@std@@YAXXZ", w_c_ret0);
+    REG("__vcrt_InitializeCriticalSectionEx", w_c_ret1);
+    REG("SetCriticalSectionSpinCount", w_c_ret0);
+    REG("LoadCursorFromFileW", w_c_ret1);
+    REG("__telemetry_main_invoke_trigger", w_c_ret0);
+    REG("__telemetry_main_return_trigger", w_c_ret0);
 
     #undef REG
 }

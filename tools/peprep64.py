@@ -91,6 +91,7 @@ class PeModule:
     tls_vaddr: int = 0
     tls_size: int = 0
     tls_index_va: int = 0
+    has_reloc: bool = False
 
     @property
     def entry(self) -> int:
@@ -207,6 +208,8 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
     # Apply base relocations (.reloc) to both mem and reloc_raw (so objdump sees patched immediates).
     reloc_rva, reloc_sz = data_dirs[DIR_BASERELOC]
     delta = mod.vma_delta
+    if reloc_rva and reloc_sz:
+        mod.has_reloc = True
     if reloc_rva and reloc_sz and delta != 0:
         pos = reloc_rva
         end = reloc_rva + reloc_sz
@@ -454,14 +457,17 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
                 code_roots.add(fn)
                 tls_callbacks_all.append(fn)
 
-        # Scan relocated data sections for 8-byte pointers targeting executable sections.
-        for lo, hi in mod.data_ranges:
-            start_rva = lo - mod.base
-            end_rva = hi - mod.base
-            for rva in range(start_rva, min(end_rva, len(mod.mem)) - 7, 8):
-                ptr = mod.r64(rva)
-                if in_exec(ptr):
-                    code_roots.add(ptr)
+        # For fixed-base PEs without .reloc, scan data sections for 8-byte pointers targeting code.
+        # Relocatable PEs already captured every real 64-bit code pointer via REL_BASED_DIR64 above;
+        # raw scanning would misinterpret UTF-16LE strings ending in 'p' (0x00000070_00xx00yy) as code!
+        if not mod.has_reloc:
+            for lo, hi in mod.data_ranges:
+                start_rva = lo - mod.base
+                end_rva = hi - mod.base
+                for rva in range(start_rva, min(end_rva, len(mod.mem)) - 7, 8):
+                    ptr = mod.r64(rva)
+                    if in_exec(ptr):
+                        code_roots.add(ptr)
 
         if mod.is_dll and mod.entry:
             dll_inits.append({"name": mod.name, "entry": mod.entry, "hmodule": mod.base})

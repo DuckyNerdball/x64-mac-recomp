@@ -219,7 +219,7 @@ static void w_wcstombs(CPU64 *c, void *ud) {
 }
 
 /* Format helper taking Win64 va_list (array of 8-byte slots on guest stack) */
-int win32_vfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr) {
+int win32_vfmt_ex(char *dst, size_t cap, const char *fmt, uint64_t va_ptr, int is_wide_fmt) {
     if (!fmt) { if (dst && cap) dst[0] = '\0'; return 0; }
     size_t pos = 0;
     size_t slot = 0;
@@ -243,17 +243,17 @@ int win32_vfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr) {
             else while (*fmt >= '0' && *fmt <= '9') fmt++;
         }
         const char *len_start = fmt;
-        int is_l = 0, is_ll = 0;
+        int is_l = 0, is_ll = 0, is_h = 0;
         if (*fmt == 'l') { is_l = 1; fmt++; if (*fmt == 'l') { is_ll = 1; fmt++; } }
         else if (*fmt == 'I') { fmt++; if (fmt[0] == '6' && fmt[1] == '4') { is_ll = 1; fmt += 2; } }
         else if (*fmt == 'z' || *fmt == 't' || *fmt == 'j') { is_ll = 1; fmt++; }
-        else if (*fmt == 'h') { fmt++; if (*fmt == 'h') fmt++; }
+        else if (*fmt == 'h') { is_h = 1; fmt++; if (*fmt == 'h') fmt++; }
         char conv = *fmt ? *fmt++ : 0;
         int w_arg = star_w ? (int)R64(va_ptr + (slot++) * 8ULL) : 0;
         int p_arg = star_p ? (int)R64(va_ptr + (slot++) * 8ULL) : 0;
         uint64_t v = va_ptr ? R64(va_ptr + (slot++) * 8ULL) : 0;
         /* Preserve flags/width/precision from [start..len_start) for snprintf */
-        char pfx[48], spec[64], tmp[512];
+        char pfx[48], spec[64], tmp[2048];
         size_t plen = (size_t)(len_start - start);
         if (plen >= sizeof(pfx)) plen = sizeof(pfx) - 1;
         memcpy(pfx, start, plen); pfx[plen] = '\0';
@@ -268,9 +268,10 @@ int win32_vfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr) {
         int n = 0;
         if (conv == 's' || conv == 'S') {
             char sspec[64]; snprintf(sspec, sizeof(sspec), "%ss", pfx);
-            if (conv == 'S' || is_l) {
-                char u8[512];
-                win32_w16_to_u8((const uint16_t *)(uintptr_t)v, u8, sizeof(u8));
+            int want_wide = is_wide_fmt ? ((conv == 's' && !is_h) || is_l) : (conv == 'S' || is_l);
+            if (want_wide) {
+                char u8[2048];
+                if (v) win32_w16_to_u8((const uint16_t *)(uintptr_t)v, u8, sizeof(u8));
                 n = VFMT_CALL(sspec, v ? u8 : "(null)");
             } else {
                 const char *s = v ? (const char *)(uintptr_t)v : "(null)";
@@ -303,6 +304,14 @@ int win32_vfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr) {
     }
     if (dst && cap) dst[pos < cap ? pos : cap - 1] = '\0';
     return (int)pos;
+}
+
+int win32_vfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr) {
+    return win32_vfmt_ex(dst, cap, fmt, va_ptr, 0);
+}
+
+int win32_wvfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr) {
+    return win32_vfmt_ex(dst, cap, fmt, va_ptr, 1);
 }
 
 static void w_vscprintf(CPU64 *c, void *ud) {

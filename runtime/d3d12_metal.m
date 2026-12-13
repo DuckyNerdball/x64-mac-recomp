@@ -3183,7 +3183,9 @@ static void w_d3dcompiler_enotimpl(CPU64 *c, void *ud) {
 
 void rt_register_d3d12_64(void) {
     rt_register_shim("D3D12CreateDevice", w_D3D12CreateDevice, NULL);
+    rt_register_shim("d3d12.dll!#101", w_D3D12CreateDevice, NULL);
     rt_register_shim("D3D12GetDebugInterface", w_D3D12GetDebugInterface, NULL);
+    rt_register_shim("d3d12.dll!#102", w_D3D12GetDebugInterface, NULL);
     rt_register_shim("D3D12SerializeRootSignature", w_D3D12SerializeRootSignature, NULL);
     rt_register_shim("D3D12SerializeVersionedRootSignature", w_D3D12SerializeVersionedRootSignature, NULL);
     rt_register_shim("D3D12CreateRootSignatureDeserializer", d12_stub_ok, NULL);

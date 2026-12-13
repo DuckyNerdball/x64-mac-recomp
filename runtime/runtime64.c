@@ -515,15 +515,25 @@ void rt_init_thread_cpu(CPU64 *c, size_t stack_size) {
         ta->tls_arr_len = tls_arr_len;
         for (size_t i = 0; i < g_rt_module_count; i++) {
             const RTModuleSpec *m = &g_rt_modules[i];
-            size_t bsz = (m->tls_memsz > 0) ? (size_t)m->tls_memsz : 64;
+            /* Only modules with a real PE TLS directory own a tls_arr slot;
+               non-TLS DLLs report tls_tpoff=0 and must not clobber slot 0! */
+            if (m->tls_memsz == 0 && m->tls_filesz == 0) continue;
+            size_t bsz = (size_t)m->tls_memsz;
             uint8_t *blk = (uint8_t *)calloc(1, (bsz + 63) & ~63ULL);
             if (!blk) abort();
             if (m->tls_vaddr && m->tls_filesz > 0) {
                 memcpy(blk, (const void *)(uintptr_t)m->tls_vaddr, (size_t)m->tls_filesz);
             }
             size_t slot = (size_t)m->tls_tpoff;
-            if (slot < tls_arr_len) tls_arr[slot] = (uint64_t)(uintptr_t)blk;
-            else free(blk);
+            if (slot < tls_arr_len) {
+                free((void *)(uintptr_t)tls_arr[slot]);
+                tls_arr[slot] = (uint64_t)(uintptr_t)blk;
+            } else {
+                free(blk);
+            }
+        }
+        if (tls_arr[0] == 0) {
+            tls_arr[0] = (uint64_t)(uintptr_t)calloc(1, 64);
         }
         uint64_t teb_va = (uint64_t)(uintptr_t)teb;
         uint64_t peb_va = (uint64_t)(uintptr_t)peb;

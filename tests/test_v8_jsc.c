@@ -1003,6 +1003,48 @@ int main(void) {
         uint64_t bptr = rt_invoke_win64(&g_cpu, R64(bvt + 3 * 8), blob, 0, 0, 0, 0, 0);
         uint64_t bsz  = rt_invoke_win64(&g_cpu, R64(bvt + 4 * 8), blob, 0, 0, 0, 0, 0);
         assert(bptr != 0 && bsz == 64);
+
+        /* Wide __stdio_common_vswprintf must treat %s as UTF-16 (UE4 FString::Printf) */
+        uint16_t wfmt[8] = {'%', 's', '.', '%', 's', 0, 0, 0};
+        uint16_t warg1[4] = {'O', 'A', 'C', 0};
+        uint16_t warg2[9] = {'u', 'p', 'r', 'o', 'j', 'e', 'c', 't', 0};
+        uint64_t wva[2] = { (uint64_t)(uintptr_t)warg1, (uint64_t)(uintptr_t)warg2 };
+        uint16_t wout[32] = {0};
+        {
+            void *ud = NULL;
+            RTShimFn fn = rt_find_shim("__stdio_common_vswprintf", &ud);
+            assert(fn != NULL);
+            uint64_t stk[16] = {0};
+            stk[6] = (uint64_t)(uintptr_t)wva; /* arg 5 at [rsp+48] */
+            uint64_t sp_save = g_cpu.rsp;
+            g_cpu.rsp = (uint64_t)(uintptr_t)stk;
+            g_cpu.rcx = 0; g_cpu.rdx = (uint64_t)(uintptr_t)wout;
+            g_cpu.r8 = 32; g_cpu.r9 = (uint64_t)(uintptr_t)wfmt;
+            fn(&g_cpu, ud);
+            g_cpu.rsp = sp_save;
+            assert(g_cpu.rax == 12 && wout[0] == 'O' && wout[1] == 'A' && wout[2] == 'C' && wout[3] == '.' && wout[4] == 'u' && wout[11] == 't');
+        }
+
+        /* WSAStartup fills WSADATA.wVersion = 0x0202 (required by UE4 libcurl) */
+        uint8_t wsadata[408] = {0};
+        call_shim("WSAStartup", 0x0202, (uint64_t)(uintptr_t)wsadata, 0, 0, 0);
+        assert(g_cpu.rax == 0 && R16((uint64_t)(uintptr_t)wsadata) == 0x0202U);
+
+        /* ID3D11Device::CreateTexture3D + GetDesc (exact 36 bytes, no canary clobber) + RTV::GetResource + Context::GetData */
+        uint32_t t3desc[9] = { 4, 4, 4, 1, 28, 0, 0x28, 0, 0 };
+        uint64_t tex3d = 0;
+        assert(rt_invoke_win64(&g_cpu, R64(R64(dev_out) + 6 * 8), dev_out, (uint64_t)(uintptr_t)t3desc, 0, (uint64_t)(uintptr_t)&tex3d, 0, 0) == 0 && tex3d != 0);
+        uint32_t got_t3[11];
+        memset(got_t3, 0, sizeof(got_t3));
+        got_t3[9] = 0xDEADBEEFU; got_t3[10] = 0xCAFEBABEU;
+        rt_invoke_win64(&g_cpu, R64(R64(tex3d) + 10 * 8), tex3d, (uint64_t)(uintptr_t)got_t3, 0, 0, 0, 0);
+        assert(got_t3[0] == 4 && got_t3[1] == 4 && got_t3[2] == 4 && got_t3[9] == 0xDEADBEEFU && got_t3[10] == 0xCAFEBABEU);
+        uint64_t rtv3 = 0, got_res3 = 0;
+        assert(rt_invoke_win64(&g_cpu, R64(R64(dev_out) + 9 * 8), dev_out, tex3d, 0, (uint64_t)(uintptr_t)&rtv3, 0, 0) == 0 && rtv3 != 0);
+        rt_invoke_win64(&g_cpu, R64(R64(rtv3) + 7 * 8), rtv3, (uint64_t)(uintptr_t)&got_res3, 0, 0, 0, 0);
+        assert(got_res3 == tex3d);
+        uint32_t ev_ok = 0;
+        assert(rt_invoke_win64(&g_cpu, R64(R64(imm_ctx) + 29 * 8), imm_ctx, 0, (uint64_t)(uintptr_t)&ev_ok, 4, 0, 0) == 0 && ev_ok == 1);
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat=ok)\n");

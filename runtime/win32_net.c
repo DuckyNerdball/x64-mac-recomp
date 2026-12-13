@@ -618,6 +618,20 @@ static void w_wsa_string_to_addr_w(CPU64 *c, void *ud) {
     w_wsa_string_to_addr_common(c, buf);
 }
 
+static void w_wsa_startup(CPU64 *c, void *ud) {
+    (void)ud;
+    uint16_t req = (uint16_t)c->rcx;
+    uint64_t dst = c->rdx;
+    if (dst) {
+        memset((void *)(uintptr_t)dst, 0, 408);
+        W16(dst + 0, req ? req : 0x0202U); /* wVersion */
+        W16(dst + 2, 0x0202U);             /* wHighVersion */
+        memcpy((void *)(uintptr_t)(dst + 4), "WinSock 2.0", 12);
+        memcpy((void *)(uintptr_t)(dst + 261), "Running", 8);
+    }
+    c->rax = 0;
+}
+
 void rt_register_win32_net(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
     /* Winsock2 (ws2_32.dll) — full standard ordinal + name coverage */
@@ -651,7 +665,7 @@ void rt_register_win32_net(void) {
     REG("ws2_32.dll!#103", w_net_ret0); REG("ws2_32.dll!#108", w_net_ret0);
     REG("ws2_32.dll!#111", w_wsa_GetLastError); REG("WSAGetLastError", w_wsa_GetLastError);
     REG("ws2_32.dll!#112", w_wsa_SetLastError); REG("WSASetLastError", w_wsa_SetLastError);
-    REG("ws2_32.dll!#115", w_net_ret0); REG("WSAStartup", w_net_ret0);
+    REG("ws2_32.dll!#115", w_wsa_startup); REG("WSAStartup", w_wsa_startup);
     REG("ws2_32.dll!#116", w_net_ret0); REG("WSACleanup", w_net_ret0);
     REG("ws2_32.dll!#151", w_wsa_fdisset);
     REG("WSAPoll", w_wsa_poll); REG("WSAIoctl", w_wsa_ioctl);

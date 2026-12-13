@@ -445,24 +445,27 @@ static void format_win_module_path(uint64_t hmod, char *out, size_t cap) {
     }
     const char *root = getenv("ELF64_WIN_ROOT");
     char cwd[512];
-    if (!root || !*root) {
-        if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, "/tmp");
-        root = cwd;
-    }
+    if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, "/tmp");
+    if (!root || !*root) root = cwd;
     char probe[1024], raw[1024];
-    snprintf(probe, sizeof(probe), "%s/%s", root, mname);
+    snprintf(probe, sizeof(probe), "%s/%s", cwd, mname);
     if (access(probe, F_OK) == 0) {
-        snprintf(raw, sizeof(raw), "C:%s\\%s", root, mname);
+        snprintf(raw, sizeof(raw), "C:%s\\%s", cwd, mname);
     } else {
-        snprintf(probe, sizeof(probe), "%s/bin/x64/%s", root, mname);
+        snprintf(probe, sizeof(probe), "%s/%s", root, mname);
         if (access(probe, F_OK) == 0) {
-            snprintf(raw, sizeof(raw), "C:%s\\bin\\x64\\%s", root, mname);
+            snprintf(raw, sizeof(raw), "C:%s\\%s", root, mname);
         } else {
-            snprintf(probe, sizeof(probe), "%s/bin/win64/%s", root, mname);
+            snprintf(probe, sizeof(probe), "%s/bin/x64/%s", root, mname);
             if (access(probe, F_OK) == 0) {
-                snprintf(raw, sizeof(raw), "C:%s\\bin\\win64\\%s", root, mname);
+                snprintf(raw, sizeof(raw), "C:%s\\bin\\x64\\%s", root, mname);
             } else {
-                snprintf(raw, sizeof(raw), "C:%s\\%s", root, mname);
+                snprintf(probe, sizeof(probe), "%s/bin/win64/%s", root, mname);
+                if (access(probe, F_OK) == 0) {
+                    snprintf(raw, sizeof(raw), "C:%s\\bin\\win64\\%s", root, mname);
+                } else {
+                    snprintf(raw, sizeof(raw), "C:%s\\%s", root, mname);
+                }
             }
         }
     }

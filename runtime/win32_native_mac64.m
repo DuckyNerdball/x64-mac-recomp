@@ -404,7 +404,7 @@ static void w_RegQueryInfoKey(CPU64 *c, void *ud) {
 
 /* ---- Native macOS NSAlert for 64-bit MessageBoxA / MessageBoxW ---- */
 static uint32_t run_native_alert64(const char *cap, const char *msg, uint32_t type) {
-    if (is_headless_mac64()) {
+    if (is_headless_mac64() || ![NSThread isMainThread]) {
         fprintf(stderr, "[MessageBox] %s: %s\n", cap ? cap : "", msg ? msg : "");
         return 1U;
     }

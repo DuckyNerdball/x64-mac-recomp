@@ -658,6 +658,7 @@ static void w_GetFileAttributesW(CPU64 *c, void *ud) {
     char u8[1024];
     w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     c->rax = posix_stat_attrs(u8);
+    if (getenv("ELF64_FS_LOG")) fprintf(stderr, "[fs] GetFileAttributesW('%s') -> 0x%llx\n", u8, (unsigned long long)c->rax);
 }
 static void w_PathFileExistsW(CPU64 *c, void *ud) {
     (void)ud;
@@ -864,6 +865,7 @@ static void w_CreateFileW(CPU64 *c, void *ud) {
     (void)ud;
     char u8[1024]; w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     c->rax = open_win_file(u8, (uint32_t)c->rdx, (uint32_t)win64_arg_i(c, 4));
+    if (getenv("ELF64_FS_LOG")) fprintf(stderr, "[fs] CreateFileW('%s') -> 0x%llx\n", u8, (unsigned long long)c->rax);
 }
 static void w_ReadFile(CPU64 *c, void *ud) {
     (void)ud;
@@ -1003,9 +1005,11 @@ static uint64_t start_find(const char *win_spec, uint64_t data_va, int is_wide) 
     snprintf(fo->dir_path, sizeof(fo->dir_path), "%s", dirp);
     snprintf(fo->pattern, sizeof(fo->pattern), "%s", pat);
     if (!fill_find_next(fo, data_va, is_wide)) {
+        if (getenv("ELF64_FS_LOG")) fprintf(stderr, "[fs] FindFirstFile('%s') dir='%s' pat='%s' -> EMPTY\n", win_spec, dirp, pat);
         closedir(d); free(fo);
         return (uint64_t)-1LL;
     }
+    if (getenv("ELF64_FS_LOG")) fprintf(stderr, "[fs] FindFirstFile('%s') dir='%s' pat='%s' -> HIT\n", win_spec, dirp, pat);
     for (uint32_t i = 0; i < WIN32_HANDLE_FIND_MAX; i++) {
         if (!g_finds[i]) { g_finds[i] = fo; return WIN32_HANDLE_FIND_BASE + (uint64_t)i; }
     }

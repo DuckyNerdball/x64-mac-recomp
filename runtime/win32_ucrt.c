@@ -21,6 +21,7 @@ extern int    g_rt_argc;
 extern char **g_rt_argv;
 extern char **g_rt_envp;
 extern int    win32_vfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr);
+extern int    win32_wvfmt(char *dst, size_t cap, const char *fmt, uint64_t va_ptr);
 extern uint64_t win32_iob_ptr(uint32_t idx);
 
 static void w_u_ret0(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
@@ -141,18 +142,33 @@ static void w_stdio_common_vswprintf(CPU64 *c, void *ud) {
     size_t cap = (size_t)c->r8;
     const uint16_t *wfmt = (const uint16_t *)(uintptr_t)c->r9;
     uint64_t va = win64_arg_i(c, 5);
-    char fmt8[1024], out8[4096];
+    char fmt8[2048], out8[8192];
     win32_w16_to_u8(wfmt, fmt8, sizeof(fmt8));
-    int n = win32_vfmt(out8, sizeof(out8), fmt8, va);
+    int n = win32_wvfmt(out8, sizeof(out8), fmt8, va);
+    if (wdst && cap > 0) win32_u8_to_w16(out8, wdst, cap);
+    c->rax = (uint64_t)(int64_t)n;
+}
+static void w_stdio_common_vsnwprintf_s(CPU64 *c, void *ud) {
+    (void)ud;
+    /* (opts, wdst, cap, maxcount, wfmt, locale, va_list) */
+    uint16_t *wdst = (uint16_t *)(uintptr_t)c->rdx;
+    size_t cap = (size_t)c->r8;
+    size_t maxc = (size_t)c->r9;
+    const uint16_t *wfmt = (const uint16_t *)(uintptr_t)win64_arg_i(c, 4);
+    uint64_t va = win64_arg_i(c, 6);
+    if (maxc != (size_t)-1 && maxc + 1 < cap) cap = maxc + 1;
+    char fmt8[2048], out8[8192];
+    win32_w16_to_u8(wfmt, fmt8, sizeof(fmt8));
+    int n = win32_wvfmt(out8, sizeof(out8), fmt8, va);
     if (wdst && cap > 0) win32_u8_to_w16(out8, wdst, cap);
     c->rax = (uint64_t)(int64_t)n;
 }
 static void w_stdio_common_vfwprintf(CPU64 *c, void *ud) {
     (void)ud;
     FILE *f = win32_file_ptr(c->rdx);
-    char fmt8[1024], out8[4096];
+    char fmt8[2048], out8[8192];
     win32_w16_to_u8((const uint16_t *)(uintptr_t)c->r8, fmt8, sizeof(fmt8));
-    int n = win32_vfmt(out8, sizeof(out8), fmt8, win64_arg_i(c, 4));
+    int n = win32_wvfmt(out8, sizeof(out8), fmt8, win64_arg_i(c, 4));
     if (f && n > 0) fwrite(out8, 1, (size_t)(n < (int)sizeof(out8) ? n : (int)sizeof(out8) - 1), f);
     c->rax = (uint64_t)(int64_t)n;
 }
@@ -1415,6 +1431,7 @@ void rt_register_win32_ucrt(void) {
     REG("__stdio_common_vsnprintf_s", w_stdio_common_vsnprintf_s);
     REG("__stdio_common_vswprintf", w_stdio_common_vswprintf);
     REG("__stdio_common_vswprintf_s", w_stdio_common_vswprintf);
+    REG("__stdio_common_vsnwprintf_s", w_stdio_common_vsnwprintf_s);
     REG("__stdio_common_vfwprintf", w_stdio_common_vfwprintf);
     REG("__stdio_common_vsscanf", w_stdio_common_vsscanf);
     REG("_fseeki64", w_fseeki64); REG("_ftelli64", w_ftelli64);
