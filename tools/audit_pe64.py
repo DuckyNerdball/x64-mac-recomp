@@ -205,6 +205,12 @@ def preflight_scan(target: str) -> dict:
         kind = prep32.detect_binary_kind(main_file)
         pe = _inspect_pe_headers(main_file)
         if pe["is_pe"]:
+            if main_file.lower().endswith(".img"):
+                blockers.append({
+                    "code": "INTERNAL_IMG",
+                    "title": "Internal memory image (.img)",
+                    "detail": "Drop the original .exe or game folder instead of an internal prep .img file.",
+                })
             if pe["subsystem"] == 1 or main_file.lower().endswith(".sys"):
                 blockers.append({
                     "code": "KERNEL_DRIVER",

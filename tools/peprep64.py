@@ -261,30 +261,34 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
 
     # Parse Export Directory
     exp_rva, exp_sz = data_dirs[DIR_EXPORT]
-    if exp_rva and exp_sz:
+    if exp_rva and exp_sz and exp_rva + 40 <= len(mod.mem):
         (
             _flags, _ts, _maj, _min, _name_rva, ord_base,
             num_funcs, num_names, addr_funcs_rva, addr_names_rva, addr_ords_rva,
         ) = struct.unpack_from("<IIHHIIIIIII", mod.mem, exp_rva)
 
-        for ord_idx in range(num_funcs):
-            fn_rva = mod.r32(addr_funcs_rva + ord_idx * 4)
-            if fn_rva == 0:
-                continue
-            if not (exp_rva <= fn_rva < exp_rva + exp_sz):
-                mod.ordinal_exports[ord_base + ord_idx] = base + fn_rva
+        if addr_funcs_rva + num_funcs * 4 <= len(mod.mem):
+            for ord_idx in range(num_funcs):
+                fn_rva = mod.r32(addr_funcs_rva + ord_idx * 4)
+                if fn_rva == 0:
+                    continue
+                if not (exp_rva <= fn_rva < exp_rva + exp_sz):
+                    mod.ordinal_exports[ord_base + ord_idx] = base + fn_rva
 
-        for i in range(num_names):
-            name_rva = mod.r32(addr_names_rva + i * 4)
-            ord_idx = struct.unpack_from("<H", mod.mem, addr_ords_rva + i * 2)[0]
-            sname = read_cstr(mod.mem, name_rva)
-            if not sname or ord_idx >= num_funcs:
-                continue
-            fn_rva = mod.r32(addr_funcs_rva + ord_idx * 4)
-            if exp_rva <= fn_rva < exp_rva + exp_sz:
-                mod.forwarders[sname] = read_cstr(mod.mem, fn_rva)
-            else:
-                mod.exports[sname] = base + fn_rva
+        if addr_names_rva + num_names * 4 <= len(mod.mem) and addr_ords_rva + num_names * 2 <= len(mod.mem):
+            for i in range(num_names):
+                name_rva = mod.r32(addr_names_rva + i * 4)
+                ord_idx = struct.unpack_from("<H", mod.mem, addr_ords_rva + i * 2)[0]
+                if name_rva >= len(mod.mem):
+                    continue
+                sname = read_cstr(mod.mem, name_rva)
+                if not sname or ord_idx >= num_funcs or addr_funcs_rva + ord_idx * 4 + 4 > len(mod.mem):
+                    continue
+                fn_rva = mod.r32(addr_funcs_rva + ord_idx * 4)
+                if exp_rva <= fn_rva < exp_rva + exp_sz:
+                    mod.forwarders[sname] = read_cstr(mod.mem, fn_rva)
+                else:
+                    mod.exports[sname] = base + fn_rva
 
     # Parse TLS Directory (addresses already relocated via .reloc!)
     tls_rva, tls_sz = data_dirs[DIR_TLS]
