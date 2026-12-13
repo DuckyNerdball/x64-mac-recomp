@@ -491,7 +491,7 @@ static void d9_ensure_tex_mtl(D3D9Tex *tx) {
 }
 static void d9s_LockRect(CPU64 *c, void *ud) {
     (void)ud;
-    uint32_t self = x86_arg(c, 0), lr = x86_arg(c, 1); stdcall_clean(c, 4);
+    uint32_t self = x86_arg(c, 0), lr = x86_arg(c, 1), prect = x86_arg(c, 2); stdcall_clean(c, 4);
     uint32_t id = self ? R32(self + 4U) : 0;
     if (id < 1U || id >= D3D9_MAX_SURFS || !g_d3d9_surfs[id].used || !lr) { c->rax = 0x80070057U; return; }
     D3D9Surf *sf = &g_d3d9_surfs[id];
@@ -513,8 +513,18 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
                           mipmapLevel:0];
             }
         }
+        uint32_t ptr = tx->guest_va;
+        if (prect && !d9_fmt_is_bc(tx->fmt)) {
+            int32_t rl = (int32_t)R32(prect + 0), rt = (int32_t)R32(prect + 4);
+            if (rl > 0 || rt > 0) {
+                size_t bpp = pitch / (size_t)(tx->w > 0 ? tx->w : 1);
+                if (rl < 0) rl = 0;
+                if (rt < 0) rt = 0;
+                if (rl < tx->w && rt < tx->h) ptr += (uint32_t)((size_t)rt * pitch + (size_t)rl * bpp);
+            }
+        }
         W32(lr + 0, (uint32_t)pitch);
-        W32(lr + 4, tx->guest_va);
+        W32(lr + 4, ptr);
     } else {
         if (!sf->guest_va) sf->guest_va = rt_alloc32((size_t)g_d3d9.w * (size_t)g_d3d9.h * 4U);
         d3d9_readback_rt();

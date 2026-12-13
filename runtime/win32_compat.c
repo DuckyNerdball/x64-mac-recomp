@@ -1327,6 +1327,39 @@ static void w_InitSecurityInterfaceA(CPU64 *c, void *ud) {
     c->rax = (uint64_t)(uintptr_t)g_sec_fn_table;
 }
 
+static void w_GetSystemTimePreciseAsFileTime(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t ft = ((uint64_t)ts.tv_sec + 11644473600ULL) * 10000000ULL + (uint64_t)(ts.tv_nsec / 100);
+        W32(c->rcx, (uint32_t)ft);
+        W32(c->rcx + 4, (uint32_t)(ft >> 32));
+    }
+}
+static void w_QueryFullProcessImageNameA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t buf = c->r8, psize = c->r9;
+    const char *name = (g_rt_argc > 0 && g_rt_argv && g_rt_argv[0]) ? g_rt_argv[0] : "C:\\app.exe";
+    uint32_t cap = psize ? R32(psize) : 0;
+    size_t n = strlen(name);
+    if (!buf || !psize || cap == 0) { c->rax = 0; return; }
+    if (n >= cap) n = cap - 1;
+    memcpy((void *)(uintptr_t)buf, name, n);
+    W8(buf + n, 0);
+    W32(psize, (uint32_t)n);
+    c->rax = 1;
+}
+static void w_SetThreadDescription(CPU64 *c, void *ud) { (void)ud; c->rax = 0; /* S_OK */ }
+static void w_GetThreadDescription(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rdx) {
+        uint16_t *s = (uint16_t *)calloc(1, 2);
+        W64(c->rdx, (uint64_t)(uintptr_t)s);
+    }
+    c->rax = 0;
+}
+
 void rt_register_win32_compat(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
 
@@ -1353,6 +1386,11 @@ void rt_register_win32_compat(void) {
     REG("GetThreadPriorityBoost", w_GetThreadPriorityBoost);
     REG("GetUserDefaultLangID", w_GetUserDefaultLangID); REG("GetSystemDefaultLCID", w_GetSystemDefaultLCID);
     REG("GetThreadLocale", w_GetSystemDefaultLCID); REG("GetUserDefaultLocaleName", w_GetUserDefaultLocaleName);
+    REG("GetSystemDefaultLocaleName", w_GetUserDefaultLocaleName);
+    REG("GetSystemTimePreciseAsFileTime", w_GetSystemTimePreciseAsFileTime);
+    REG("QueryFullProcessImageNameA", w_QueryFullProcessImageNameA);
+    REG("SetThreadDescription", w_SetThreadDescription); REG("GetThreadDescription", w_GetThreadDescription);
+    REG("SetFileInformationByHandle", w_c_ret1); REG("DXGIGetDebugInterface1", w_c_ret_err5);
     REG("ResolveLocaleName", w_ResolveLocaleName); REG("GetThreadPreferredUILanguages", w_GetThreadPreferredUILanguages);
     REG("TzSpecificLocalTimeToSystemTime", w_TzSpecificLocalTimeToSystemTime);
     REG("VirtualAllocEx", w_VirtualAllocEx); REG("VirtualFreeEx", w_VirtualFreeEx);

@@ -108,6 +108,7 @@ typedef struct {
     uint32_t sel_bmp;
     uint32_t sel_brush;
     uint32_t sel_pen;
+    uint32_t sel_font;
     uint32_t text_color;
     uint32_t bk_color;
     int      bk_mode;
@@ -1017,6 +1018,7 @@ static void g32_SelectObject(CPU64 *c, void *ud) {
     if (o->kind == GDI32_BITMAP) { prev = dc->sel_bmp; dc->sel_bmp = hobj; }
     else if (o->kind == GDI32_BRUSH) { prev = dc->sel_brush; dc->sel_brush = hobj; }
     else if (o->kind == GDI32_PEN) { prev = dc->sel_pen; dc->sel_pen = hobj; }
+    else if (o->kind == GDI32_FONT) { prev = dc->sel_font; dc->sel_font = hobj; }
     c->rax = prev ? prev : hobj;
 }
 static void g32_DeleteObject(CPU64 *c, void *ud) {
@@ -1421,7 +1423,19 @@ static void g32_CreateBitmap(CPU64 *c, void *ud) {
     if (o) { o->w = w; o->h = h; o->pixels = (uint32_t *)calloc((size_t)w * (size_t)h, 4U); }
     c->rax = hb;
 }
-static void g32_CreateFontA(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 14); c->rax = gdi_alloc_handle(GDI32_FONT); }
+static void g32_CreateFontCommon(CPU64 *c) {
+    int fh = (int)(int32_t)x86_arg(c, 0);
+    stdcall_clean(c, 14);
+    if (fh < 0) fh = -fh;
+    if (fh < 8) fh = 16;
+    if (fh > 128) fh = 128;
+    uint32_t hf = gdi_alloc_handle(GDI32_FONT);
+    Gdi32Obj *o = gdi_from_handle(hf);
+    if (o) o->h = fh;
+    c->rax = hf;
+}
+static void g32_CreateFontA(CPU64 *c, void *ud) { (void)ud; g32_CreateFontCommon(c); }
+static void g32_CreateFontW(CPU64 *c, void *ud) { (void)ud; g32_CreateFontCommon(c); }
 static void g32_GetTextColor(CPU64 *c, void *ud) {
     (void)ud; Gdi32DC *dc = dc_from_hdc(x86_arg(c, 0)); stdcall_clean(c, 1);
     c->rax = dc ? dc->text_color : 0U;
@@ -1436,26 +1450,93 @@ static void g32_GetTextExtentPoint32A(CPU64 *c, void *ud) {
     if (psz) { W32(psz + 0, (uint32_t)(len > 0 ? len * 8 : 8)); W32(psz + 4, 16U); }
     c->rax = 1;
 }
-static void g32_GetTextMetricsA(CPU64 *c, void *ud) {
-    (void)ud;
-    uint32_t tm = x86_arg(c, 1); stdcall_clean(c, 2);
+static void g32_GetTextMetricsCommon(CPU64 *c, size_t sz) {
+    uint32_t hdc = x86_arg(c, 0), tm = x86_arg(c, 1); stdcall_clean(c, 2);
+    Gdi32DC *dc = dc_from_hdc(hdc);
+    Gdi32Obj *fo = dc ? gdi_from_handle(dc->sel_font) : NULL;
+    uint32_t fh = (fo && fo->h > 0) ? (uint32_t)fo->h : 16U;
+    uint32_t asc = (fh * 4U) / 5U, desc = fh - asc, cw = (fh * 3U) / 5U;
+    if (cw < 6U) cw = 6U;
     if (tm) {
-        memset(RT_PTR(tm), 0, 56);
-        W32(tm + 0, 16U); W32(tm + 4, 13U); W32(tm + 8, 3U); W32(tm + 20, 8U); W32(tm + 24, 16U);
+        memset(RT_PTR(tm), 0, sz);
+        W32(tm + 0, fh); W32(tm + 4, asc); W32(tm + 8, desc);
+        W32(tm + 20, cw); W32(tm + 24, fh);
     }
     c->rax = 1;
 }
+static void g32_GetTextMetricsA(CPU64 *c, void *ud) { (void)ud; g32_GetTextMetricsCommon(c, 56); }
+static void g32_GetTextMetricsW(CPU64 *c, void *ud) { (void)ud; g32_GetTextMetricsCommon(c, 60); }
 static void g32_GetCharABCWidths(CPU64 *c, void *ud) {
     (void)ud;
-    uint32_t first = x86_arg(c, 1), last = x86_arg(c, 2), out = x86_arg(c, 3); stdcall_clean(c, 4);
+    uint32_t hdc = x86_arg(c, 0), first = x86_arg(c, 1), last = x86_arg(c, 2), out = x86_arg(c, 3);
+    stdcall_clean(c, 4);
+    Gdi32DC *dc = dc_from_hdc(hdc);
+    Gdi32Obj *fo = dc ? gdi_from_handle(dc->sel_font) : NULL;
+    uint32_t cw = (fo && fo->h > 0) ? ((uint32_t)fo->h * 3U) / 5U : 9U;
+    if (cw < 6U) cw = 6U;
     if (out && last >= first && last - first < 1024U) {
         for (uint32_t i = 0; i <= last - first; i++) {
-            W32(out + i * 12U + 0, 0U); W32(out + i * 12U + 4, 8U); W32(out + i * 12U + 8, 1U);
+            uint32_t ch = first + i;
+            uint32_t b = (ch == ' ') ? (cw / 2U) : cw;
+            W32(out + i * 12U + 0, 0U); W32(out + i * 12U + 4, b); W32(out + i * 12U + 8, 1U);
         }
     }
     c->rax = 1;
 }
-static void g32_ExtTextOut(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 8); c->rax = 1; }
+static void g32_ExtTextOutCommon(CPU64 *c, int wide) {
+    uint32_t hdc = x86_arg(c, 0);
+    int x = (int)(int32_t)x86_arg(c, 1), y = (int)(int32_t)x86_arg(c, 2);
+    uint32_t opts = x86_arg(c, 3), lprc = x86_arg(c, 4), sp = x86_arg(c, 5);
+    int len = (int)(int32_t)x86_arg(c, 6);
+    stdcall_clean(c, 8);
+    Gdi32DC *dc = dc_from_hdc(hdc);
+    int sw = 0, sh = 0;
+    uint32_t *pix = dc_get_surface(dc, &sw, &sh);
+    if (pix) {
+        if ((opts & 2U /* ETO_OPAQUE */) && lprc) {
+            int l = (int)(int32_t)R32(lprc + 0), t = (int)(int32_t)R32(lprc + 4);
+            int r = (int)(int32_t)R32(lprc + 8), b = (int)(int32_t)R32(lprc + 12);
+            if (l < 0) l = 0;
+            if (t < 0) t = 0;
+            if (r > sw) r = sw;
+            if (b > sh) b = sh;
+            uint32_t bg = colorref_to_argb(dc->bk_color) & 0x00FFFFFFU;
+            for (int py = t; py < b; py++)
+                for (int px = l; px < r; px++)
+                    pix[(size_t)py * (size_t)sw + (size_t)px] = bg;
+        }
+        if (sp && len > 0) {
+            char buf[512];
+            if (wide) {
+                int k = 0;
+                for (int i = 0; i < len && k < (int)sizeof(buf) - 4; i++) {
+                    uint16_t ch = R16(sp + (uint32_t)i * 2U);
+                    if (ch == 0) break;
+                    if (ch < 0x80U) buf[k++] = (char)ch;
+                    else if (ch < 0x800U) {
+                        buf[k++] = (char)(0xC0U | (ch >> 6));
+                        buf[k++] = (char)(0x80U | (ch & 0x3FU));
+                    } else {
+                        buf[k++] = (char)(0xE0U | (ch >> 12));
+                        buf[k++] = (char)(0x80U | ((ch >> 6) & 0x3FU));
+                        buf[k++] = (char)(0x80U | (ch & 0x3FU));
+                    }
+                }
+                buf[k] = '\0';
+            } else {
+                const char *s = x86_cstr(sp);
+                size_t n = (size_t)len;
+                if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+                if (s && n) memcpy(buf, s, n);
+                buf[n] = '\0';
+            }
+            if (buf[0]) mac32_native_draw_text_argb(pix, sw, sh, x, y, buf, colorref_to_argb(dc->text_color));
+        }
+    }
+    c->rax = 1;
+}
+static void g32_ExtTextOutA(CPU64 *c, void *ud) { (void)ud; g32_ExtTextOutCommon(c, 0); }
+static void g32_ExtTextOutW(CPU64 *c, void *ud) { (void)ud; g32_ExtTextOutCommon(c, 1); }
 static void g32_GetGlyphOutlineA(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t gm = x86_arg(c, 3); stdcall_clean(c, 7);
@@ -1525,13 +1606,14 @@ static const Shim32Entry k_win32_ui32_shims[] = {
     {"SetBkMode", g32_SetBkMode}, {"SetTextColor", g32_SetTextColor}, {"SetBkColor", g32_SetBkColor},
     {"GetDeviceCaps", g32_GetDeviceCaps},
     {"GetObjectA", g32_GetObject}, {"GetObjectW", g32_GetObject}, {"GetDIBits", g32_GetDIBits},
-    {"SetDIBits", u32_ret0_7}, {"CreateBitmap", g32_CreateBitmap}, {"CreateFontA", g32_CreateFontA},
+    {"SetDIBits", u32_ret0_7}, {"CreateBitmap", g32_CreateBitmap}, {"CreateFontA", g32_CreateFontA}, {"CreateFontW", g32_CreateFontW},
     {"CreateRectRgn", u32_ret1_4}, {"SetRectRgn", u32_ret1_5},
-    {"ExtTextOutA", g32_ExtTextOut}, {"ExtTextOutW", g32_ExtTextOut},
+    {"ExtTextOutA", g32_ExtTextOutA}, {"ExtTextOutW", g32_ExtTextOutW},
     {"GetBkColor", g32_GetBkColor}, {"GetTextColor", g32_GetTextColor},
     {"GetCharABCWidthsA", g32_GetCharABCWidths}, {"GetCharABCWidthsW", g32_GetCharABCWidths},
-    {"GetGlyphOutlineA", g32_GetGlyphOutlineA},
-    {"GetTextExtentPoint32A", g32_GetTextExtentPoint32A}, {"GetTextMetricsA", g32_GetTextMetricsA},
+    {"GetGlyphOutlineA", g32_GetGlyphOutlineA}, {"GetGlyphOutlineW", g32_GetGlyphOutlineA},
+    {"GetTextExtentPoint32A", g32_GetTextExtentPoint32A}, {"GetTextExtentPoint32W", g32_GetTextExtentPoint32A},
+    {"GetTextMetricsA", g32_GetTextMetricsA}, {"GetTextMetricsW", g32_GetTextMetricsW},
     {"AddFontMemResourceEx", u32_ret1_4}, {"RemoveFontMemResourceEx", u32_ret1_1}, {"RemoveFontResourceA", u32_ret1_1},
     {"AddFontResourceA", u32_ret1_1}, {"EnumFontFamiliesExA", u32_ret0_5},
     {"MoveToEx", u32_ret1_4}, {"Polygon", u32_ret1_3}, {"Polyline", u32_ret1_3},

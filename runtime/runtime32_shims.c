@@ -2421,7 +2421,12 @@ static void w32_build_cmdline(char *out, size_t cap) {
     if (env_cl && env_cl[0]) { snprintf(out, cap, "%s", env_cl); return; }
     char exe[512];
     w32_build_mod_path(0, exe, sizeof(exe));
-    snprintf(out, cap, "\"%s\"", exe);
+    size_t pos = (size_t)snprintf(out, cap, "\"%s\"", exe);
+    for (int i = 1; i < g_rt_argc && g_rt_argv && g_rt_argv[i] && pos + 4 < cap; i++) {
+        const char *a = g_rt_argv[i];
+        int need_q = (strchr(a, ' ') != NULL || strchr(a, '\t') != NULL);
+        pos += (size_t)snprintf(out + pos, cap - pos, need_q ? " \"%s\"" : " %s", a);
+    }
 }
 static void w32_GetCommandLineA(CPU64 *c, void *ud) {
     (void)ud;
@@ -2935,6 +2940,8 @@ void rt_register_x86_32(void) {
     REG("LeaveCriticalSection", w32_LeaveCs);
     REG("DeleteCriticalSection", w32_DeleteCs);
     REG("GetSystemTimeAsFileTime", w32_GetSystemTimeAsFileTime);
+    REG("GetSystemTimePreciseAsFileTime", w32_GetSystemTimeAsFileTime);
+    REG("SetThreadDescription", w32_ret0_2s);
     REG("IsProcessorFeaturePresent", w32_IsProcessorFeaturePresent);
     REG("FlsAlloc", w32_FlsAlloc);
     REG("FlsGetValue", w32_TlsGetValue);
