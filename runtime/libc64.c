@@ -310,11 +310,13 @@ static void sh_mmap(CPU64 *c, void *ud) {
     if (lf & 0x02) mf |= MAP_PRIVATE;
     if (lf & 0x10) mf |= MAP_FIXED;
     if (lf & 0x20) mf |= MAP_ANON;
-    void *p = mmap((void *)(uintptr_t)c->rdi, (size_t)c->rsi, (int)c->rdx, mf, (int)c->r8, (off_t)c->r9);
+    /* Strip PROT_EXEC so guest RWX JIT buffers work under Apple Silicon W^X via dyn_x86_64. */
+    int prot = (int)c->rdx & ~PROT_EXEC;
+    void *p = mmap((void *)(uintptr_t)c->rdi, (size_t)c->rsi, prot, mf, (int)c->r8, (off_t)c->r9);
     c->rax = (uint64_t)(uintptr_t)p;
 }
 static void sh_munmap(CPU64 *c, void *ud)   { (void)ud; c->rax = (uint64_t)(int64_t)munmap((void *)(uintptr_t)c->rdi, (size_t)c->rsi); }
-static void sh_mprotect(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)mprotect((void *)(uintptr_t)c->rdi, (size_t)c->rsi, (int)c->rdx); }
+static void sh_mprotect(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)mprotect((void *)(uintptr_t)c->rdi, (size_t)c->rsi, (int)c->rdx & ~PROT_EXEC); }
 
 /* ---- Time ---- */
 static void sh_clock_gettime(CPU64 *c, void *ud) {

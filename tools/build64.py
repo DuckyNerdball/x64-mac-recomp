@@ -175,7 +175,7 @@ def build_elf64(
         rt_sources = [
             os.path.join(RUNTIME_DIR, name)
             for name in (
-                "runtime64.c", "libc64.c", "sdl2_64.c", "vulkan64.c", "opengl64.c",
+                "runtime64.c", "dyn_x86_64.c", "libc64.c", "sdl2_64.c", "vulkan64.c", "opengl64.c",
                 "win32_64.c", "win32_seh.c", "win32_crt_extra.c", "win32_steam.c", "win32_eos.c", "win32_net.c",
                 "win32_gdi.c", "win32_audio.c", "win32_godot.c", "win32_ucrt.c", "win32_compat.c", "hostfxr_dotnet64.c",
                 "cairo_pango64.c", "v8_jsc64.c", "mono_bridge64.c",

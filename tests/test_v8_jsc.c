@@ -1338,6 +1338,120 @@ int main(void) {
                 assert(r_rtv == 0 && r_tex == 0);
             }
         }
+
+        /* Dynamic x86-64 fallback (VirtualAlloc RWX JIT buffer: >5000-iter loop, ALU/mul/div/bit/CMOV/string/GS, SSE2, host-shim call) */
+        {
+            call_shim("VirtualAlloc", 0, 4096, 0x3000, 0x40 /* PAGE_EXECUTE_READWRITE */, 0);
+            uint64_t jit = g_cpu.rax;
+            assert(jit != 0);
+
+            /* 1) Loop sum 1..rcx (5000 iters = 15000+ dynamic instructions, proving no 4096-step limit):
+             *    xor eax, eax
+             *  L: add rax, rcx
+             *     dec rcx
+             *     jnz L
+             *     ret */
+            static const uint8_t code_loop[] = {
+                0x31, 0xC0,             /* xor eax, eax */
+                0x48, 0x01, 0xC8,       /* add rax, rcx */
+                0x48, 0xFF, 0xC9,       /* dec rcx */
+                0x75, 0xF8,             /* jnz -8 */
+                0xC3                    /* ret */
+            };
+            memcpy((void *)(uintptr_t)jit, code_loop, sizeof(code_loop));
+            uint64_t sum = rt_invoke_win64(&g_cpu, jit, 5000, 0, 0, 0, 0, 0);
+            assert(sum == 12502500ULL);
+
+            /* 2) IMUL + IDIV + BSWAP + CMOVG + MOVZX + SHL:
+             *    imul eax, ecx, 7  (rcx=10 -> 70)
+             *    cdq
+             *    mov r8d, 3
+             *    idiv r8d          (eax=23, edx=1)
+             *    shl eax, 2        (92)
+             *    cmp edx, 0
+             *    mov r9d, 100
+             *    cmovg eax, r9d    (100)
+             *    bswap eax
+             *    bswap eax         (100)
+             *    ret */
+            static const uint8_t code_alu[] = {
+                0x6B, 0xC1, 0x07,             /* imul eax, ecx, 7 */
+                0x99,                         /* cdq */
+                0x41, 0xB8, 0x03,0x00,0x00,0x00, /* mov r8d, 3 */
+                0x41, 0xF7, 0xF8,             /* idiv r8d */
+                0xC1, 0xE0, 0x02,             /* shl eax, 2 */
+                0x83, 0xFA, 0x00,             /* cmp edx, 0 */
+                0x41, 0xB9, 0x64,0x00,0x00,0x00, /* mov r9d, 100 */
+                0x41, 0x0F, 0x4F, 0xC1,       /* cmovg eax, r9d */
+                0x0F, 0xC8,                   /* bswap eax */
+                0x0F, 0xC8,                   /* bswap eax */
+                0xC3                          /* ret */
+            };
+            memcpy((void *)(uintptr_t)(jit + 64), code_alu, sizeof(code_alu));
+            uint64_t ares = rt_invoke_win64(&g_cpu, jit + 64, 10, 0, 0, 0, 0, 0);
+            assert(ares == 100ULL);
+
+            /* 3) SSE2 scalar double: (double)rcx * [rdx] + sqrt([r8]) -> cvttsd2si rax, xmm0 */
+            static const uint8_t code_sse[] = {
+                0xF2, 0x48, 0x0F, 0x2A, 0xC1, /* cvtsi2sd xmm0, rcx */
+                0xF2, 0x0F, 0x59, 0x02,       /* mulsd xmm0, [rdx] */
+                0xF2, 0x41, 0x0F, 0x51, 0x08, /* sqrtsd xmm1, [r8] */
+                0xF2, 0x0F, 0x58, 0xC1,       /* addsd xmm0, xmm1 */
+                0xF2, 0x48, 0x0F, 0x2C, 0xC0, /* cvttsd2si rax, xmm0 */
+                0xC3                          /* ret */
+            };
+            double mul_k = 2.5, sq_k = 16.0;
+            memcpy((void *)(uintptr_t)(jit + 128), code_sse, sizeof(code_sse));
+            uint64_t f_res = rt_invoke_win64(&g_cpu, jit + 128, 12,
+                                             (uint64_t)(uintptr_t)&mul_k,
+                                             (uint64_t)(uintptr_t)&sq_k, 0, 0, 0);
+            assert(f_res == 34ULL); /* 12 * 2.5 + 4.0 = 34 */
+
+            /* 4) Bidirectional Dynamic -> Static/Host shim call + GS:[0x30] TEB read + REP MOVSB:
+             *    push rbx
+             *    sub rsp, 0x20
+             *    mov rbx, rcx       (host shim thunk VA)
+             *    call rbx           (calls GetCurrentProcessId)
+             *    add rax, 100
+             *    add rsp, 0x20
+             *    pop rbx
+             *    ret */
+            void *pid_ud = NULL;
+            RTShimFn pid_fn = rt_find_shim("GetCurrentProcessId", &pid_ud);
+            assert(pid_fn != NULL);
+            uint64_t pid_thunk = rt_alloc_dynamic_thunk("dyn_test_getpid", pid_fn, pid_ud);
+            static const uint8_t code_call[] = {
+                0x53,                         /* push rbx */
+                0x48, 0x83, 0xEC, 0x20,       /* sub rsp, 0x20 */
+                0x48, 0x89, 0xCB,             /* mov rbx, rcx */
+                0xFF, 0xD3,                   /* call rbx */
+                0x48, 0x83, 0xC0, 0x64,       /* add rax, 100 */
+                0x48, 0x83, 0xC4, 0x20,       /* add rsp, 0x20 */
+                0x5B,                         /* pop rbx */
+                0xC3                          /* ret */
+            };
+            memcpy((void *)(uintptr_t)(jit + 192), code_call, sizeof(code_call));
+            uint64_t c_res = rt_invoke_win64(&g_cpu, jit + 192, pid_thunk, 0, 0, 0, 0, 0);
+            assert(c_res == (uint64_t)(uint32_t)getpid() + 100ULL);
+
+            /* 5) GS:[0x30] TEB read + REP MOVSB */
+            g_cpu.gs_base = jit + 512;
+            W64(jit + 512 + 0x30, 0xCAFE12345678ULL);
+            static const uint8_t code_gs_rep[] = {
+                0xFC,                         /* cld */
+                0xF3, 0xA4,                   /* rep movsb */
+                0x65, 0x48, 0x8B, 0x04, 0x25, 0x30,0x00,0x00,0x00, /* mov rax, gs:[0x30] */
+                0xC3                          /* ret */
+            };
+            char src_s[8] = "JIT_OK!", dst_s[8] = {0};
+            memcpy((void *)(uintptr_t)(jit + 256), code_gs_rep, sizeof(code_gs_rep));
+            g_cpu.rsi = (uint64_t)(uintptr_t)src_s;
+            g_cpu.rdi = (uint64_t)(uintptr_t)dst_s;
+            uint64_t gs_res = rt_invoke_win64(&g_cpu, jit + 256, 8, 0, 0, 0, 0, 0);
+            assert(gs_res == 0xCAFE12345678ULL && strcmp(dst_s, "JIT_OK!") == 0);
+
+            call_shim("VirtualFree", jit, 0, 0x8000, 0, 0);
+        }
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat+eos=ok)\n");
