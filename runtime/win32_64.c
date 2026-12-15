@@ -101,23 +101,37 @@ typedef enum {
 } WinHandleKind;
 
 typedef struct {
-    WinHandleKind kind;
-    pthread_t     tid;
-    int           joined;
-    int           finished;
-    int           ev_signaled;
-    int           ev_manual;
-    int           fd;
-    int32_t       sem_count;
-    int32_t       sem_max;
+    WinHandleKind  kind;
+    pthread_t      tid;
+    pthread_cond_t ev_cv;
+    int            joined;
+    int            finished;
+    int            detached;
+    int            suspended;
+    int            waiters;
+    int            closed;
+    int            ev_signaled;
+    int            ev_manual;
+    int            fd;
+    int32_t        sem_count;
+    int32_t        sem_max;
 } WinHandleObj;
 
 static pthread_mutex_t g_wh_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_wh_cv = PTHREAD_COND_INITIALIZER;
+static int             g_wh_multi_waiters = 0;
 static WinHandleObj   *g_wh_slots[8192];
 static uint32_t        g_wh_next = 0;
 
+static void wh_free_locked(WinHandleObj *ho) {
+    if (!ho || !ho->closed || ho->waiters > 0) return;
+    if (ho->kind == WH_THREAD && !ho->finished) return;
+    pthread_cond_destroy(&ho->ev_cv);
+    free(ho);
+}
+
 static uint64_t wh_alloc(WinHandleObj *obj) {
+    pthread_cond_init(&obj->ev_cv, NULL);
     pthread_mutex_lock(&g_wh_mu);
     for (uint32_t i = 0; i < 8192; i++) {
         uint32_t idx = (g_wh_next + i) & 8191;
@@ -129,6 +143,7 @@ static uint64_t wh_alloc(WinHandleObj *obj) {
         }
     }
     pthread_mutex_unlock(&g_wh_mu);
+    pthread_cond_destroy(&obj->ev_cv);
     return 0;
 }
 
@@ -155,7 +170,7 @@ static inline uint32_t cs_hash(uint64_t a) {
     return (uint32_t)a & CS_HASH_MASK;
 }
 
-static pthread_mutex_t *lookup_cs(uint64_t addr) {
+pthread_mutex_t *win32_lookup_cs(uint64_t addr) {
     uint64_t key = addr ? addr : 1ULL;
     uint32_t idx = cs_hash(key);
     /* Lock-free fast path (release/acquire on mu pointer). */
@@ -345,7 +360,7 @@ static int is_host_system_dll(const char *name) {
         "uiautomationcore", "uxtheme", "xinput1_4", "xinput1_3", "xinput9_1_0",
         "opengl32", "glu32", "d3d12", "psapi", "setupapi", "comdlg32", "comctl32",
         "msvcp140", "vcruntime140_1", "dinput8", "d3dcompiler_47",
-        "xaudio2_9", "xaudio2_8", "xaudio2_7", "openal32", "wlanapi", "netapi32",
+        "xaudio2_9", "xaudio2_9redist", "xaudio2_8", "xaudio2_7", "x3daudio1_7", "xapofx1_5", "openal32", "wlanapi", "netapi32",
         "secur32", "powrprof", "wtsapi32", "pdh", "propsys", "mfplat", "mfreadwrite",
         "ncrypt", "normaliz", "mswsock", "dnsapi", "cryptsp", "rsaenh", "userenv",
         "libfreetype-6", "libfontconfig-1", "libfbxsdk",
@@ -409,6 +424,37 @@ static void w_GetModuleHandleW(CPU64 *c, void *ud) {
 static void w_LoadLibraryA(CPU64 *c, void *ud) { w_GetModuleHandleA(c, ud); }
 static void w_LoadLibraryW(CPU64 *c, void *ud) { w_GetModuleHandleW(c, ud); }
 static void w_FreeLibrary(CPU64 *c, void *ud)  { (void)ud; c->rax = 1; }
+
+static void w_SearchPathW(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rdx) { c->rax = 0; return; }
+    char name[260], ext[32];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, name, sizeof(name));
+    ext[0] = '\0';
+    if (c->r8) win32_w16_to_u8((const uint16_t *)(uintptr_t)c->r8, ext, sizeof(ext));
+    char full[300];
+    snprintf(full, sizeof(full), "%s%s", name, (!strchr(name, '.') && ext[0]) ? ext : "");
+    if (!rt_find_module_base(full) && !is_host_system_dll(full)) {
+        char pbuf[512];
+        win32_path_to_posix(full, pbuf, sizeof(pbuf));
+        struct stat st;
+        if (stat(pbuf, &st) != 0) { c->rax = 0; return; }
+    }
+    char out[320];
+    const char *base = full;
+    for (const char *p = full; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+    int n = snprintf(out, sizeof(out), "C:\\Windows\\System32\\%s", base);
+    uint32_t cap = (uint32_t)c->r9;
+    uint64_t dst = win64_arg_i(c, 4);
+    uint64_t file_part_out = win64_arg_i(c, 5);
+    if (dst && cap > (uint32_t)n) {
+        for (int i = 0; i <= n; i++) W16(dst + (uint64_t)i * 2ULL, (uint8_t)out[i]);
+        if (file_part_out) W64(file_part_out, dst + 20ULL * 2ULL); /* offset of base after C:\Windows\System32\ */
+        c->rax = (uint32_t)n;
+    } else {
+        c->rax = (uint32_t)(n + 1);
+    }
+}
 
 static void w_GetProcAddress(CPU64 *c, void *ud) {
     (void)ud;
@@ -544,31 +590,33 @@ static void w_GetSystemInfo(CPU64 *c, void *ud) {
 }
 
 /* CriticalSection */
-static void w_InitializeCriticalSection(CPU64 *c, void *ud) { (void)ud; lookup_cs(c->rcx); }
-static void w_InitializeCriticalSectionAndSpinCount(CPU64 *c, void *ud) { (void)ud; lookup_cs(c->rcx); c->rax = 1; }
-static void w_EnterCriticalSection(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_lock(lookup_cs(c->rcx)); }
-static void w_TryEnterCriticalSection(CPU64 *c, void *ud) { (void)ud; c->rax = (pthread_mutex_trylock(lookup_cs(c->rcx)) == 0) ? 1 : 0; }
-static void w_LeaveCriticalSection(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_unlock(lookup_cs(c->rcx)); }
+static void w_InitializeCriticalSection(CPU64 *c, void *ud) { (void)ud; win32_lookup_cs(c->rcx); }
+static void w_InitializeCriticalSectionAndSpinCount(CPU64 *c, void *ud) { (void)ud; win32_lookup_cs(c->rcx); c->rax = 1; }
+static void w_EnterCriticalSection(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_lock(win32_lookup_cs(c->rcx)); }
+static void w_TryEnterCriticalSection(CPU64 *c, void *ud) { (void)ud; c->rax = (pthread_mutex_trylock(win32_lookup_cs(c->rcx)) == 0) ? 1 : 0; }
+static void w_LeaveCriticalSection(CPU64 *c, void *ud)    { (void)ud; pthread_mutex_unlock(win32_lookup_cs(c->rcx)); }
 static void w_DeleteCriticalSection(CPU64 *c, void *ud)   { (void)ud; (void)c; }
 
 /* Threads & Events */
-typedef struct { uint64_t fn; uint64_t param; uint64_t tid_out; WinHandleObj *ho; } WinThreadStart;
+typedef struct { uint64_t fn; uint64_t param; WinHandleObj *ho; } WinThreadStart;
 
 static void *win_thread_tramp(void *p) {
     WinThreadStart st = *(WinThreadStart *)p;
     free(p);
-    if (st.tid_out) {
-        uint64_t tid = 0;
-        pthread_threadid_np(NULL, &tid);
-        W32(st.tid_out, (uint32_t)tid);
+    pthread_mutex_lock(&g_wh_mu);
+    while (st.ho->suspended > 0) {
+        pthread_cond_wait(&st.ho->ev_cv, &g_wh_mu);
     }
+    pthread_mutex_unlock(&g_wh_mu);
     CPU64 cpu;
     rt_init_thread_cpu(&cpu, 4 * 1024 * 1024);
     uint64_t r = rt_invoke_win64(&cpu, st.fn, st.param, 0, 0, 0, 0, 0);
     rt_destroy_thread_cpu(&cpu);
     pthread_mutex_lock(&g_wh_mu);
     st.ho->finished = 1;
-    pthread_cond_broadcast(&g_wh_cv);
+    pthread_cond_broadcast(&st.ho->ev_cv);
+    if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
+    wh_free_locked(st.ho);
     pthread_mutex_unlock(&g_wh_mu);
     return (void *)(uintptr_t)r;
 }
@@ -577,14 +625,21 @@ static void w_CreateThread(CPU64 *c, void *ud) {
     (void)ud;
     WinHandleObj *ho = (WinHandleObj *)calloc(1, sizeof(WinHandleObj));
     ho->kind = WH_THREAD;
+    uint32_t flags = (uint32_t)win64_arg_i(c, 4);
     uint64_t tid_out = win64_arg_i(c, 5);
+    ho->suspended = (flags & 0x4U) ? 1 : 0; /* CREATE_SUSPENDED */
     WinThreadStart *st = (WinThreadStart *)malloc(sizeof(WinThreadStart));
     st->fn = c->r8;
     st->param = c->r9;
-    st->tid_out = tid_out;
     st->ho = ho;
     uint64_t handle = wh_alloc(ho);
     if (!handle || pthread_create(&ho->tid, NULL, win_thread_tramp, st) != 0) {
+        if (handle) {
+            pthread_mutex_lock(&g_wh_mu);
+            g_wh_slots[handle - 0x100] = NULL;
+            pthread_mutex_unlock(&g_wh_mu);
+            pthread_cond_destroy(&ho->ev_cv);
+        }
         free(st); free(ho); c->rax = 0; return;
     }
     if (tid_out) {
@@ -593,6 +648,19 @@ static void w_CreateThread(CPU64 *c, void *ud) {
         W32(tid_out, (uint32_t)tid);
     }
     c->rax = handle;
+}
+static void w_ResumeThread(CPU64 *c, void *ud) {
+    (void)ud;
+    pthread_mutex_lock(&g_wh_mu);
+    WinHandleObj *ho = wh_get(c->rcx);
+    uint32_t prev = 0;
+    if (ho && ho->kind == WH_THREAD && ho->suspended > 0) {
+        prev = (uint32_t)ho->suspended;
+        ho->suspended--;
+        if (ho->suspended == 0) pthread_cond_broadcast(&ho->ev_cv);
+    }
+    pthread_mutex_unlock(&g_wh_mu);
+    c->rax = prev;
 }
 
 static void w_CreateEventA(CPU64 *c, void *ud) {
@@ -617,7 +685,9 @@ static void w_SetEvent(CPU64 *c, void *ud) {
     WinHandleObj *ho = wh_get(c->rcx);
     if (!ho || ho->kind != WH_EVENT) { pthread_mutex_unlock(&g_wh_mu); c->rax = 0; return; }
     ho->ev_signaled = 1;
-    pthread_cond_broadcast(&g_wh_cv);
+    if (ho->ev_manual) pthread_cond_broadcast(&ho->ev_cv);
+    else               pthread_cond_signal(&ho->ev_cv);
+    if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
     pthread_mutex_unlock(&g_wh_mu);
     c->rax = 1;
 }
@@ -650,7 +720,9 @@ static void w_ReleaseSemaphore(CPU64 *c, void *ud) {
     }
     if (c->r8) W32(c->r8, (uint32_t)ho->sem_count);
     ho->sem_count += rel;
-    pthread_cond_broadcast(&g_wh_cv);
+    if (rel == 1) pthread_cond_signal(&ho->ev_cv);
+    else          pthread_cond_broadcast(&ho->ev_cv);
+    if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
     pthread_mutex_unlock(&g_wh_mu);
     c->rax = 1;
 }
@@ -708,14 +780,29 @@ static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int w
             pthread_mutex_unlock(&g_wh_mu);
             return 0x102; /* WAIT_TIMEOUT */
         }
-        if (has_timeout) {
-            int rc = pthread_cond_timedwait(&g_wh_cv, &g_wh_mu, &deadline);
+        WinHandleObj *single_ho = (count == 1) ? wh_get(handles[0]) : NULL;
+        if (single_ho) {
+            single_ho->waiters++;
+            int rc = has_timeout
+                ? pthread_cond_timedwait(&single_ho->ev_cv, &g_wh_mu, &deadline)
+                : pthread_cond_wait(&single_ho->ev_cv, &g_wh_mu);
+            single_ho->waiters--;
+            int was_closed = single_ho->closed;
+            wh_free_locked(single_ho);
+            if (rc == ETIMEDOUT || was_closed) {
+                pthread_mutex_unlock(&g_wh_mu);
+                return was_closed ? 0 : 0x102;
+            }
+        } else {
+            g_wh_multi_waiters++;
+            int rc = has_timeout
+                ? pthread_cond_timedwait(&g_wh_cv, &g_wh_mu, &deadline)
+                : pthread_cond_wait(&g_wh_cv, &g_wh_mu);
+            g_wh_multi_waiters--;
             if (rc == ETIMEDOUT) {
                 pthread_mutex_unlock(&g_wh_mu);
                 return 0x102;
             }
-        } else {
-            pthread_cond_wait(&g_wh_cv, &g_wh_mu);
         }
     }
 }
@@ -774,9 +861,16 @@ static void w_CloseHandle(CPU64 *c, void *ud) {
     WinHandleObj *ho = wh_get(c->rcx);
     if (!ho) { pthread_mutex_unlock(&g_wh_mu); c->rax = 1; return; }
     g_wh_slots[c->rcx - 0x100] = NULL;
+    ho->closed = 1;
+    int fd_to_close = (ho->kind == WH_FILE && ho->fd >= 0) ? ho->fd : -1;
+    if (ho->kind == WH_THREAD && !ho->joined && !ho->detached) {
+        ho->detached = 1;
+        pthread_detach(ho->tid);
+    }
+    pthread_cond_broadcast(&ho->ev_cv);
+    wh_free_locked(ho);
     pthread_mutex_unlock(&g_wh_mu);
-    if (ho->kind == WH_FILE && ho->fd >= 0) close(ho->fd);
-    free(ho);
+    if (fd_to_close >= 0) close(fd_to_close);
     c->rax = 1;
 }
 
@@ -1994,6 +2088,7 @@ static const Win32ShimEntry k_win32_64_shims[] = {
     { "LoadLibraryW",                         w_LoadLibraryW },
     { "LoadLibraryExA",                       w_LoadLibraryA },
     { "LoadLibraryExW",                       w_LoadLibraryW },
+    { "SearchPathW",                          w_SearchPathW },
     { "FreeLibrary",                          w_FreeLibrary },
     { "GetProcAddress",                       w_GetProcAddress },
     { "GetModuleFileNameA",                   w_GetModuleFileNameA },
@@ -2015,6 +2110,7 @@ static const Win32ShimEntry k_win32_64_shims[] = {
     { "DeleteCriticalSection",                w_DeleteCriticalSection },
     { "CreateThread",                         w_CreateThread },
     { "_beginthreadex",                       w_CreateThread },
+    { "ResumeThread",                         w_ResumeThread },
     { "CreateEventA",                         w_CreateEventA },
     { "CreateEventW",                         w_CreateEventA },
     { "CreateEventExA",                       w_CreateEventExA },

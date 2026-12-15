@@ -12,11 +12,18 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 #include <time.h>
 
 #define S_OK_HR        0x00000000U
 #define E_FAIL_HR      0x80004005U
 #define E_INVALIDARG_H 0x80070057U
+
+#if __has_feature(objc_arc)
+#define MTL_DROP(x) do { (x) = nil; } while (0)
+#else
+#define MTL_DROP(x) do { if (x) { [(x) release]; (x) = nil; } } while (0)
+#endif
 
 /* ---- COM Object Definitions (first field is ALWAYS guest lpVtbl ptr) ---- */
 typedef enum {
@@ -543,6 +550,152 @@ static MTLPrimitiveType d3d_to_mtl_prim(uint32_t topo) {
     }
 }
 
+static D3D11ContextObj *g_d3d11_ctxs[8];
+static int              g_d3d11_ctx_count = 0;
+static pthread_mutex_t  g_d3d11_mu;
+static pthread_once_t   g_d3d11_mu_once = PTHREAD_ONCE_INIT;
+
+static void d3d11_init_mutex(void) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&g_d3d11_mu, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+static inline void d3d11_lock(void) {
+    pthread_once(&g_d3d11_mu_once, d3d11_init_mutex);
+    pthread_mutex_lock(&g_d3d11_mu);
+}
+static inline void d3d11_unlock(void) {
+    pthread_mutex_unlock(&g_d3d11_mu);
+}
+
+static void ctx_end_pass(D3D11ContextObj *ctx);
+
+static void ctx_unbind_object(ComBase *b) {
+    if (!b) return;
+    for (int ci = 0; ci < g_d3d11_ctx_count; ci++) {
+        D3D11ContextObj *ctx = g_d3d11_ctxs[ci];
+        if (!ctx) continue;
+        switch (b->kind) {
+            case COM_BUFFER: {
+                D3D11BufferObj *buf = (D3D11BufferObj *)b;
+                for (int i = 0; i < 8; i++) if (ctx->vbs[i] == buf) ctx->vbs[i] = NULL;
+                if (ctx->ib == buf) ctx->ib = NULL;
+                for (int i = 0; i < 14; i++) {
+                    if (ctx->vs_cbs[i] == buf) ctx->vs_cbs[i] = NULL;
+                    if (ctx->ps_cbs[i] == buf) ctx->ps_cbs[i] = NULL;
+                    if (ctx->cs_cbs[i] == buf) ctx->cs_cbs[i] = NULL;
+                }
+                break;
+            }
+            case COM_TEXTURE2D: {
+                D3D11Texture2DObj *t = (D3D11Texture2DObj *)b;
+                int in_enc = (ctx->enc_dt == t);
+                for (int i = 0; i < 8; i++) if (ctx->enc_rt[i] == t) in_enc = 1;
+                if (in_enc) ctx_end_pass(ctx);
+                break;
+            }
+            case COM_RTV: {
+                D3D11RTVObj *v = (D3D11RTVObj *)b;
+                for (int i = 0; i < 8; i++) if (ctx->rtvs[i] == v) ctx->rtvs[i] = NULL;
+                break;
+            }
+            case COM_DSV: {
+                D3D11DSVObj *v = (D3D11DSVObj *)b;
+                if (ctx->dsv == v) ctx->dsv = NULL;
+                break;
+            }
+            case COM_SRV: {
+                D3D11SRVObj *v = (D3D11SRVObj *)b;
+                for (int i = 0; i < 16; i++) {
+                    if (ctx->vs_srvs[i] == v) ctx->vs_srvs[i] = NULL;
+                    if (ctx->ps_srvs[i] == v) ctx->ps_srvs[i] = NULL;
+                    if (ctx->cs_srvs[i] == v) ctx->cs_srvs[i] = NULL;
+                }
+                break;
+            }
+            case COM_UAV: {
+                D3D11SRVObj *v = (D3D11SRVObj *)b;
+                for (int i = 0; i < 8; i++) if (ctx->cs_uavs[i] == v) ctx->cs_uavs[i] = NULL;
+                break;
+            }
+            default: break;
+        }
+    }
+}
+
+static int32_t com_addref_obj(ComBase *b) {
+    return b ? __atomic_add_fetch(&b->refcount, 1, __ATOMIC_RELAXED) : 0;
+}
+
+static int32_t com_release_obj(ComBase *b) {
+    if (!b) return 0;
+    int32_t r = __atomic_sub_fetch(&b->refcount, 1, __ATOMIC_ACQ_REL);
+    if (r > 0) return r;
+    if (r < 0) return 0;
+    d3d11_lock();
+    switch (b->kind) {
+        case COM_BUFFER: {
+            D3D11BufferObj *buf = (D3D11BufferObj *)b;
+            ctx_unbind_object(b);
+            buf->mtl_buf = nil;
+            for (int i = 0; i < 4; i++) MTL_DROP(buf->ring[i]);
+            free(buf);
+            break;
+        }
+        case COM_TEXTURE2D: {
+            D3D11Texture2DObj *t = (D3D11Texture2DObj *)b;
+            ctx_unbind_object(b);
+            MTL_DROP(t->mtl_tex);
+            free(t->mapped_cpu);
+            t->mapped_cpu = NULL;
+            free(t);
+            break;
+        }
+        case COM_RTV: {
+            D3D11RTVObj *v = (D3D11RTVObj *)b;
+            ctx_unbind_object(b);
+            D3D11Texture2DObj *t = v->tex;
+            v->tex = NULL;
+            free(v);
+            if (t) com_release_obj(&t->base);
+            break;
+        }
+        case COM_DSV: {
+            D3D11DSVObj *v = (D3D11DSVObj *)b;
+            ctx_unbind_object(b);
+            D3D11Texture2DObj *t = v->tex;
+            v->tex = NULL;
+            free(v);
+            if (t) com_release_obj(&t->base);
+            break;
+        }
+        case COM_SRV:
+        case COM_UAV: {
+            D3D11SRVObj *v = (D3D11SRVObj *)b;
+            ctx_unbind_object(b);
+            for (int i = 0; i < 4; i++) {
+                MTL_DROP(v->tbuf_cache[i]);
+                v->tbuf_src[i] = nil;
+            }
+            D3D11Texture2DObj *t = v->tex;
+            D3D11BufferObj *buf = v->buf;
+            v->tex = NULL;
+            v->buf = NULL;
+            free(v);
+            if (t) com_release_obj(&t->base);
+            if (buf) com_release_obj(&buf->base);
+            break;
+        }
+        default:
+            /* Shaders, input layouts, and state objects stay allocated because pso_cache keys on raw pointers. */
+            break;
+    }
+    d3d11_unlock();
+    return 0;
+}
+
 /* ---- IUnknown methods ---- */
 static void com_QueryInterface(CPU64 *c, void *ud) {
     (void)ud;
@@ -566,27 +719,24 @@ static void com_QueryInterface(CPU64 *c, void *ud) {
         (iid0 == 0xdb6f6ddbU || iid0 == 0xa04bfb29U || iid0 == 0x9d06dffaU)) {
         /* QI back to ID3D11Device / Device1 / Device2 */
         DXGIDeviceObj *dd = (DXGIDeviceObj *)b;
-        if (dd->dev) dd->dev->base.refcount++;
+        if (dd->dev) com_addref_obj(&dd->dev->base);
         if (c->r8) W64(c->r8, (uint64_t)(uintptr_t)dd->dev);
         c->rax = S_OK_HR;
         return;
     }
     if (c->r8) W64(c->r8, c->rcx);
-    if (b) b->refcount++;
+    if (b) com_addref_obj(b);
     c->rax = S_OK_HR;
 }
 static void com_AddRef(CPU64 *c, void *ud) {
     (void)ud;
     ComBase *b = (ComBase *)(uintptr_t)c->rcx;
-    c->rax = b ? (uint32_t)(++b->refcount) : 0;
+    c->rax = (uint32_t)com_addref_obj(b);
 }
 static void com_Release(CPU64 *c, void *ud) {
     (void)ud;
     ComBase *b = (ComBase *)(uintptr_t)c->rcx;
-    if (!b) { c->rax = 0; return; }
-    int32_t r = --b->refcount;
-    if (r < 0) r = 0;
-    c->rax = (uint32_t)r;
+    c->rax = (uint32_t)com_release_obj(b);
 }
 static void com_stub_ok(CPU64 *c, void *ud) { (void)ud; c->rax = S_OK_HR; }
 static void com_stub_void(CPU64 *c, void *ud) { (void)c; (void)ud; }
@@ -761,6 +911,7 @@ static void dev_CreateBuffer(CPU64 *c, void *ud) {
     obj->base.lpVtbl = g_vt_buffer;
     obj->base.kind = COM_BUFFER;
     obj->base.refcount = 1;
+    obj->ring[0] = mb;
     obj->mtl_buf = mb;
     obj->byte_width = byte_width;
     obj->bind_flags = bind_flags;
@@ -812,6 +963,7 @@ static void dev_CreateTexture3D(CPU64 *c, void *ud) {
     td.usage = dxgi_is_bc(fmt) ? MTLTextureUsageShaderRead
         : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (mtl_is_srgb_fmt(mfmt) ? 0 : MTLTextureUsageShaderWrite));
     id<MTLTexture> tex = [dev->mtl_dev newTextureWithDescriptor:td];
+    MTL_DROP(td);
     if (!tex) { c->rax = E_FAIL_HR; return; }
     if (init_va) {
         for (uint32_t m = 0; m < mips; m++) {
@@ -901,13 +1053,15 @@ static void view_GetResource(CPU64 *c, void *ud) {
     ComBase *b = (ComBase *)(uintptr_t)c->rcx;
     uint64_t out_va = c->rdx;
     if (!b || !out_va) return;
-    if (b->kind == COM_RTV || b->kind == COM_SRV || b->kind == COM_UAV || b->kind == COM_DSV) {
-        D3D11RTVObj *v = (D3D11RTVObj *)b;
-        if (v->tex) v->tex->base.refcount++;
-        W64(out_va, (uint64_t)(uintptr_t)v->tex);
-    } else {
-        W64(out_va, 0);
+    ComBase *res = NULL;
+    if (b->kind == COM_RTV) res = &((D3D11RTVObj *)b)->tex->base;
+    else if (b->kind == COM_DSV) res = &((D3D11DSVObj *)b)->tex->base;
+    else if (b->kind == COM_SRV || b->kind == COM_UAV) {
+        D3D11SRVObj *v = (D3D11SRVObj *)b;
+        res = v->tex ? &v->tex->base : (v->buf ? &v->buf->base : NULL);
     }
+    if (res) com_addref_obj(res);
+    W64(out_va, (uint64_t)(uintptr_t)res);
 }
 
 static void dev_CreateRenderTargetView(CPU64 *c, void *ud) {
@@ -920,7 +1074,7 @@ static void dev_CreateRenderTargetView(CPU64 *c, void *ud) {
     rtv->base.kind = COM_RTV;
     rtv->base.refcount = 1;
     rtv->tex = tex;
-    tex->base.refcount++;
+    com_addref_obj(&tex->base);
     W64(out_va, (uint64_t)(uintptr_t)rtv);
     c->rax = S_OK_HR;
 }
@@ -1051,10 +1205,10 @@ static void dev_CreateShaderResourceView(CPU64 *c, void *ud) {
     srv->base.refcount = 1;
     if (res && res->kind == COM_TEXTURE2D) {
         srv->tex = (D3D11Texture2DObj *)res;
-        res->refcount++;
+        com_addref_obj(res);
     } else if (res && res->kind == COM_BUFFER) {
         srv->buf = (D3D11BufferObj *)res;
-        res->refcount++;
+        com_addref_obj(res);
         if (desc_va) {
             uint32_t fmt = R32(desc_va + 0);
             uint32_t dim = R32(desc_va + 4);
@@ -1081,10 +1235,10 @@ static void dev_CreateUnorderedAccessView(CPU64 *c, void *ud) {
     uav->base.refcount = 1;
     if (res && res->kind == COM_TEXTURE2D) {
         uav->tex = (D3D11Texture2DObj *)res;
-        res->refcount++;
+        com_addref_obj(res);
     } else if (res && res->kind == COM_BUFFER) {
         uav->buf = (D3D11BufferObj *)res;
-        res->refcount++;
+        com_addref_obj(res);
         if (desc_va) {
             uint32_t fmt = R32(desc_va + 0);
             uint32_t dim = R32(desc_va + 4);
@@ -1130,6 +1284,8 @@ static id<MTLTexture> srv_get_texbuf(D3D11DeviceObj *dev, D3D11SRVObj *srv) {
     td.resourceOptions = mb.resourceOptions;
     td.usage = MTLTextureUsageShaderRead | (mtl_is_srgb_fmt(mfmt) ? 0 : MTLTextureUsageShaderWrite);
     id<MTLTexture> tb = [mb newTextureWithDescriptor:td offset:off bytesPerRow:bpr];
+    MTL_DROP(td);
+    MTL_DROP(srv->tbuf_cache[slot]);
     srv->tbuf_src[slot] = mb;
     srv->tbuf_cache[slot] = tb;
     return tb;
@@ -1146,7 +1302,7 @@ static void dev_CreateDepthStencilView(CPU64 *c, void *ud) {
     dsv->base.refcount = 1;
     if (res && res->kind == COM_TEXTURE2D) {
         dsv->tex = (D3D11Texture2DObj *)res;
-        res->refcount++;
+        com_addref_obj(res);
     }
     W64(out_va, (uint64_t)(uintptr_t)dsv);
     c->rax = S_OK_HR;
@@ -1218,7 +1374,7 @@ static void dev_GetImmediateContext(CPU64 *c, void *ud) {
     (void)ud;
     D3D11DeviceObj *dev = (D3D11DeviceObj *)(uintptr_t)c->rcx;
     if (dev && c->rdx) {
-        dev->imm_ctx->base.refcount++;
+        com_addref_obj(&dev->imm_ctx->base);
         W64(c->rdx, (uint64_t)(uintptr_t)dev->imm_ctx);
     }
 }
@@ -1483,13 +1639,13 @@ static void ctx_OMGetRenderTargets(CPU64 *c, void *ud) {
         if (num > 8) num = 8;
         for (uint32_t i = 0; i < num; i++) {
             D3D11RTVObj *r = (ctx && (int)i < ctx->num_rtvs) ? ctx->rtvs[i] : NULL;
-            if (r) r->base.refcount++;
+            if (r) com_addref_obj(&r->base);
             W64(rtvs_va + i * 8ULL, (uint64_t)(uintptr_t)r);
         }
     }
     if (dsv_va) {
         D3D11DSVObj *d = ctx ? ctx->dsv : NULL;
-        if (d) d->base.refcount++;
+        if (d) com_addref_obj(&d->base);
         W64(dsv_va, (uint64_t)(uintptr_t)d);
     }
 }
@@ -1537,6 +1693,7 @@ static void ctx_ClearRenderTargetView(CPU64 *c, void *ud) {
     if (!ctx || !rtv || !rtv->tex || !col_va) return;
     float rgba[4];
     memcpy(rgba, (const void *)(uintptr_t)col_va, 16);
+    d3d11_lock();
     @autoreleasepool {
         ctx_end_pass(ctx);
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1548,6 +1705,7 @@ static void ctx_ClearRenderTargetView(CPU64 *c, void *ud) {
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
         [enc endEncoding];
     }
+    d3d11_unlock();
 }
 
 static void ctx_ClearDepthStencilView(CPU64 *c, void *ud) {
@@ -1561,6 +1719,7 @@ static void ctx_ClearDepthStencilView(CPU64 *c, void *ud) {
     float depth = c->xmm[3].f[0];
     uint8_t stencil = (uint8_t)win64_arg_i(c, 4);
     if (depth < 0.0f || depth > 1.0f) depth = 1.0f;
+    d3d11_lock();
     @autoreleasepool {
         ctx_end_pass(ctx);
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -1582,6 +1741,7 @@ static void ctx_ClearDepthStencilView(CPU64 *c, void *ud) {
             [enc endEncoding];
         }
     }
+    d3d11_unlock();
 }
 
 static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
@@ -2009,7 +2169,9 @@ static void ctx_dispatch_common(D3D11ContextObj *ctx, uint32_t gx, uint32_t gy, 
 }
 static void ctx_Dispatch(CPU64 *c, void *ud) {
     (void)ud;
+    d3d11_lock();
     ctx_dispatch_common((D3D11ContextObj *)(uintptr_t)c->rcx, (uint32_t)c->rdx, (uint32_t)c->r8, (uint32_t)c->r9);
+    d3d11_unlock();
 }
 static void ctx_DispatchIndirect(CPU64 *c, void *ud) {
     (void)ud;
@@ -2017,20 +2179,27 @@ static void ctx_DispatchIndirect(CPU64 *c, void *ud) {
     ComBase *b = (ComBase *)(uintptr_t)c->rdx;
     uint32_t off = (uint32_t)c->r8;
     if (!ctx || !b || b->kind != COM_BUFFER) return;
+    d3d11_lock();
     D3D11BufferObj *buf = (D3D11BufferObj *)b;
-    if (!buf->mtl_buf || off + 12 > buf->byte_width) return;
-    ctx_flush_gpu(ctx, 1);
-    const uint32_t *args = (const uint32_t *)((const uint8_t *)[buf->mtl_buf contents] + off);
-    ctx_dispatch_common(ctx, args[0], args[1], args[2]);
+    if (buf->mtl_buf && off + 12 <= buf->byte_width) {
+        ctx_flush_gpu(ctx, 1);
+        const uint32_t *args = (const uint32_t *)((const uint8_t *)[buf->mtl_buf contents] + off);
+        ctx_dispatch_common(ctx, args[0], args[1], args[2]);
+    }
+    d3d11_unlock();
 }
 
 static void ctx_Draw(CPU64 *c, void *ud) {
     (void)ud;
+    d3d11_lock();
     ctx_draw_common((D3D11ContextObj *)(uintptr_t)c->rcx, 0, (uint32_t)c->rdx, (uint32_t)c->r8, 0, 1, 0);
+    d3d11_unlock();
 }
 static void ctx_DrawIndexed(CPU64 *c, void *ud) {
     (void)ud;
+    d3d11_lock();
     ctx_draw_common((D3D11ContextObj *)(uintptr_t)c->rcx, 1, (uint32_t)c->rdx, (uint32_t)c->r8, (int32_t)c->r9, 1, 0);
+    d3d11_unlock();
 }
 
 static void ctx_DrawIndexedInstanced(CPU64 *c, void *ud) {
@@ -2040,8 +2209,11 @@ static void ctx_DrawIndexedInstanced(CPU64 *c, void *ud) {
     uint32_t start_idx = (uint32_t)c->r9;
     int32_t  base_vtx = (int32_t)win64_arg_i(c, 4);
     uint32_t start_inst = (uint32_t)win64_arg_i(c, 5);
-    if (inst_cnt > 0)
+    if (inst_cnt > 0) {
+        d3d11_lock();
         ctx_draw_common((D3D11ContextObj *)(uintptr_t)c->rcx, 1, idx_cnt, start_idx, base_vtx, inst_cnt, start_inst);
+        d3d11_unlock();
+    }
 }
 static void ctx_DrawInstanced(CPU64 *c, void *ud) {
     (void)ud;
@@ -2049,8 +2221,11 @@ static void ctx_DrawInstanced(CPU64 *c, void *ud) {
     uint32_t inst_cnt = (uint32_t)c->r8;
     uint32_t start_vtx = (uint32_t)c->r9;
     uint32_t start_inst = (uint32_t)win64_arg_i(c, 4);
-    if (inst_cnt > 0)
+    if (inst_cnt > 0) {
+        d3d11_lock();
         ctx_draw_common((D3D11ContextObj *)(uintptr_t)c->rcx, 0, vtx_cnt, start_vtx, 0, inst_cnt, start_inst);
+        d3d11_unlock();
+    }
 }
 
 static void ctx_GenerateMips(CPU64 *c, void *ud) {
@@ -2114,7 +2289,9 @@ static void ctx_GetData(CPU64 *c, void *ud) {
 
 static void ctx_Flush(CPU64 *c, void *ud) {
     (void)ud;
+    d3d11_lock();
     ctx_flush_gpu((D3D11ContextObj *)(uintptr_t)c->rcx, 0);
+    d3d11_unlock();
 }
 
 static void ctx_CopyResource(CPU64 *c, void *ud) {
@@ -2221,6 +2398,7 @@ static void ctx_Map(CPU64 *c, void *ud) {
     uint32_t map_type = (uint32_t)c->r9;
     uint64_t mapped_va = win64_arg_i(c, 5);
     if (!res || !mapped_va) { c->rax = E_INVALIDARG_H; return; }
+    d3d11_lock();
     if (res->kind == COM_BUFFER) {
         D3D11BufferObj *b = (D3D11BufferObj *)res;
         if (ctx && map_type == 4 && (b->byte_width > 4096 || (b->bind_flags & ~4U) != 0)) {
@@ -2244,6 +2422,7 @@ static void ctx_Map(CPU64 *c, void *ud) {
         W32(mapped_va + 8, b->byte_width);
         W32(mapped_va + 12, b->byte_width);
         c->rax = S_OK_HR;
+        d3d11_unlock();
         return;
     }
     if (res->kind == COM_TEXTURE2D) {
@@ -2268,9 +2447,11 @@ static void ctx_Map(CPU64 *c, void *ud) {
         W32(mapped_va + 8, row_pitch);
         W32(mapped_va + 12, (uint32_t)total);
         c->rax = S_OK_HR;
+        d3d11_unlock();
         return;
     }
     c->rax = E_FAIL_HR;
+    d3d11_unlock();
 }
 
 static void ctx_Unmap(CPU64 *c, void *ud) {
@@ -2278,6 +2459,7 @@ static void ctx_Unmap(CPU64 *c, void *ud) {
     D3D11ContextObj *ctx = (D3D11ContextObj *)(uintptr_t)c->rcx;
     ComBase *res = (ComBase *)(uintptr_t)c->rdx;
     if (res && res->kind == COM_TEXTURE2D) {
+        d3d11_lock();
         D3D11Texture2DObj *t = (D3D11Texture2DObj *)res;
         if (t->mapped_cpu) {
             if (t->mapped_maptype != 1 && !dxgi_is_depth(t->dxgi_fmt) && t->mtl_tex) {
@@ -2292,6 +2474,7 @@ static void ctx_Unmap(CPU64 *c, void *ud) {
             free(t->mapped_cpu);
             t->mapped_cpu = NULL;
         }
+        d3d11_unlock();
     }
 }
 
@@ -2359,7 +2542,7 @@ static void sc_GetBuffer(CPU64 *c, void *ud) {
     DXGISwapChainObj *sc = (DXGISwapChainObj *)(uintptr_t)c->rcx;
     uint64_t out_va = c->r9;
     if (!sc || !sc->backbuffer || !out_va) { c->rax = E_INVALIDARG_H; return; }
-    sc->backbuffer->base.refcount++;
+    com_addref_obj(&sc->backbuffer->base);
     W64(out_va, (uint64_t)(uintptr_t)sc->backbuffer);
     c->rax = S_OK_HR;
 }
@@ -2426,6 +2609,7 @@ static void sc_ResizeBuffers(CPU64 *c, void *ud) {
     if (fmt == 0 && sc->backbuffer) fmt = sc->backbuffer->dxgi_fmt;
     if (getenv("ELF64_IO_LOG"))
         fprintf(stderr, "[d3d11_metal] ResizeBuffers %ux%u -> %ux%u fmt=%u\n", sc->width, sc->height, w, h, fmt);
+    d3d11_lock();
     if (sc->dev && sc->dev->imm_ctx) {
         ctx_flush_gpu(sc->dev->imm_ctx, 1);
         for (int i = 0; i < 8; i++) {
@@ -2434,13 +2618,16 @@ static void sc_ResizeBuffers(CPU64 *c, void *ud) {
         }
     }
     if (w != sc->width || h != sc->height || (fmt && sc->backbuffer && fmt != sc->backbuffer->dxgi_fmt)) {
+        D3D11Texture2DObj *old_bb = sc->backbuffer;
         sc->width = w; sc->height = h;
         sc->backbuffer = create_tex2d_internal(sc->dev, w, h, fmt ? fmt : 28, 0, 1, 0);
+        if (old_bb) com_release_obj(&old_bb->base);
         win32_set_backbuffer_size((int)w, (int)h);
         if (sc->hwnd) win32_set_hwnd_size(sc->hwnd, (int)w, (int)h);
-        if (sc->sdl_win && !sc->is_fullscreen) win32_fit_window_size(sc->sdl_win, (int)w, (int)h);
+        if (sc->sdl_win && !sc->is_fullscreen && [NSThread isMainThread]) win32_fit_window_size(sc->sdl_win, (int)w, (int)h);
         if (sc->metal_layer) sc->metal_layer.drawableSize = CGSizeMake(w, h);
     }
+    d3d11_unlock();
     c->rax = S_OK_HR;
 }
 
@@ -2640,7 +2827,8 @@ static void sc_Present(CPU64 *c, void *ud) {
         }
     }
     if (sc && sc->metal_layer && sc->backbuffer) {
-        SDL_PumpEvents();
+        if ([NSThread isMainThread]) SDL_PumpEvents();
+        d3d11_lock();
         @autoreleasepool {
             sc->metal_layer.displaySyncEnabled = ((uint32_t)c->rdx != 0) ? YES : NO;
             if (sc->metal_layer.drawableSize.width != sc->width || sc->metal_layer.drawableSize.height != sc->height) {
@@ -2682,8 +2870,11 @@ static void sc_Present(CPU64 *c, void *ud) {
                 ctx_flush_gpu(sc->dev->imm_ctx, 0);
             }
         }
+        d3d11_unlock();
     } else if (sc && sc->dev && sc->dev->imm_ctx) {
+        d3d11_lock();
         ctx_flush_gpu(sc->dev->imm_ctx, 0);
+        d3d11_unlock();
     }
     c->rax = S_OK_HR;
 }
@@ -3126,6 +3317,7 @@ static D3D11DeviceObj *create_device_internal(void) {
     ctx->dev = dev;
     ctx->topology = 4; /* D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST */
     dev->imm_ctx = ctx;
+    if (g_d3d11_ctx_count < 8) g_d3d11_ctxs[g_d3d11_ctx_count++] = ctx;
     return dev;
 }
 

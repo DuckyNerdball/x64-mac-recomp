@@ -88,6 +88,7 @@ typedef struct {
     int               pend_head;
     int               pend_tail;
     int               pend_count;
+    int               draining;
 } XA2SourceVoice;
 
 static uint64_t g_vt_mm_enum[8], g_vt_mm_coll[8], g_vt_mm_dev[8], g_vt_prop_store[8];
@@ -468,13 +469,15 @@ static void xa2_fire_buf_end(CPU64 *c, XA2SourceVoice *v, uint64_t ctx_va) {
 
 static void xa2_drain_voice(CPU64 *c, XA2SourceVoice *v, int force_all) {
     if (!v) return;
+    if (__atomic_exchange_n(&v->draining, 1, __ATOMIC_ACQ_REL)) return;
     uint64_t done_ctx[32];
     int n_done = 0;
     pthread_mutex_lock(&g_xa2_mu);
     if (v->pend_count > 0) {
         uint32_t queued = v->dev ? SDL_GetQueuedAudioSize(v->dev) : 0;
         uint64_t played = (v->total_submitted > queued) ? (v->total_submitted - queued) : 0;
-        while (v->pend_count > 0 && n_done < 32) {
+        int limit = (!force_all && !v->dev) ? 1 : 32;
+        while (v->pend_count > 0 && n_done < limit) {
             XA2PendingBuf top = v->pend[v->pend_head];
             /* Keep ~93ms (16 KiB) pre-buffered in CoreAudio to prevent underrun crackle. */
             if (!force_all && v->dev && top.end_byte > played + 16384ULL) break;
@@ -485,6 +488,7 @@ static void xa2_drain_voice(CPU64 *c, XA2SourceVoice *v, int force_all) {
     }
     pthread_mutex_unlock(&g_xa2_mu);
     for (int i = 0; i < n_done; i++) xa2_fire_buf_end(c, v, done_ctx[i]);
+    __atomic_store_n(&v->draining, 0, __ATOMIC_RELEASE);
 }
 
 void win32_poll_audio_callbacks(CPU64 *c) {
@@ -672,10 +676,10 @@ static void xa2s_SubmitSourceBuffer(CPU64 *c, void *ud) {
     XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
     uint64_t buf_va = c->rdx;
     if (sv && buf_va) {
-        xa2_drain_voice(c, sv, 0);
         uint32_t bytes  = R32(buf_va + 4);
         uint64_t data   = R64(buf_va + 8);
-        uint64_t ctx_va = R64(buf_va + 40);
+        /* xaudio2.h uses #pragma pack(push, 1), so pContext sits at +36 (0x24). */
+        uint64_t ctx_va = R64(buf_va + 36);
         pthread_mutex_lock(&g_xa2_mu);
         if (sv->dev && data && bytes > 0) {
             if (!sv->is_float && sv->bits == 16 && sv->volume >= 0.0f && sv->volume < 0.999f) {
@@ -701,9 +705,7 @@ static void xa2s_SubmitSourceBuffer(CPU64 *c, void *ud) {
             sv->pend_tail = (sv->pend_tail + 1) & 31;
             sv->pend_count++;
         }
-        int headless = (sv->dev == 0);
         pthread_mutex_unlock(&g_xa2_mu);
-        xa2_drain_voice(c, sv, headless);
     }
     c->rax = 0;
 }
@@ -721,9 +723,10 @@ static void xa2s_GetState(CPU64 *c, void *ud) {
     XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
     if (sv) xa2_drain_voice(c, sv, 0);
     if (c->rdx && sv) {
+        /* xaudio2.h uses #pragma pack(push, 1), so SamplesPlayed sits at +12. */
         W64(c->rdx + 0, 0);
         W32(c->rdx + 8, (uint32_t)sv->pend_count);
-        W64(c->rdx + 16, sv->samples_played);
+        W64(c->rdx + 12, sv->samples_played);
     }
 }
 static void xa2s_GetFreqRatio(CPU64 *c, void *ud) {

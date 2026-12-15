@@ -1234,6 +1234,110 @@ int main(void) {
         uint64_t cnt = rt_invoke_win64(&g_cpu, fn46, sf, fid, 0, 0, 0, 0);
         assert(cnt == 0);
         unsetenv("ELF64_STEAM_OFFLINE");
+
+        /* UE4 hardening: SearchPathW + XAudio2_9Redist + packed XAUDIO2_BUFFER/VOICE_STATE */
+        uint16_t wxa7[] = {'X','A','u','d','i','o','2','_','7','.','d','l','l',0};
+        uint16_t wxa9[] = {'X','A','u','d','i','o','2','_','9','R','e','d','i','s','t','.','d','l','l',0};
+        uint16_t sp_out[128] = {0};
+        uint64_t sp_fp = 0;
+        {
+            void *ud = NULL;
+            RTShimFn fn = rt_find_shim("SearchPathW", &ud);
+            assert(fn != NULL);
+            uint64_t stk[16] = {0};
+            stk[0] = 0xCAFE;
+            stk[5] = (uint64_t)(uintptr_t)sp_out;
+            stk[6] = (uint64_t)(uintptr_t)&sp_fp;
+            g_cpu.rsp = (uint64_t)(uintptr_t)stk;
+            g_cpu.rcx = 0; g_cpu.rdx = (uint64_t)(uintptr_t)wxa7; g_cpu.r8 = 0; g_cpu.r9 = 128;
+            fn(&g_cpu, ud);
+            assert(g_cpu.rax > 13 && sp_fp != 0);
+        }
+        call_shim("LoadLibraryW", (uint64_t)(uintptr_t)wxa9, 0, 0, 0, 0);
+        assert(g_cpu.rax != 0);
+        {
+            uint64_t xa = 0, sv = 0;
+            call_shim("XAudio2Create", (uint64_t)(uintptr_t)&xa, 0, 1, 0, 0);
+            assert(g_cpu.rax == 0 && xa != 0);
+            uint8_t wfx[18] = {0};
+            W16((uint64_t)(uintptr_t)wfx + 0, 3); /* IEEE float */
+            W16((uint64_t)(uintptr_t)wfx + 2, 2);
+            W32((uint64_t)(uintptr_t)wfx + 4, 48000);
+            W16((uint64_t)(uintptr_t)wfx + 14, 32);
+            uint64_t xa_vt = R64(xa);
+            rt_invoke_win64(&g_cpu, R64(xa_vt + 5ULL * 8ULL), xa, (uint64_t)(uintptr_t)&sv, (uint64_t)(uintptr_t)wfx, 0, 0, 0);
+            assert(sv != 0);
+            uint8_t xbuf[44] = {0};
+            uint8_t pcm[64] = {0};
+            W32((uint64_t)(uintptr_t)xbuf + 4, 64);
+            W64((uint64_t)(uintptr_t)xbuf + 8, (uint64_t)(uintptr_t)pcm);
+            W64((uint64_t)(uintptr_t)xbuf + 36, 0x11223344ULL);
+            uint64_t sv_vt = R64(sv);
+            rt_invoke_win64(&g_cpu, R64(sv_vt + 21ULL * 8ULL), sv, (uint64_t)(uintptr_t)xbuf, 0, 0, 0, 0);
+            rt_invoke_win64(&g_cpu, R64(sv_vt + 21ULL * 8ULL), sv, (uint64_t)(uintptr_t)xbuf, 0, 0, 0, 0);
+            uint8_t vst[24] = {0};
+            rt_invoke_win64(&g_cpu, R64(sv_vt + 25ULL * 8ULL), sv, (uint64_t)(uintptr_t)vst, 0, 0, 0, 0);
+            assert(R32((uint64_t)(uintptr_t)vst + 8) == 1);
+            assert(R64((uint64_t)(uintptr_t)vst + 12) == 16ULL);
+        }
+
+        /* SleepConditionVariableCS must unlock/lock the CRITICAL_SECTION mutex and set ERROR_TIMEOUT */
+        {
+            uint64_t cs[6] = {0}, cv = 0;
+            call_shim("InitializeCriticalSection", (uint64_t)(uintptr_t)cs, 0, 0, 0, 0);
+            call_shim("InitializeConditionVariable", (uint64_t)(uintptr_t)&cv, 0, 0, 0, 0);
+            call_shim("EnterCriticalSection", (uint64_t)(uintptr_t)cs, 0, 0, 0, 0);
+            call_shim("SleepConditionVariableCS", (uint64_t)(uintptr_t)&cv, (uint64_t)(uintptr_t)cs, 5, 0, 0);
+            assert(g_cpu.rax == 0);
+            call_shim("GetLastError", 0, 0, 0, 0, 0);
+            assert(g_cpu.rax == 1460ULL);
+            call_shim("LeaveCriticalSection", (uint64_t)(uintptr_t)cs, 0, 0, 0, 0);
+        }
+
+        /* D3D11 Metal com_Release: buffer/texture/SRV/RTV must drop refcount to 0 and free cleanly */
+        {
+            void *ud = NULL;
+            RTShimFn fn = rt_find_shim("D3D11CreateDevice", &ud);
+            assert(fn != NULL);
+            uint64_t dev = 0, ctx = 0;
+            uint32_t fl = 0;
+            uint64_t stk[16] = {0};
+            stk[0] = 0xCAFE;
+            stk[8] = (uint64_t)(uintptr_t)&dev;
+            stk[9] = (uint64_t)(uintptr_t)&fl;
+            stk[10] = (uint64_t)(uintptr_t)&ctx;
+            g_cpu.rsp = (uint64_t)(uintptr_t)stk;
+            g_cpu.rcx = 0; g_cpu.rdx = 1; g_cpu.r8 = 0; g_cpu.r9 = 0;
+            fn(&g_cpu, ud);
+            assert(g_cpu.rax == 0 && dev != 0 && ctx != 0);
+            uint64_t dvt = R64(dev);
+            uint64_t cvt = R64(ctx);
+            for (int i = 0; i < 16; i++) {
+                uint32_t bdesc[6] = { 65536, 2, 0x8, 0x10000, 0, 0 };
+                uint64_t buf = 0, srv = 0;
+                rt_invoke_win64(&g_cpu, R64(dvt + 3ULL * 8ULL), dev, (uint64_t)(uintptr_t)bdesc, 0, (uint64_t)(uintptr_t)&buf, 0, 0);
+                assert(buf != 0);
+                rt_invoke_win64(&g_cpu, R64(dvt + 7ULL * 8ULL), dev, buf, 0, (uint64_t)(uintptr_t)&srv, 0, 0);
+                assert(srv != 0);
+                uint64_t mapped[2] = {0};
+                rt_invoke_win64(&g_cpu, R64(cvt + 14ULL * 8ULL), ctx, buf, 0, 4, 0, (uint64_t)(uintptr_t)mapped);
+                assert(mapped[0] != 0);
+                uint64_t r_srv = rt_invoke_win64(&g_cpu, R64(R64(srv) + 2ULL * 8ULL), srv, 0, 0, 0, 0, 0);
+                uint64_t r_buf = rt_invoke_win64(&g_cpu, R64(R64(buf) + 2ULL * 8ULL), buf, 0, 0, 0, 0, 0);
+                assert(r_srv == 0 && r_buf == 0);
+            }
+            for (int i = 0; i < 8; i++) {
+                uint32_t tdesc[11] = { 64, 64, 1, 1, 28, 1, 0, 0, 0x28, 0, 0 };
+                uint64_t tex = 0, rtv = 0;
+                rt_invoke_win64(&g_cpu, R64(dvt + 5ULL * 8ULL), dev, (uint64_t)(uintptr_t)tdesc, 0, (uint64_t)(uintptr_t)&tex, 0, 0);
+                assert(tex != 0);
+                rt_invoke_win64(&g_cpu, R64(dvt + 9ULL * 8ULL), dev, tex, 0, (uint64_t)(uintptr_t)&rtv, 0, 0);
+                assert(rtv != 0);
+                uint64_t r_rtv = rt_invoke_win64(&g_cpu, R64(R64(rtv) + 2ULL * 8ULL), rtv, 0, 0, 0, 0, 0);
+                uint64_t r_tex = rt_invoke_win64(&g_cpu, R64(R64(tex) + 2ULL * 8ULL), tex, 0, 0, 0, 0, 0);
+                assert(r_rtv == 0 && r_tex == 0);
+            }
+        }
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat+eos=ok)\n");

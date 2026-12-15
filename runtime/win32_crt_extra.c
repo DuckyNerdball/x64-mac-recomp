@@ -351,21 +351,36 @@ static void w_ReleaseSRWLockShared(CPU64 *c, void *ud)       { (void)ud; pthread
 static void w_InitializeConditionVariable(CPU64 *c, void *ud){ (void)ud; get_cv(c->rcx); }
 static void w_WakeConditionVariable(CPU64 *c, void *ud)      { (void)ud; pthread_cond_signal(get_cv(c->rcx)); }
 static void w_WakeAllConditionVariable(CPU64 *c, void *ud)   { (void)ud; pthread_cond_broadcast(get_cv(c->rcx)); }
-static void w_SleepConditionVariableSRW(CPU64 *c, void *ud) {
-    (void)ud;
+extern pthread_mutex_t *win32_lookup_cs(uint64_t addr);
+extern void win32_set_last_error(uint32_t err);
+static void sleep_cv_with_mutex(CPU64 *c, pthread_mutex_t *mu) {
     uint32_t ms = (uint32_t)c->r8;
+    int rc;
     if (ms == 0xFFFFFFFFU) {
-        c->rax = (pthread_cond_wait(get_cv(c->rcx), get_srw(c->rdx)) == 0) ? 1 : 0;
+        rc = pthread_cond_wait(get_cv(c->rcx), mu);
     } else {
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         ts.tv_sec += (time_t)(ms / 1000U);
         ts.tv_nsec += (long)(ms % 1000U) * 1000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-        c->rax = (pthread_cond_timedwait(get_cv(c->rcx), get_srw(c->rdx), &ts) == 0) ? 1 : 0;
+        rc = pthread_cond_timedwait(get_cv(c->rcx), mu, &ts);
+    }
+    if (rc == 0) {
+        c->rax = 1;
+    } else {
+        if (rc == ETIMEDOUT) win32_set_last_error(1460U /* ERROR_TIMEOUT */);
+        c->rax = 0;
     }
 }
-static void w_SleepConditionVariableCS(CPU64 *c, void *ud)   { w_SleepConditionVariableSRW(c, ud); }
+static void w_SleepConditionVariableSRW(CPU64 *c, void *ud) {
+    (void)ud;
+    sleep_cv_with_mutex(c, get_srw(c->rdx));
+}
+static void w_SleepConditionVariableCS(CPU64 *c, void *ud) {
+    (void)ud;
+    sleep_cv_with_mutex(c, win32_lookup_cs(c->rdx));
+}
 static void w_InitializeSListHead(CPU64 *c, void *ud)        { (void)ud; if (c->rcx) memset((void *)(uintptr_t)c->rcx, 0, 16); }
 static void w_InterlockedFlushSList(CPU64 *c, void *ud)      { (void)ud; c->rax = 0; }
 
@@ -2845,7 +2860,7 @@ void rt_register_win32_extra(void) {
     REG("GetStartupInfoW", w_GetStartupInfoW);
     REG("GetCurrentProcess", w_GetCurrentProcess); REG("GetCurrentThread", w_GetCurrentThread);
     REG("GetThreadId", w_GetThreadId);
-    REG("ResumeThread", w_ret_0); REG("SuspendThread", w_ret_0);
+    REG("SuspendThread", w_ret_0);
     REG("DuplicateHandle", w_ret_1);
     REG("GetCurrentProcessorNumber", w_GetCurrentProcessorNumber);
     REG("EncodePointer", w_EncodePointer); REG("DecodePointer", w_DecodePointer);

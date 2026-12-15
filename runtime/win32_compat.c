@@ -2061,7 +2061,7 @@ void rt_register_win32_compat(void) {
     REG("CancelIoEx", w_c_ret1); REG("CancelSynchronousIo", w_c_ret0);
     REG("LockFile", w_c_ret1); REG("UnlockFile", w_c_ret1); REG("SetFileTime", w_c_ret1);
     REG("SetFileInformationByHandle", w_c_ret1); REG("SetFileCompletionNotificationModes", w_c_ret1);
-    REG("ReOpenFile", w_c_ret_inv); REG("SearchPathW", w_c_ret0);
+    REG("ReOpenFile", w_c_ret_inv);
     REG("FindResourceW", w_c_ret0); REG("LoadResource", w_c_ret0);
     REG("LockResource", w_c_ret0); REG("SizeofResource", w_c_ret0);
     REG("FindFirstChangeNotificationW", w_c_ret_inv); REG("FindCloseChangeNotification", w_c_ret1);
