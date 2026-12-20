@@ -382,7 +382,6 @@ static void w_SleepConditionVariableCS(CPU64 *c, void *ud) {
     sleep_cv_with_mutex(c, win32_lookup_cs(c->rdx));
 }
 static void w_InitializeSListHead(CPU64 *c, void *ud)        { (void)ud; if (c->rcx) memset((void *)(uintptr_t)c->rcx, 0, 16); }
-static void w_InterlockedFlushSList(CPU64 *c, void *ud)      { (void)ud; c->rax = 0; }
 
 static void w_InitOnceBeginInitialize(CPU64 *c, void *ud) {
     (void)ud;
@@ -1776,7 +1775,6 @@ static void w_SetCursor(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t prev = g_last_hcursor;
     g_last_hcursor = c->rcx;
-    win32_show_cursor(c->rcx != 0);
     if (getenv("ELF64_IO_LOG"))
         fprintf(stderr, "[io] SetCursor(0x%llx) rel=%d\n", (unsigned long long)c->rcx, (int)SDL_GetRelativeMouseMode());
     c->rax = prev;
@@ -1784,13 +1782,19 @@ static void w_SetCursor(CPU64 *c, void *ud) {
 static void w_GetRawInputData(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t r = win32_get_raw_input_data(c->rcx, (uint32_t)c->rdx, c->r8, c->r9);
-    if (getenv("ELF64_IO_LOG") && c->r8 && r >= 48) {
-        int32_t lx = (int32_t)R32(c->r8 + 36), ly = (int32_t)R32(c->r8 + 40);
-        fprintf(stderr, "[io] GetRawInputData(h=0x%llx) -> %u d=(%d,%d)\n",
-                (unsigned long long)c->rcx, r, lx, ly);
+    if (getenv("ELF64_IO_LOG") && c->r8 && r >= 40 && r != (uint32_t)-1) {
+        uint32_t t = R32(c->r8);
+        if (t == 0 && r >= 48)
+            fprintf(stderr, "[io] GetRawInputData(h=0x%llx) mouse d=(%d,%d) btn=0x%x data=0x%x\n",
+                    (unsigned long long)c->rcx, (int32_t)R32(c->r8 + 36), (int32_t)R32(c->r8 + 40),
+                    R16(c->r8 + 28), R16(c->r8 + 30));
+        else if (t == 1)
+            fprintf(stderr, "[io] GetRawInputData(h=0x%llx) kbd vk=0x%x vsc=0x%x flags=0x%x\n",
+                    (unsigned long long)c->rcx, R16(c->r8 + 30), R16(c->r8 + 24), R16(c->r8 + 26));
     }
     c->rax = r;
 }
+extern void win32_set_raw_kbd_registered(int reg);
 static void w_RegisterRawInputDevices(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t n = (uint32_t)c->rdx;
@@ -1800,6 +1804,8 @@ static void w_RegisterRawInputDevices(CPU64 *c, void *ud) {
         uint32_t flags = R32(p + 4);
         if (page == 0x1 && usage == 0x2)
             win32_set_raw_mouse_registered((flags & 0x1U /* RIDEV_REMOVE */) == 0);
+        else if (page == 0x1 && usage == 0x6)
+            win32_set_raw_kbd_registered((flags & 0x1U /* RIDEV_REMOVE */) == 0);
         if (getenv("ELF64_IO_LOG"))
             fprintf(stderr, "[io] RegisterRawInputDevices[%u] page=0x%x usage=0x%x flags=0x%x hwnd=0x%llx\n",
                     i, page, usage, flags, (unsigned long long)R64(p + 8));
@@ -2506,7 +2512,63 @@ static void w_EnumDisplaySettingsW(CPU64 *c, void *ud) {
     }
     c->rax = 1;
 }
-static void w_ret_err87(CPU64 *c, void *ud) { (void)ud; c->rax = 87; /* ERROR_INVALID_PARAMETER */ }
+static void w_GetDisplayConfigBufferSizes(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rdx || !c->r8) { c->rax = 87; return; }
+    W32(c->rdx, 1);
+    W32(c->r8, 2);
+    c->rax = 0;
+}
+static void w_QueryDisplayConfig(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t p_npath = c->rdx, paths = c->r8, p_nmode = c->r9;
+    uint64_t modes = win64_arg_i(c, 4), topo = win64_arg_i(c, 5);
+    if (!p_npath || !paths || !p_nmode || !modes || R32(p_npath) < 1 || R32(p_nmode) < 2) { c->rax = 122; return; }
+    int dw = 1920, dh = 1080;
+    win32_desktop_size(&dw, &dh);
+    memset((void *)(uintptr_t)paths, 0, 72);
+    W32(paths + 0, 1); W32(paths + 12, 0); W32(paths + 16, 1);
+    W32(paths + 20, 1); W32(paths + 28, 1); W32(paths + 32, 1);
+    W32(paths + 36, 10); W32(paths + 40, 1); W32(paths + 44, 1);
+    W32(paths + 48, 60); W32(paths + 52, 1); W32(paths + 56, 1);
+    W32(paths + 60, 1); W32(paths + 64, 1); W32(paths + 68, 1);
+    memset((void *)(uintptr_t)modes, 0, 128);
+    W32(modes + 0, 1); W32(modes + 4, 0); W32(modes + 8, 1);
+    W32(modes + 16, (uint32_t)dw); W32(modes + 20, (uint32_t)dh); W32(modes + 24, 4);
+    uint64_t tm = modes + 64;
+    W32(tm + 0, 2); W32(tm + 4, 1); W32(tm + 8, 1);
+    W64(tm + 16, (uint64_t)dw * (uint64_t)dh * 60ULL);
+    W32(tm + 24, (uint32_t)dh * 60U); W32(tm + 28, 1);
+    W32(tm + 32, 60); W32(tm + 36, 1);
+    W32(tm + 40, (uint32_t)dw); W32(tm + 44, (uint32_t)dh);
+    W32(tm + 48, (uint32_t)dw); W32(tm + 52, (uint32_t)dh);
+    W32(tm + 56, 255); W32(tm + 60, 1);
+    W32(p_npath, 1); W32(p_nmode, 2);
+    if (topo) W32(topo, 1);
+    c->rax = 0;
+}
+static void w_DisplayConfigGetDeviceInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t pkt = c->rcx;
+    if (!pkt) { c->rax = 87; return; }
+    uint32_t type = R32(pkt + 0), sz = R32(pkt + 4);
+    if (type == 1 && sz >= 84) {
+        u8_to_w16("\\\\.\\DISPLAY1", (uint16_t *)(uintptr_t)(pkt + 20), 32);
+        c->rax = 0; return;
+    }
+    if (type == 2 && sz >= 420) {
+        memset((void *)(uintptr_t)(pkt + 20), 0, 400);
+        W32(pkt + 24, 10);
+        u8_to_w16("Display", (uint16_t *)(uintptr_t)(pkt + 36), 64);
+        u8_to_w16("\\\\.\\DISPLAY1", (uint16_t *)(uintptr_t)(pkt + 164), 128);
+        c->rax = 0; return;
+    }
+    if (type == 4 && sz >= 276) {
+        u8_to_w16("\\\\.\\DISPLAY1", (uint16_t *)(uintptr_t)(pkt + 20), 128);
+        c->rax = 0; return;
+    }
+    c->rax = 87;
+}
 static void w_AllocateLocallyUniqueId(CPU64 *c, void *ud) {
     (void)ud;
     static uint64_t seq = 0x1000;
@@ -2846,7 +2908,6 @@ void rt_register_win32_extra(void) {
     REG("SleepConditionVariableSRW", w_SleepConditionVariableSRW);
     REG("SleepConditionVariableCS", w_SleepConditionVariableCS);
     REG("InitializeSListHead", w_InitializeSListHead);
-    REG("InterlockedFlushSList", w_InterlockedFlushSList);
     REG("InitOnceBeginInitialize", w_InitOnceBeginInitialize);
     REG("InitOnceComplete", w_InitOnceComplete);
     REG("InitOnceExecuteOnce", w_InitOnceExecuteOnce);
@@ -2922,7 +2983,7 @@ void rt_register_win32_extra(void) {
     REG("UnmapViewOfFile", w_UnmapViewOfFile);
     REG("ConnectNamedPipe", w_ret_0); REG("CreateNamedPipeA", w_ret_inv);
     REG("DeviceIoControl", w_ret_0); REG("GetOverlappedResult", w_GetOverlappedResult);
-    REG("PeekNamedPipe", w_ret_0); REG("InterlockedPushEntrySList", w_ret_0);
+    REG("PeekNamedPipe", w_ret_0);
     REG("CryptAcquireContextA", w_CryptAcquireContextA); REG("CryptAcquireContextW", w_CryptAcquireContextA);
     REG("CryptGenRandom", w_CryptGenRandom); REG("CryptReleaseContext", w_CryptReleaseContext);
     REG("SHGetFileInfoW", w_ret_0);
@@ -3121,9 +3182,9 @@ void rt_register_win32_extra(void) {
     REG("lstrcpyA", w_lstrcpyA); REG("lstrcatA", w_lstrcatA);
     /* User32 / GDI32 / Advapi32 / OLE TF2 */
     REG("ChangeDisplaySettingsExW", w_ret_0);
-    REG("DisplayConfigGetDeviceInfo", w_ret_err87);
-    REG("GetDisplayConfigBufferSizes", w_ret_err87);
-    REG("QueryDisplayConfig", w_ret_err87);
+    REG("DisplayConfigGetDeviceInfo", w_DisplayConfigGetDeviceInfo);
+    REG("GetDisplayConfigBufferSizes", w_GetDisplayConfigBufferSizes);
+    REG("QueryDisplayConfig", w_QueryDisplayConfig);
     REG("EnumChildWindows", w_ret_1);
     REG("EnumDisplayDevicesA", w_EnumDisplayDevicesA);
     REG("EnumDisplayMonitors", w_EnumDisplayMonitors);

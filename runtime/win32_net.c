@@ -644,9 +644,9 @@ void rt_register_win32_net(void) {
     REG("ws2_32.dll!#7", w_wsa_getsockopt); REG("getsockopt", w_wsa_getsockopt);
     REG("ws2_32.dll!#8", w_wsa_htonl);
     REG("ws2_32.dll!#9", w_wsa_htons); REG("htons", w_wsa_htons);
-    REG("ws2_32.dll!#10", w_wsa_inet_addr); REG("inet_addr", w_wsa_inet_addr);
-    REG("ws2_32.dll!#11", w_wsa_inet_ntoa); REG("inet_ntoa", w_wsa_inet_ntoa);
-    REG("ws2_32.dll!#12", w_wsa_ioctlsocket);
+    REG("ws2_32.dll!#10", w_wsa_ioctlsocket);
+    REG("ws2_32.dll!#11", w_wsa_inet_addr); REG("inet_addr", w_wsa_inet_addr);
+    REG("ws2_32.dll!#12", w_wsa_inet_ntoa); REG("inet_ntoa", w_wsa_inet_ntoa);
     REG("ws2_32.dll!#13", w_wsa_listen); REG("listen", w_wsa_listen);
     REG("ws2_32.dll!#14", w_wsa_ntohl);
     REG("ws2_32.dll!#15", w_wsa_ntohs); REG("ntohs", w_wsa_ntohs);
@@ -689,8 +689,9 @@ void rt_register_win32_net(void) {
     REG("wsock32.dll!#3", w_wsa_closesocket); REG("wsock32.dll!#4", w_wsa_connect);
     REG("wsock32.dll!#6", w_wsa_getsockname);
     REG("wsock32.dll!#7", w_wsa_getsockopt); REG("wsock32.dll!#8", w_wsa_htonl);
-    REG("wsock32.dll!#9", w_wsa_htons); REG("wsock32.dll!#10", w_wsa_inet_addr);
-    REG("wsock32.dll!#12", w_wsa_ioctlsocket); REG("wsock32.dll!#13", w_wsa_listen);
+    REG("wsock32.dll!#9", w_wsa_htons); REG("wsock32.dll!#10", w_wsa_ioctlsocket);
+    REG("wsock32.dll!#11", w_wsa_inet_addr); REG("wsock32.dll!#12", w_wsa_inet_ntoa);
+    REG("wsock32.dll!#13", w_wsa_listen);
     REG("wsock32.dll!#14", w_wsa_ntohl); REG("wsock32.dll!#15", w_wsa_ntohs);
     REG("wsock32.dll!#16", w_wsa_recv); REG("wsock32.dll!#17", w_wsa_recvfrom);
     REG("wsock32.dll!#18", w_wsa_select);

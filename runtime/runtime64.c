@@ -182,6 +182,9 @@ RTShimFn rt_find_shim(const char *name, void **out_userdata) {
         extern RTShimFn win32_eos_find_shim(const char *name, void **out_userdata);
         RTShimFn eos_fn = win32_eos_find_shim(name, out_userdata);
         if (eos_fn) return eos_fn;
+        extern RTShimFn mono_bridge_find_shim(const char *name, void **out_userdata);
+        RTShimFn mono_fn = mono_bridge_find_shim(name, out_userdata);
+        if (mono_fn) return mono_fn;
     }
 #endif
 #ifdef ELF64_ARCH32

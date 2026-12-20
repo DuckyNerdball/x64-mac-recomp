@@ -297,6 +297,32 @@ int main(void) {
         ExitProcess(13);
     }
 
+    /* A fullscreen blit can query its source view before choosing a shader. */
+    typedef HRESULT (*FnCreateSRV)(void *, void *, const uint32_t *, void **);
+    typedef void (*FnGetSRVDesc)(void *, uint32_t *);
+    typedef uint32_t (*FnRelease)(void *);
+    td.Usage = 0;
+    td.BindFlags = 0x8; /* D3D11_BIND_SHADER_RESOURCE */
+    td.MipLevels = 2;
+    ComObj *source = NULL;
+    if (((FnCreateTex2D)dev->vtbl[5])(dev, &td, NULL, (void **)&source) != 0)
+        ExitProcess(14);
+    const uint32_t explicit_view[6] = {28, 4, 1, 1, 0, 0};
+    for (uint32_t i = 0; i < 2; i++) {
+        ComObj *srv = NULL;
+        if (((FnCreateSRV)dev->vtbl[7])(dev, source, i ? explicit_view : NULL, (void **)&srv) != 0 || !srv)
+            ExitProcess(15);
+        uint32_t result[7] = {0, 0, 0, 0, 0, 0, 0xcafe1234};
+        ((FnGetSRVDesc)srv->vtbl[8])(srv, result);
+        if (result[0] != 28 || result[1] != 4 || result[2] != i || result[3] != 2 - i ||
+            result[4] != 0 || result[5] != 0 || result[6] != 0xcafe1234) {
+            printf("FAIL: ID3D11ShaderResourceView::GetDesc\n");
+            ExitProcess(16);
+        }
+        ((FnRelease)srv->vtbl[2])(srv);
+    }
+    ((FnRelease)source->vtbl[2])(source);
+
     printf("D3D11_SMOKE64 PASS gpu='%s' fl=0x%x clear=(%d,%d,%d) tri=(%d,%d,%d)\n",
            gpu, fl, cr, cg, cb, tr, tg, tb);
     ExitProcess(0);

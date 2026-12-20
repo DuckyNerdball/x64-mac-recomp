@@ -757,14 +757,19 @@ static void w_timeGetDevCaps(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 
-extern void win32_clip_cursor(int clipped);
+extern void win32_clip_cursor(int clipped, int locked);
 static void w_ClipCursor(CPU64 *c, void *ud) {
     (void)ud;
-    win32_clip_cursor(c->rcx != 0);
+    int locked = 0;
+    if (c->rcx) {
+        int l = (int)R32(c->rcx), t = (int)R32(c->rcx + 4), r = (int)R32(c->rcx + 8), b = (int)R32(c->rcx + 12);
+        locked = (r - l <= 4 && b - t <= 4);
+    }
+    win32_clip_cursor(c->rcx != 0, locked);
     if (getenv("ELF64_IO_LOG")) {
         if (c->rcx)
-            fprintf(stderr, "[io] ClipCursor(%d,%d,%d,%d)\n",
-                    (int)R32(c->rcx), (int)R32(c->rcx+4), (int)R32(c->rcx+8), (int)R32(c->rcx+12));
+            fprintf(stderr, "[io] ClipCursor(%d,%d,%d,%d) lock=%d\n",
+                    (int)R32(c->rcx), (int)R32(c->rcx+4), (int)R32(c->rcx+8), (int)R32(c->rcx+12), locked);
         else
             fprintf(stderr, "[io] ClipCursor(NULL)\n");
     }
@@ -774,9 +779,9 @@ extern uint32_t win32_get_raw_input_buffer(uint64_t pdata, uint64_t pcb_va, uint
 static void w_GetRawInputBuffer(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t r = win32_get_raw_input_buffer(c->rcx, c->rdx, (uint32_t)c->r8);
-    if (getenv("ELF64_IO_LOG") && c->rcx && r > 0 && r != (uint32_t)-1) {
+    if (getenv("ELF64_IO_LOG") && c->rcx && r > 0 && r != (uint32_t)-1 && R32(c->rcx) == 0) {
         int32_t lx = (int32_t)R32(c->rcx + 36), ly = (int32_t)R32(c->rcx + 40);
-        fprintf(stderr, "[io] GetRawInputBuffer -> %u first=(%d,%d)\n", r, lx, ly);
+        fprintf(stderr, "[io] GetRawInputBuffer -> %u first=(%d,%d) btn=0x%x\n", r, lx, ly, R16(c->rcx + 28));
     }
     c->rax = r;
 }

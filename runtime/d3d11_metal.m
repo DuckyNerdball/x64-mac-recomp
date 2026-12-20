@@ -48,6 +48,7 @@ typedef enum {
     COM_INPUT_LAYOUT,
     COM_GENERIC_STATE,
     COM_DXGI_DEVICE,
+    COM_MULTITHREAD,
 } ComKind;
 
 typedef struct ComBase {
@@ -65,6 +66,7 @@ typedef struct {
     uint32_t         byte_width;
     uint32_t         bind_flags;
     uint32_t         usage;
+    uint32_t         structure_stride;
 } D3D11BufferObj;
 
 typedef struct {
@@ -123,10 +125,28 @@ typedef struct {
     D3D11Texture2DObj *tex;
 } D3D11RTVObj;
 
+enum {
+    D3D11_SRV_DIMENSION_BUFFER = 1,
+    D3D11_SRV_DIMENSION_TEXTURE1D = 2,
+    D3D11_SRV_DIMENSION_TEXTURE1DARRAY = 3,
+    D3D11_SRV_DIMENSION_TEXTURE2D = 4,
+    D3D11_SRV_DIMENSION_TEXTURE2DARRAY = 5,
+    D3D11_SRV_DIMENSION_TEXTURE3D = 8,
+    D3D11_SRV_DIMENSION_TEXTURECUBE = 9,
+    D3D11_SRV_DIMENSION_BUFFEREX = 11,
+};
+
+typedef struct {
+    uint32_t format;
+    uint32_t dimension;
+    uint32_t subresources[4];
+} D3D11ShaderResourceViewDesc;
+
 typedef struct {
     ComBase            base;
     D3D11Texture2DObj *tex;
     D3D11BufferObj    *buf;
+    D3D11ShaderResourceViewDesc desc;
     uint32_t           buf_dxgi_fmt;
     uint32_t           buf_first_elem;
     uint32_t           buf_num_elems;
@@ -295,6 +315,8 @@ static uint64_t g_vt_dxgi_device[16];
 static uint64_t g_vt_tex2d[16];
 static uint64_t g_vt_buffer[16];
 static uint64_t g_vt_generic[16];
+static uint64_t g_vt_srv[16];
+static uint64_t g_vt_multithread[8];
 static int      g_vt_ready = 0;
 
 static int dxgi_is_depth(uint32_t fmt) {
@@ -688,6 +710,9 @@ static int32_t com_release_obj(ComBase *b) {
             if (buf) com_release_obj(&buf->base);
             break;
         }
+        case COM_MULTITHREAD:
+            free(b);
+            break;
         default:
             /* Shaders, input layouts, and state objects stay allocated because pso_cache keys on raw pointers. */
             break;
@@ -715,6 +740,23 @@ static void com_QueryInterface(CPU64 *c, void *ud) {
         c->rax = S_OK_HR;
         return;
     }
+    /* IID_ID3D10Multithread / ID3D11Multithread (9b7e4e00-342c-4106-a19f-4f2704f689f0) */
+    if (b && (b->kind == COM_DEVICE || b->kind == COM_CONTEXT) && iid0 == 0x9b7e4e00U) {
+        ComBase *mt = (ComBase *)calloc(1, sizeof(ComBase));
+        mt->lpVtbl = g_vt_multithread;
+        mt->kind = COM_MULTITHREAD;
+        mt->refcount = 1;
+        if (c->r8) W64(c->r8, (uint64_t)(uintptr_t)mt);
+        c->rax = S_OK_HR;
+        return;
+    }
+    /* Optional debug/video interfaces we do not implement: return E_NOINTERFACE cleanly. */
+    if (b && b->kind == COM_DEVICE &&
+        (iid0 == 0x79cf2233U || iid0 == 0x6543dbb6U || iid0 == 0x10ec4d5bU)) {
+        if (c->r8) W64(c->r8, 0);
+        c->rax = 0x80004002ULL;
+        return;
+    }
     if (b && b->kind == COM_DXGI_DEVICE &&
         (iid0 == 0xdb6f6ddbU || iid0 == 0xa04bfb29U || iid0 == 0x9d06dffaU)) {
         /* QI back to ID3D11Device / Device1 / Device2 */
@@ -738,8 +780,22 @@ static void com_Release(CPU64 *c, void *ud) {
     ComBase *b = (ComBase *)(uintptr_t)c->rcx;
     c->rax = (uint32_t)com_release_obj(b);
 }
-static void com_stub_ok(CPU64 *c, void *ud) { (void)ud; c->rax = S_OK_HR; }
+static void com_stub_ok(CPU64 *c, void *ud) {
+    (void)ud;
+    if (getenv("ELF64_GFX_PROBE") && c->rcx > 0xffff && c->rdx > 0xffff && c->r8 && c->r9 > 0xffff &&
+        R32(c->rdx) == 0x429b8c22U) {
+        ComBase *obj = (ComBase *)(uintptr_t)c->rcx;
+        if (obj->kind == COM_TEXTURE2D) {
+            D3D11Texture2DObj *t = (D3D11Texture2DObj *)obj;
+            fprintf(stderr, "[gfx-name] %p %ux%u %u %.*s\n", (void *)t, t->width, t->height, t->dxgi_fmt,
+                    (int)(c->r8 < 100 ? c->r8 : 100), (const char *)(uintptr_t)c->r9);
+        }
+    }
+    c->rax = S_OK_HR;
+}
 static void com_stub_void(CPU64 *c, void *ud) { (void)c; (void)ud; }
+static void mt_SetProtected(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
+static void mt_GetProtected(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
 
 static D3D11Texture2DObj *create_tex2d_ex(D3D11DeviceObj *dev, uint32_t w, uint32_t h,
                                           uint32_t dxgi_fmt, uint32_t usage,
@@ -916,6 +972,7 @@ static void dev_CreateBuffer(CPU64 *c, void *ud) {
     obj->byte_width = byte_width;
     obj->bind_flags = bind_flags;
     obj->usage = usage;
+    obj->structure_stride = R32(desc_va + 20);
     W64(out_va, (uint64_t)(uintptr_t)obj);
     c->rax = S_OK_HR;
 }
@@ -1044,6 +1101,9 @@ static void dev_CreateTexture2D(CPU64 *c, void *ud) {
 
     D3D11Texture2DObj *obj = create_tex2d_ex(dev, w, h, fmt, usage, mips, arr, (misc & 4) != 0, init_va);
     if (!obj) { c->rax = E_FAIL_HR; return; }
+    if (getenv("ELF64_GFX_PROBE") && (bind & 0x20U))
+        fprintf(stderr, "[gfx-tex] ptr=%p %ux%u fmt=%u bind=%x ret=%llx\n", (void *)obj, w, h, fmt, bind,
+                (unsigned long long)R64(c->rsp));
     W64(out_va, (uint64_t)(uintptr_t)obj);
     c->rax = S_OK_HR;
 }
@@ -1193,6 +1253,31 @@ static void dev_CreateGenericState(CPU64 *c, void *ud) {
     W64(out_va, (uint64_t)(uintptr_t)s);
     c->rax = S_OK_HR;
 }
+static void srv_GetDesc(CPU64 *c, void *ud) {
+    (void)ud;
+    D3D11SRVObj *srv = (D3D11SRVObj *)(uintptr_t)c->rcx;
+    if (srv && c->rdx) memcpy((void *)(uintptr_t)c->rdx, &srv->desc, sizeof(srv->desc));
+}
+
+static D3D11ShaderResourceViewDesc srv_default_texture_desc(const D3D11Texture2DObj *tex) {
+    D3D11ShaderResourceViewDesc desc = {
+        .format = tex->dxgi_fmt,
+        .dimension = D3D11_SRV_DIMENSION_TEXTURE2D,
+        .subresources = {0, tex->mip_levels, 0, 0},
+    };
+    if (tex->mtl_tex.textureType == MTLTextureType3D) {
+        desc.dimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+    } else if (tex->is_cube) {
+        desc.dimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+    } else if (tex->array_size > 1) {
+        desc.dimension = tex->is_1d ? D3D11_SRV_DIMENSION_TEXTURE1DARRAY : D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        desc.subresources[3] = tex->array_size;
+    } else if (tex->is_1d) {
+        desc.dimension = D3D11_SRV_DIMENSION_TEXTURE1D;
+    }
+    return desc;
+}
+
 static void dev_CreateShaderResourceView(CPU64 *c, void *ud) {
     (void)ud;
     ComBase *res = (ComBase *)(uintptr_t)c->rdx;
@@ -1200,23 +1285,28 @@ static void dev_CreateShaderResourceView(CPU64 *c, void *ud) {
     uint64_t out_va = c->r9;
     if (!out_va) { c->rax = E_INVALIDARG_H; return; }
     D3D11SRVObj *srv = (D3D11SRVObj *)calloc(1, sizeof(D3D11SRVObj));
-    srv->base.lpVtbl = g_vt_generic;
+    if (!srv) { c->rax = E_FAIL_HR; return; }
+    srv->base.lpVtbl = g_vt_srv;
     srv->base.kind = COM_SRV;
     srv->base.refcount = 1;
+    if (desc_va) memcpy(&srv->desc, (const void *)(uintptr_t)desc_va, sizeof(srv->desc));
     if (res && res->kind == COM_TEXTURE2D) {
         srv->tex = (D3D11Texture2DObj *)res;
         com_addref_obj(res);
+        if (!desc_va) srv->desc = srv_default_texture_desc(srv->tex);
     } else if (res && res->kind == COM_BUFFER) {
         srv->buf = (D3D11BufferObj *)res;
         com_addref_obj(res);
-        if (desc_va) {
-            uint32_t fmt = R32(desc_va + 0);
-            uint32_t dim = R32(desc_va + 4);
-            if (fmt != 0 && (dim == 1 || dim == 11)) {
-                srv->buf_dxgi_fmt   = fmt;
-                srv->buf_first_elem = R32(desc_va + 8);
-                srv->buf_num_elems  = R32(desc_va + 12);
-            }
+        if (!desc_va) {
+            srv->desc.dimension = D3D11_SRV_DIMENSION_BUFFER;
+            if (srv->buf->structure_stride)
+                srv->desc.subresources[1] = srv->buf->byte_width / srv->buf->structure_stride;
+        }
+        if (srv->desc.format && (srv->desc.dimension == D3D11_SRV_DIMENSION_BUFFER ||
+                                srv->desc.dimension == D3D11_SRV_DIMENSION_BUFFEREX)) {
+            srv->buf_dxgi_fmt   = srv->desc.format;
+            srv->buf_first_elem = srv->desc.subresources[0];
+            srv->buf_num_elems  = srv->desc.subresources[1];
         }
     }
     W64(out_va, (uint64_t)(uintptr_t)srv);
@@ -1259,6 +1349,8 @@ static id<MTLTexture> srv_get_texbuf(D3D11DeviceObj *dev, D3D11SRVObj *srv) {
     id<MTLBuffer> mb = srv->buf->mtl_buf;
     if (srv->tbuf_src[slot] == mb && srv->tbuf_cache[slot]) return srv->tbuf_cache[slot];
     MTLPixelFormat mfmt = dxgi_to_mtl_pixel(srv->buf_dxgi_fmt);
+    if (srv->buf_dxgi_fmt == 39) mfmt = MTLPixelFormatR32Uint; /* R32_TYPELESS raw buffer */
+    else if (mtl_is_depth_fmt(mfmt)) return nil;
     uint32_t bpp = mtl_min_row_pitch(mfmt, 1);
     if (bpp == 0) return nil;
     NSUInteger align = [dev->mtl_dev minimumTextureBufferAlignmentForPixelFormat:mfmt];
@@ -1682,13 +1774,24 @@ static void ctx_flush_gpu(D3D11ContextObj *ctx, int wait) {
         ctx->pending_cb = nil;
         [cb commit];
         if (wait) [cb waitUntilCompleted];
+
     }
 }
 
+static uint32_t g_dbg_draws = 0, g_dbg_clears = 0, g_dbg_pso_fail = 0, g_dbg_frames = 0;
+
+
 static void ctx_ClearRenderTargetView(CPU64 *c, void *ud) {
     (void)ud;
+    g_dbg_clears++;
     D3D11ContextObj *ctx = (D3D11ContextObj *)(uintptr_t)c->rcx;
     D3D11RTVObj *rtv = (D3D11RTVObj *)(uintptr_t)c->rdx;
+    if (getenv("ELF64_GFX_PROBE") && g_dbg_frames == (uint32_t)atoi(getenv("ELF64_GFX_PROBE")) && rtv && rtv->tex) {
+        float cr = c->r8 ? *(const float *)(uintptr_t)c->r8 : 0, cg = c->r8 ? *(const float *)(uintptr_t)(c->r8 + 4) : 0;
+        float cb = c->r8 ? *(const float *)(uintptr_t)(c->r8 + 8) : 0, ca = c->r8 ? *(const float *)(uintptr_t)(c->r8 + 12) : 0;
+        fprintf(stderr, "[gpu-clear] tex=%p(%ux%u fmt=%u) rgba=(%.2f,%.2f,%.2f,%.2f)\n",
+                (void *)rtv->tex, rtv->tex->width, rtv->tex->height, rtv->tex->dxgi_fmt, cr, cg, cb, ca);
+    }
     uint64_t col_va = c->r8;
     if (!ctx || !rtv || !rtv->tex || !col_va) return;
     float rgba[4];
@@ -1769,6 +1872,13 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
 
     ensure_shader_compiled(ctx->dev, ctx->vs);
     if (ctx->ps) ensure_shader_compiled(ctx->dev, ctx->ps);
+    if (getenv("ELF64_D3D11_TRACE") && g_dbg_frames == 29) {
+        fprintf(stderr, "[f29] DRAW idx=%d cnt=%u inst=%u nrt=%d rt0=%p(%ux%u fmt=%u) dt=%p vs_ok=%d ps_ok=%d vp=(%.0f,%.0f %.0fx%.0f) topo=%u\n",
+                indexed, count, inst_cnt, nrt,
+                (void *)rts[0], ref_w, ref_h, rts[0] ? rts[0]->dxgi_fmt : 0,
+                (void *)dt, ctx->vs->mtl_fn != nil, ctx->ps && ctx->ps->mtl_fn != nil,
+                ctx->vp_x, ctx->vp_y, ctx->vp_w, ctx->vp_h, ctx->topology);
+    }
     if (!ctx->vs->mtl_fn || (nrt > 0 && (!ctx->ps || !ctx->ps->mtl_fn))) return;
 
     @autoreleasepool {
@@ -1884,7 +1994,8 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             NSError *err = nil;
             pso = [ctx->dev->mtl_dev newRenderPipelineStateWithDescriptor:ppd error:&err];
             if (!pso) {
-                if (getenv("ELF64_TRACE")) {
+                g_dbg_pso_fail++;
+                if (getenv("ELF64_TRACE") || getenv("ELF64_D3D11_TRACE")) {
                     fprintf(stderr, "d3d11_metal: pipeline state error: %s\n",
                             err ? [[err localizedDescription] UTF8String] : "?");
                 }
@@ -2068,6 +2179,7 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             [enc drawPrimitives:prim vertexStart:start vertexCount:count
                   instanceCount:inst_cnt baseInstance:base_inst];
         }
+
     }
 }
 
@@ -2191,12 +2303,14 @@ static void ctx_DispatchIndirect(CPU64 *c, void *ud) {
 
 static void ctx_Draw(CPU64 *c, void *ud) {
     (void)ud;
+    g_dbg_draws++;
     d3d11_lock();
     ctx_draw_common((D3D11ContextObj *)(uintptr_t)c->rcx, 0, (uint32_t)c->rdx, (uint32_t)c->r8, 0, 1, 0);
     d3d11_unlock();
 }
 static void ctx_DrawIndexed(CPU64 *c, void *ud) {
     (void)ud;
+    g_dbg_draws++;
     d3d11_lock();
     ctx_draw_common((D3D11ContextObj *)(uintptr_t)c->rcx, 1, (uint32_t)c->rdx, (uint32_t)c->r8, (int32_t)c->r9, 1, 0);
     d3d11_unlock();
@@ -2781,8 +2895,47 @@ static void sc_Present(CPU64 *c, void *ud) {
     }
     if (sc && sc->backbuffer) {
         g_present_frames++;
+        g_dbg_frames = g_present_frames;
         if (g_present_frames == 1 && (getenv("ELF64_TRACE") || getenv("ELF64_DUMP_FRAME"))) {
             fprintf(stderr, "[d3d11_metal] FIRST FRAME PRESENTED (%ux%u)\n", sc->width, sc->height);
+        }
+        if (getenv("ELF64_D3D11_TRACE") && (g_present_frames <= 5 || g_present_frames == 15 || g_present_frames == 30 || g_present_frames == 60)) {
+            D3D11Texture2DObj *rt0 = (sc->dev && sc->dev->imm_ctx && sc->dev->imm_ctx->rtvs[0]) ? sc->dev->imm_ctx->rtvs[0]->tex : NULL;
+            fprintf(stderr, "[d3d11_diag] frame=%u draws=%u clears=%u pso_fail=%u pso_cnt=%d vs=%p ps=%p rtv0=%p(%ux%u fmt=%u) bb=%p\n",
+                    g_present_frames, g_dbg_draws, g_dbg_clears, g_dbg_pso_fail,
+                    sc->dev ? sc->dev->pso_count : 0,
+                    sc->dev && sc->dev->imm_ctx ? (void *)sc->dev->imm_ctx->vs : NULL,
+                    sc->dev && sc->dev->imm_ctx ? (void *)sc->dev->imm_ctx->ps : NULL,
+                    (void *)rt0, rt0 ? rt0->width : 0, rt0 ? rt0->height : 0, rt0 ? rt0->dxgi_fmt : 0,
+                    (void *)sc->backbuffer);
+            if (g_present_frames == 30 && rt0 && rt0->mtl_tex && rt0->width > 0 && rt0->height > 0 &&
+                (rt0->mtl_fmt == MTLPixelFormatRGBA8Unorm || rt0->mtl_fmt == MTLPixelFormatRGBA8Unorm_sRGB ||
+                 rt0->mtl_fmt == MTLPixelFormatBGRA8Unorm || rt0->mtl_fmt == MTLPixelFormatBGRA8Unorm_sRGB)) {
+                uint32_t rw = rt0->width, rh = rt0->height;
+                uint8_t *rpx = (uint8_t *)malloc((size_t)rw * rh * 4);
+                if (rpx) {
+                    [rt0->mtl_tex getBytes:rpx bytesPerRow:rw * 4 fromRegion:MTLRegionMake2D(0, 0, rw, rh) mipmapLevel:0];
+                    size_t nz = 0;
+                    for (size_t i = 0; i < (size_t)rw * rh * 4; i++) if (rpx[i]) nz++;
+                    fprintf(stderr, "[d3d11_diag] rtv0 nonzero=%zu/%zu\n", nz, (size_t)rw * rh * 4);
+                    const char *dp = getenv("ELF64_DUMP_FRAME");
+                    if (dp && *dp) {
+                        char rpath[512];
+                        snprintf(rpath, sizeof(rpath), "%s.rtv0.ppm", dp);
+                        FILE *rf = fopen(rpath, "wb");
+                        if (rf) {
+                            fprintf(rf, "P6\n%u %u\n255\n", rw, rh);
+                            int bgra = (rt0->mtl_fmt == MTLPixelFormatBGRA8Unorm || rt0->mtl_fmt == MTLPixelFormatBGRA8Unorm_sRGB);
+                            for (size_t i = 0; i < (size_t)rw * rh; i++) {
+                                uint8_t rgb[3] = { bgra ? rpx[i*4+2] : rpx[i*4], rpx[i*4+1], bgra ? rpx[i*4] : rpx[i*4+2] };
+                                fwrite(rgb, 1, 3, rf);
+                            }
+                            fclose(rf);
+                        }
+                    }
+                    free(rpx);
+                }
+            }
         }
         const char *dump_path = getenv("ELF64_DUMP_FRAME");
         const char *exit_env  = getenv("ELF64_EXIT_AFTER_FRAMES");
@@ -3169,17 +3322,22 @@ static void init_d3d11_vtables(void) {
     for (size_t i = 0; i < 16; i++)  g_vt_tex2d[i]   = t_ok;
     for (size_t i = 0; i < 16; i++)  g_vt_buffer[i]  = t_ok;
     for (size_t i = 0; i < 16; i++)  g_vt_generic[i] = t_ok;
+    for (size_t i = 0; i < 8; i++)   g_vt_multithread[i] = t_void;
 
     #define SET_IUNK(vt) do { (vt)[0]=t_qi; (vt)[1]=t_add; (vt)[2]=t_rel; } while(0)
     SET_IUNK(g_vt_device); SET_IUNK(g_vt_context); SET_IUNK(g_vt_swapchain);
     SET_IUNK(g_vt_factory); SET_IUNK(g_vt_adapter); SET_IUNK(g_vt_dxgi_device); SET_IUNK(g_vt_output);
-    SET_IUNK(g_vt_tex2d); SET_IUNK(g_vt_buffer); SET_IUNK(g_vt_generic);
+    SET_IUNK(g_vt_tex2d); SET_IUNK(g_vt_buffer); SET_IUNK(g_vt_generic); SET_IUNK(g_vt_multithread);
     #undef SET_IUNK
+    g_vt_multithread[5] = rt_alloc_dynamic_thunk("ID3D10Multithread::SetMultithreadProtected", mt_SetProtected, NULL);
+    g_vt_multithread[6] = rt_alloc_dynamic_thunk("ID3D10Multithread::GetMultithreadProtected", mt_GetProtected, NULL);
     g_vt_tex2d[7]  = rt_alloc_dynamic_thunk("ID3D11Texture2D::GetType", tex2d_GetType, NULL);
     g_vt_tex2d[10] = rt_alloc_dynamic_thunk("ID3D11Texture2D::GetDesc", tex2d_GetDesc, NULL);
     g_vt_buffer[7] = rt_alloc_dynamic_thunk("ID3D11Buffer::GetType", buf_GetType, NULL);
     g_vt_buffer[10]= rt_alloc_dynamic_thunk("ID3D11Buffer::GetDesc", buf_GetDesc, NULL);
     g_vt_generic[7]= rt_alloc_dynamic_thunk("ID3D11View::GetResource", view_GetResource, NULL);
+    memcpy(g_vt_srv, g_vt_generic, sizeof(g_vt_srv));
+    g_vt_srv[8] = rt_alloc_dynamic_thunk("ID3D11ShaderResourceView::GetDesc", srv_GetDesc, NULL);
 
     /* ID3D11Device slots */
     g_vt_device[3]  = rt_alloc_dynamic_thunk("ID3D11Device::CreateBuffer", dev_CreateBuffer, NULL);

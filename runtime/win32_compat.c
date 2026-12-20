@@ -418,23 +418,53 @@ static void w_WriteProcessMemory(CPU64 *c, void *ud) {
     c->rax = 1;
 }
 
-/* Win32 SList (InterlockedPopEntrySList) */
+/* Win32 SList */
 static pthread_mutex_t g_slist_mu = PTHREAD_MUTEX_INITIALIZER;
+static void w_InterlockedPushEntrySList(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t head_va = c->rcx, entry_va = c->rdx;
+    if (!head_va || !entry_va) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_slist_mu);
+    uint64_t first = R64(head_va + 8);
+    W64(entry_va, first);
+    W64(head_va + 8, entry_va);
+    W16(head_va, (uint16_t)(R16(head_va) + 1U));
+    pthread_mutex_unlock(&g_slist_mu);
+    c->rax = first;
+}
 static void w_InterlockedPopEntrySList(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t head_va = c->rcx;
     if (!head_va) { c->rax = 0; return; }
     pthread_mutex_lock(&g_slist_mu);
-    uint64_t region = R64(head_va + 8);
-    uint64_t first = region & ~0xFULL;
+    uint64_t first = R64(head_va + 8);
     if (first) {
-        uint64_t next = R64(first);
-        W64(head_va + 8, next);
+        W64(head_va + 8, R64(first));
         uint16_t depth = R16(head_va);
-        if (depth > 0) W16(head_va, depth - 1);
+        if (depth > 0) W16(head_va, (uint16_t)(depth - 1U));
     }
     pthread_mutex_unlock(&g_slist_mu);
     c->rax = first;
+}
+static void w_InterlockedFlushSList(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t head_va = c->rcx;
+    if (!head_va) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_slist_mu);
+    uint64_t first = R64(head_va + 8);
+    W64(head_va + 8, 0);
+    W16(head_va, 0);
+    pthread_mutex_unlock(&g_slist_mu);
+    c->rax = first;
+}
+static void w_QueryDepthSList(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t head_va = c->rcx;
+    if (!head_va) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_slist_mu);
+    uint16_t depth = R16(head_va);
+    pthread_mutex_unlock(&g_slist_mu);
+    c->rax = depth;
 }
 
 /* Win32 Threadpool (CreateThreadpoolWork / SubmitThreadpoolWork / WaitForThreadpoolWorkCallbacks / QueueUserWorkItem) */
@@ -1509,6 +1539,12 @@ static void w_AdjustWindowRectExForDpi(CPU64 *c, void *ud) {
     c->rax = c->rcx ? 1 : 0;
 }
 
+static void w_GetPointerDevices(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) W32(c->rcx, 0U);
+    c->rax = 1;
+}
+
 static void w_GetSystemMetricsForDpi(CPU64 *c, void *ud) {
     (void)ud;
     int idx = (int)c->rcx;
@@ -1750,6 +1786,42 @@ static void w_WindowsGetStringRawBuffer(CPU64 *c, void *ud) {
     if (p_len) W32(p_len, len);
     c->rax = ptr;
 }
+
+static void w_WindowsDuplicateString(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t hs = c->rcx, out_va = c->rdx;
+    if (!out_va) { c->rax = 0x80070057ULL; return; }
+    if (!hs) { W64(out_va, 0); c->rax = 0; return; }
+    uint32_t len = R32(hs + 4);
+    uint64_t ptr = R64(hs + 16);
+    uint8_t *dup = (uint8_t *)calloc(1, 24 + ((size_t)len + 1) * 2);
+    if (!dup) { W64(out_va, 0); c->rax = 0x8007000EULL; return; }
+    W32((uint64_t)(uintptr_t)(dup + 4), len);
+    uint64_t buf_va = (uint64_t)(uintptr_t)(dup + 24);
+    W64((uint64_t)(uintptr_t)(dup + 16), buf_va);
+    if (ptr && len) memcpy(dup + 24, (const void *)(uintptr_t)ptr, (size_t)len * 2);
+    W64(out_va, (uint64_t)(uintptr_t)dup);
+    c->rax = 0;
+}
+
+static void w_WindowsCompareStringOrdinal(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t h1 = c->rcx, h2 = c->rdx, out_va = c->r8;
+    if (!out_va) { c->rax = 0x80070057ULL; return; }
+    uint32_t l1 = h1 ? R32(h1 + 4) : 0, l2 = h2 ? R32(h2 + 4) : 0;
+    const uint16_t *p1 = h1 ? (const uint16_t *)(uintptr_t)R64(h1 + 16) : NULL;
+    const uint16_t *p2 = h2 ? (const uint16_t *)(uintptr_t)R64(h2 + 16) : NULL;
+    uint32_t n = l1 < l2 ? l1 : l2;
+    int32_t cmp = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint16_t a = p1 ? p1[i] : 0, b = p2 ? p2[i] : 0;
+        if (a != b) { cmp = (a < b) ? -1 : 1; break; }
+    }
+    if (cmp == 0 && l1 != l2) cmp = (l1 < l2) ? -1 : 1;
+    W32(out_va, (uint32_t)cmp);
+    c->rax = 0;
+}
+static void w_GetAddrInfoExW(CPU64 *c, void *ud) { (void)ud; c->rax = 11001ULL; /* WSAHOST_NOT_FOUND */ }
 
 static void w_PropVariantInit(CPU64 *c, void *ud) {
     (void)ud;
@@ -2009,6 +2081,81 @@ static void w_ExceptionPtrCopy(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 
+static void w_SetHandleCount(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx; }
+
+static void w_GetPointerType(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rdx) { c->rax = 0; return; }
+    W32(c->rdx, 4U /* PT_MOUSE */);
+    c->rax = 1;
+}
+static void w_GetPointerInfo(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t p = c->rdx;
+    if (!p) { c->rax = 0; return; }
+    int mx = 0, my = 0, ox = 0, oy = 0;
+    uint64_t hwnd = win32_primary_hwnd();
+    win32_get_mouse_xy(&mx, &my);
+    win32_get_hwnd_pos(hwnd, &ox, &oy);
+    memset((void *)(uintptr_t)p, 0, 96);
+    W32(p + 0, 4U /* PT_MOUSE */);
+    W32(p + 4, (uint32_t)c->rcx);
+    W64(p + 16, hwnd);
+    W32(p + 24, (uint32_t)(ox + mx)); W32(p + 28, (uint32_t)(oy + my));
+    W32(p + 40, (uint32_t)(ox + mx)); W32(p + 44, (uint32_t)(oy + my));
+    c->rax = 1;
+}
+
+static void w_GetRawInputDeviceList(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t list = c->rcx, pnum = c->rdx;
+    uint32_t cb = (uint32_t)c->r8;
+    if (!pnum || cb != 16U) { win32_set_last_error(87U); c->rax = (uint32_t)-1; return; }
+    if (!list) { W32(pnum, 2U); c->rax = 0; return; }
+    if (R32(pnum) < 2U) { W32(pnum, 2U); win32_set_last_error(122U); c->rax = (uint32_t)-1; return; }
+    W64(list + 0,  0x10001ULL); W32(list + 8,  0U /* RIM_TYPEMOUSE */);    W32(list + 12, 0U);
+    W64(list + 16, 0x10002ULL); W32(list + 24, 1U /* RIM_TYPEKEYBOARD */); W32(list + 28, 0U);
+    W32(pnum, 2U);
+    c->rax = 2U;
+}
+static void raw_input_device_info(CPU64 *c, int wide) {
+    uint64_t hdev = c->rcx, pdata = c->r8, pcb = c->r9;
+    uint32_t cmd = (uint32_t)c->rdx;
+    int is_mouse = (hdev == 0x10001ULL), is_kbd = (hdev == 0x10002ULL);
+    if (!pcb || (!is_mouse && !is_kbd)) { c->rax = (uint32_t)-1; return; }
+    if (cmd == 0x20000007U /* RIDI_DEVICENAME */) {
+        const char *name = is_mouse ? "\\\\?\\HID#ELF64_MOUSE#1" : "\\\\?\\HID#ELF64_KBD#1";
+        uint32_t need = (uint32_t)strlen(name) + 1U;
+        if (!pdata) { W32(pcb, need); c->rax = 0; return; }
+        if (R32(pcb) < need) { W32(pcb, need); c->rax = (uint32_t)-1; return; }
+        if (wide) win32_u8_to_w16(name, (uint16_t *)(uintptr_t)pdata, need);
+        else      memcpy((void *)(uintptr_t)pdata, name, need);
+        W32(pcb, need);
+        c->rax = need;
+    } else if (cmd == 0x2000000BU /* RIDI_DEVICEINFO */) {
+        const uint32_t need = 32U;
+        if (!pdata) { W32(pcb, need); c->rax = 0; return; }
+        if (R32(pcb) < need) { W32(pcb, need); c->rax = (uint32_t)-1; return; }
+        memset((void *)(uintptr_t)pdata, 0, need);
+        W32(pdata + 0, need);
+        if (is_mouse) {
+            W32(pdata + 4, 0U); W32(pdata + 8, 1U); W32(pdata + 12, 5U); W32(pdata + 16, 125U); W32(pdata + 20, 1U);
+        } else {
+            W32(pdata + 4, 1U); W32(pdata + 8, 4U); W32(pdata + 16, 1U);
+            W32(pdata + 20, 12U); W32(pdata + 24, 3U); W32(pdata + 28, 104U);
+        }
+        W32(pcb, need);
+        c->rax = need;
+    } else if (cmd == 0x20000005U /* RIDI_PREPARSEDDATA */) {
+        W32(pcb, 0U);
+        c->rax = 0;
+    } else {
+        c->rax = (uint32_t)-1;
+    }
+}
+static void w_GetRawInputDeviceInfoA(CPU64 *c, void *ud) { (void)ud; raw_input_device_info(c, 0); }
+static void w_GetRawInputDeviceInfoW(CPU64 *c, void *ud) { (void)ud; raw_input_device_info(c, 1); }
+
 void rt_register_win32_compat(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
 
@@ -2046,7 +2193,9 @@ void rt_register_win32_compat(void) {
     REG("VirtualProtectEx", w_VirtualProtectEx); REG("VirtualQueryEx", w_VirtualQueryEx);
     REG("ReadProcessMemory", w_ReadProcessMemory); REG("WriteProcessMemory", w_WriteProcessMemory);
     REG("FlushInstructionCache", w_c_ret1); REG("FlushViewOfFile", w_c_ret1);
+    REG("InterlockedPushEntrySList", w_InterlockedPushEntrySList);
     REG("InterlockedPopEntrySList", w_InterlockedPopEntrySList);
+    REG("InterlockedFlushSList", w_InterlockedFlushSList);
     REG("CreateThreadpool", w_c_ret1); REG("CloseThreadpool", w_c_ret0);
     REG("SetThreadpoolThreadMaximum", w_c_ret0); REG("SetThreadpoolThreadMinimum", w_c_ret1);
     REG("CreateThreadpoolWork", w_CreateThreadpoolWork); REG("SubmitThreadpoolWork", w_SubmitThreadpoolWork);
@@ -2097,7 +2246,9 @@ void rt_register_win32_compat(void) {
     REG("EndDeferWindowPos", w_c_ret1); REG("GetClassNameW", w_GetClassNameW);
     REG("MsgWaitForMultipleObjectsEx", w_MsgWaitForMultipleObjectsEx);
     REG("ChangeWindowMessageFilterEx", w_c_ret1); REG("DefRawInputProc", w_c_ret0);
-    REG("GetRawInputDeviceInfoW", w_c_ret0); REG("MapWindowPoints", w_MapWindowPoints);
+    REG("GetRawInputDeviceList", w_GetRawInputDeviceList);
+    REG("GetRawInputDeviceInfoA", w_GetRawInputDeviceInfoA);
+    REG("GetRawInputDeviceInfoW", w_GetRawInputDeviceInfoW); REG("MapWindowPoints", w_MapWindowPoints);
     REG("SendMessageTimeoutW", w_c_ret0); REG("SetClassLongPtrW", w_c_ret0);
     REG("GetClassInfoExW", w_c_ret0); REG("SetKeyboardState", w_c_ret1);
     REG("GetQueueStatus", w_c_ret0); REG("GetCapture", w_GetCapture);
@@ -2394,7 +2545,7 @@ void rt_register_win32_compat(void) {
     REG("GetLogicalProcessorInformationEx", w_c_ret0);
     REG("FlushProcessWriteBuffers", w_c_ret0);
     REG("DisableThreadLibraryCalls", w_c_ret1);
-    REG("QueryDepthSList", w_c_ret0); REG("HeapQueryInformation", w_c_ret0);
+    REG("QueryDepthSList", w_QueryDepthSList); REG("HeapQueryInformation", w_c_ret0);
     REG("SetDllDirectoryW", w_c_ret1); REG("SetThreadErrorMode", w_c_ret1);
     REG("SetFileAttributesA", w_c_ret1); REG("SetProcessDEPPolicy", w_c_ret1); REG("SetSearchPathMode", w_c_ret1);
     REG("GetBinaryTypeA", w_c_ret0);
@@ -2482,6 +2633,11 @@ void rt_register_win32_compat(void) {
     REG("EnableNonClientDpiScaling", w_c_ret1);
     REG("AdjustWindowRectExForDpi", w_AdjustWindowRectExForDpi);
     REG("GetSystemMetricsForDpi", w_GetSystemMetricsForDpi);
+    REG("SystemParametersInfoForDpi", w_c_ret0);
+    REG("GetPointerDevices", w_GetPointerDevices);
+    REG("GetPointerPenInfoHistory", w_c_ret0);
+    REG("GetPointerTouchInfo", w_c_ret0);
+    REG("GetPointerTouchInfoHistory", w_c_ret0);
     REG("AreDpiAwarenessContextsEqual", w_c_ret1);
     REG("GetAwarenessFromDpiAwarenessContext", w_GetAwarenessPerMonitor);
     REG("GetThreadDpiAwarenessContext", w_GetThreadDpiCtx);
@@ -2537,6 +2693,24 @@ void rt_register_win32_compat(void) {
     REG("RoActivateInstance", w_c_ret_enoif);
     REG("WindowsCreateStringReference", w_WindowsCreateStringReference);
     REG("WindowsGetStringRawBuffer", w_WindowsGetStringRawBuffer);
+    REG("WindowsDuplicateString", w_WindowsDuplicateString);
+    REG("WindowsCompareStringOrdinal", w_WindowsCompareStringOrdinal);
+    REG("RoGetAgileReference", w_c_ret_enoif);
+    REG("D3D11On12CreateDevice", w_c_ret_enoif);
+    REG("IcmpCreateFile", w_c_ret_inv);
+    REG("IcmpCloseHandle", w_c_ret1);
+    REG("IcmpSendEcho", w_c_ret0);
+    REG("GetAddrInfoExW", w_GetAddrInfoExW);
+    REG("FreeAddrInfoExW", w_c_ret0);
+    REG("GetAddrInfoExCancel", w_c_ret0);
+    REG("SetHandleCount", w_SetHandleCount);
+    REG("EnableMouseInPointer", w_c_ret1);
+    REG("IsMouseInPointerEnabled", w_c_ret1);
+    REG("GetPointerType", w_GetPointerType);
+    REG("GetPointerInfo", w_GetPointerInfo);
+    REG("UiaDisconnectAllProviders", w_c_ret0);
+    REG("UiaRaiseNotificationEvent", w_c_ret0);
+    REG("CryptEncodeObject", w_c_ret0);
     REG("CoWaitForMultipleHandles", w_c_ret0);
     REG("PropVariantInit", w_PropVariantInit);
     REG("SHCreateDirectoryExW", w_SHCreateDirectoryExW);

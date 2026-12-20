@@ -537,6 +537,24 @@ class TestLift64(unittest.TestCase):
             ] + [lift64.Insn(0x800b + i, 1, "nop", "", "nop", []) for i in range(10)]
             self.assertTrue(lift64._is_msvc_setjmp(lift64.LiftedFunc(0x8000, "_setjmp", sj)))
 
+    def test_unity_serialized_list_size_uses_host_offset(self):
+        base = 0x7000100000
+        read = bytes.fromhex("48 8b 45 bf 8b 48 18 89 4d 8f 48 8d 55 97 33 c9 ff 15")
+        write = bytes.fromhex("83 7d df 01 75 3d 48 8b 45 bf 8b 4d 9f 89 48 18 48 8b 05")
+        self.assertEqual(lift64._unity_list_size_sites(read + write, base), set())
+        sites = lift64._unity_list_size_sites(read + bytes(115) + write, base)
+        self.assertEqual(sites, {base + 4, base + 146})
+        fn = lift64.LiftedFunc(base, "unity_serializer", [
+            lift64.Insn(base + 4, 3, "", "", "mov", ["ecx", "dword ptr [rax + 0x18]"]),
+            lift64.Insn(base + 146, 3, "", "", "mov", ["dword ptr [rax + 0x18]", "ecx"]),
+            lift64.Insn(base + 149, 3, "", "", "mov", ["edx", "dword ptr [rax + 0x18]"]),
+            lift64.Insn(base + 152, 1, "", "", "ret", []),
+        ])
+        code = lift64.emit_function_c(fn, [], unity_list_size_sites=sites)
+        self.assertIn("SET32(_r_rcx, R32(rt_mono_list_size_address(_r_rax)))", code)
+        self.assertIn("W32(rt_mono_list_size_address(_r_rax), GET32(_r_rcx))", code)
+        self.assertEqual(code.count("rt_mono_list_size_address"), 2)
+
 
 class TestGenVulkan64(unittest.TestCase):
     def test_vk_xml_parses_core_commands(self):

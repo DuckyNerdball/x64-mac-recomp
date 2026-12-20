@@ -365,6 +365,7 @@ static int is_host_system_dll(const char *name) {
         "ncrypt", "normaliz", "mswsock", "dnsapi", "cryptsp", "rsaenh", "userenv",
         "libfreetype-6", "libfontconfig-1", "libfbxsdk",
         "ucrtbase", "msvcrt", "vcruntime140", "steam_api64",
+        "mono-2.0-bdwgc", "mono-2.0-sgen", "mono", "monoposixhelper",
         "eossdk-win64-shipping", "eossdk-win32-shipping", NULL
     };
     if (strncasecmp(base, "api-ms-win-", 11) == 0) return 1;
@@ -1134,6 +1135,7 @@ static uint64_t     g_last_class_wndproc = 0;
 static uint64_t     g_primary_hwnd = 0x1000ULL;
 static uint64_t     g_capture_hwnd = 0;
 static uint8_t      g_vk_down[256];
+static uint8_t      g_xbtn_down[2];
 static int          g_mouse_x = 640, g_mouse_y = 360;
 #define WIN32_MSG_Q_SIZE 512
 #define WIN32_MSG_Q_MASK (WIN32_MSG_Q_SIZE - 1)
@@ -1143,6 +1145,7 @@ static int          g_sendmsg_depth = 0;
 static uint8_t      g_raw_ring[WIN32_MSG_Q_SIZE][48];
 static uint32_t     g_raw_seq = 0;
 static uint8_t      g_raw_buf_q[WIN32_MSG_Q_SIZE][48];
+static uint64_t     g_raw_buf_hraw[WIN32_MSG_Q_SIZE];
 static int          g_raw_buf_head = 0, g_raw_buf_tail = 0;
 typedef struct {
     uint64_t hwnd;
@@ -1156,7 +1159,9 @@ static WinTimerObj  g_timers[32];
 static uint64_t     g_next_timer_id = 100;
 static int          g_cursor_count = 0;
 static int          g_cursor_clipped = 0;
+static int          g_cursor_locked = 0;
 static int          g_raw_mouse_reg = 0;
+static int          g_raw_kbd_reg = 0;
 static int          g_bb_w = 0, g_bb_h = 0;
 static int          g_last_wm_size_w = 0, g_last_wm_size_h = 0;
 
@@ -1473,50 +1478,83 @@ static void scale_sdl_mouse(Uint32 win_id, int sx, int sy, int *ox, int *oy) {
 
 void win32_set_mouse_xy(int x, int y) { g_mouse_x = x; g_mouse_y = y; }
 void win32_set_raw_mouse_registered(int reg) { g_raw_mouse_reg = reg ? 1 : 0; }
+void win32_set_raw_kbd_registered(int reg) { g_raw_kbd_reg = reg ? 1 : 0; }
 
-void win32_clip_cursor(int clipped) {
+void win32_clip_cursor(int clipped, int locked) {
     g_cursor_clipped = clipped ? 1 : 0;
+    g_cursor_locked = locked ? 1 : 0;
     if (!getenv("ELF64_HEADLESS")) {
         SDL_Window *w = win32_hwnd_to_sdl(win32_primary_hwnd());
         if (w) SDL_SetWindowMouseGrab(w, g_cursor_clipped ? SDL_TRUE : SDL_FALSE);
+        SDL_bool want = g_cursor_locked ? SDL_TRUE : SDL_FALSE;
+        if (SDL_GetRelativeMouseMode() != want) {
+            if (want && w) SDL_RaiseWindow(w);
+            SDL_SetRelativeMouseMode(want);
+        }
     }
 }
 
 int win32_show_cursor(int show) {
     g_cursor_count = show ? 0 : -1;
-    if (!getenv("ELF64_HEADLESS")) {
-        SDL_bool want = g_cursor_count < 0 ? SDL_TRUE : SDL_FALSE;
-        if (SDL_GetRelativeMouseMode() != want) {
-            if (want) {
-                SDL_Window *w = win32_hwnd_to_sdl(win32_primary_hwnd());
-                if (w) SDL_RaiseWindow(w);
-            }
-            SDL_SetRelativeMouseMode(want);
-            SDL_ShowCursor(want ? SDL_DISABLE : SDL_ENABLE);
-        }
-    }
+    if (!getenv("ELF64_HEADLESS"))
+        SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
     return g_cursor_count;
 }
 
+static uint32_t raw_rec_size(const uint8_t *p) {
+    uint32_t sz = 0;
+    memcpy(&sz, p + 4, 4);
+    return (sz >= 24U && sz <= 48U) ? sz : 48U;
+}
+
 uint32_t win32_get_raw_input_data(uint64_t hraw, uint32_t cmd, uint64_t pdata, uint64_t pcb_va) {
-    uint32_t need = (cmd == 0x10000005U /* RID_HEADER */) ? 24U : 48U;
     if (!pcb_va) return (uint32_t)-1;
+    uint32_t idx = (uint32_t)(hraw - 0x7A0000ULL);
+    if (hraw < 0x7A0000ULL || idx >= (uint32_t)WIN32_MSG_Q_SIZE) return (uint32_t)-1;
+    uint32_t need = (cmd == 0x10000005U /* RID_HEADER */) ? 24U : raw_rec_size(g_raw_ring[idx]);
     if (!pdata) { W32(pcb_va, need); return 0; }
     uint32_t cap = R32(pcb_va);
     if (cap < need) { W32(pcb_va, need); return (uint32_t)-1; }
-    uint32_t idx = (uint32_t)(hraw - 0x7A0000ULL);
-    if (hraw < 0x7A0000ULL || idx >= (uint32_t)WIN32_MSG_Q_SIZE) return (uint32_t)-1;
     memcpy((void *)(uintptr_t)pdata, g_raw_ring[idx], need);
+    /* Remove from buffered queue so a follow-up GetRawInputBuffer does not double-deliver. */
+    if (cmd == 0x10000003U /* RID_INPUT */ && g_raw_buf_head != g_raw_buf_tail) {
+        int r = g_raw_buf_head, w = g_raw_buf_head;
+        while (r != g_raw_buf_tail) {
+            if (g_raw_buf_hraw[r] != hraw) {
+                if (w != r) {
+                    memcpy(g_raw_buf_q[w], g_raw_buf_q[r], 48);
+                    g_raw_buf_hraw[w] = g_raw_buf_hraw[r];
+                }
+                w = (w + 1) & WIN32_MSG_Q_MASK;
+            }
+            r = (r + 1) & WIN32_MSG_Q_MASK;
+        }
+        g_raw_buf_tail = w;
+    }
     W32(pcb_va, need);
     return need;
 }
 
 static void pump_sdl_to_msgq(void);
 
+static uint64_t push_raw_record(const uint8_t *rec, uint32_t sz) {
+    uint32_t seq = g_raw_seq++;
+    uint32_t idx = seq & (uint32_t)WIN32_MSG_Q_MASK;
+    uint64_t hraw = 0x7A0000ULL + idx;
+    memset(g_raw_ring[idx], 0, 48);
+    memcpy(g_raw_ring[idx], rec, sz);
+    int next = (g_raw_buf_tail + 1) & WIN32_MSG_Q_MASK;
+    if (next == g_raw_buf_head) g_raw_buf_head = (g_raw_buf_head + 1) & WIN32_MSG_Q_MASK;
+    memset(g_raw_buf_q[g_raw_buf_tail], 0, 48);
+    memcpy(g_raw_buf_q[g_raw_buf_tail], rec, sz);
+    g_raw_buf_hraw[g_raw_buf_tail] = hraw;
+    g_raw_buf_tail = next;
+    return hraw;
+}
+
 static uint64_t push_raw_mouse(int dx, int dy, uint16_t btn_flags, uint16_t btn_data) {
-    uint32_t idx = (g_raw_seq++) & (uint32_t)WIN32_MSG_Q_MASK;
-    uint8_t *p = g_raw_ring[idx];
-    memset(p, 0, 48);
+    uint8_t p[48];
+    memset(p, 0, sizeof(p));
     uint32_t dwType = 0, dwSize = 48;
     uint64_t hDev = 0x10001ULL;
     memcpy(p + 0,  &dwType, 4);
@@ -1527,11 +1565,23 @@ static uint64_t push_raw_mouse(int dx, int dy, uint16_t btn_flags, uint16_t btn_
     int32_t lx = dx, ly = dy;
     memcpy(p + 36, &lx, 4);
     memcpy(p + 40, &ly, 4);
-    int next = (g_raw_buf_tail + 1) & WIN32_MSG_Q_MASK;
-    if (next == g_raw_buf_head) g_raw_buf_head = (g_raw_buf_head + 1) & WIN32_MSG_Q_MASK;
-    memcpy(g_raw_buf_q[g_raw_buf_tail], p, 48);
-    g_raw_buf_tail = next;
-    return 0x7A0000ULL + idx;
+    return push_raw_record(p, 48U);
+}
+
+static uint64_t push_raw_keyboard(uint16_t vk, uint16_t vsc, int ext, int dn, uint32_t wm) {
+    uint8_t p[40];
+    memset(p, 0, sizeof(p));
+    uint32_t dwType = 1 /* RIM_TYPEKEYBOARD */, dwSize = 40;
+    uint64_t hDev = 0x10002ULL;
+    uint16_t flags = (uint16_t)((dn ? 0U : 1U /* RI_KEY_BREAK */) | (ext ? 2U /* RI_KEY_E0 */ : 0U));
+    memcpy(p + 0,  &dwType, 4);
+    memcpy(p + 4,  &dwSize, 4);
+    memcpy(p + 8,  &hDev, 8);
+    memcpy(p + 24, &vsc, 2);
+    memcpy(p + 26, &flags, 2);
+    memcpy(p + 30, &vk, 2);
+    memcpy(p + 32, &wm, 4);
+    return push_raw_record(p, 40U);
 }
 
 uint32_t win32_get_raw_input_buffer(uint64_t pdata, uint64_t pcb_va, uint32_t hdr_sz) {
@@ -1539,20 +1589,24 @@ uint32_t win32_get_raw_input_buffer(uint64_t pdata, uint64_t pcb_va, uint32_t hd
     pump_sdl_to_msgq();
     if (!pcb_va) return (uint32_t)-1;
     if (!pdata) {
-        W32(pcb_va, (g_raw_buf_head != g_raw_buf_tail) ? 48U : 0U);
+        W32(pcb_va, (g_raw_buf_head != g_raw_buf_tail) ? raw_rec_size(g_raw_buf_q[g_raw_buf_head]) : 0U);
         return 0;
     }
+    if (g_raw_buf_head == g_raw_buf_tail) return 0;
     uint32_t cap = R32(pcb_va);
-    if (cap < 48U) {
-        W32(pcb_va, 48U);
+    uint32_t first_sz = raw_rec_size(g_raw_buf_q[g_raw_buf_head]);
+    if (cap < first_sz) {
+        W32(pcb_va, first_sz);
         return (uint32_t)-1;
     }
     uint32_t count = 0;
     uint32_t off = 0;
-    while (g_raw_buf_head != g_raw_buf_tail && off + 48U <= cap) {
-        memcpy((void *)(uintptr_t)(pdata + off), g_raw_buf_q[g_raw_buf_head], 48U);
+    while (g_raw_buf_head != g_raw_buf_tail) {
+        uint32_t sz = raw_rec_size(g_raw_buf_q[g_raw_buf_head]);
+        if (off + sz > cap) break;
+        memcpy((void *)(uintptr_t)(pdata + off), g_raw_buf_q[g_raw_buf_head], sz);
         g_raw_buf_head = (g_raw_buf_head + 1) & WIN32_MSG_Q_MASK;
-        off += 48U;
+        off += sz;
         count++;
     }
     /* Remove matching WM_INPUT entries from msg queue to avoid double delivery. */
@@ -1842,6 +1896,26 @@ static uint64_t mouse_mk_flags(void) {
     return f;
 }
 
+static int pointer_any_btn(void) {
+    return g_vk_down[0x01] || g_vk_down[0x02] || g_vk_down[0x04] || g_xbtn_down[0] || g_xbtn_down[1];
+}
+
+static uint64_t pointer_wparam(void) {
+    uint32_t f = 0x0002U /* POINTER_MESSAGE_FLAG_INRANGE */;
+    if (g_vk_down[0x01]) f |= 0x0014U; /* INCONTACT | FIRSTBUTTON */
+    if (g_vk_down[0x02]) f |= 0x0024U; /* INCONTACT | SECONDBUTTON */
+    if (g_vk_down[0x04]) f |= 0x0044U; /* INCONTACT | THIRDBUTTON */
+    if (g_xbtn_down[0])  f |= 0x0084U; /* INCONTACT | FOURTHBUTTON */
+    if (g_xbtn_down[1])  f |= 0x0104U; /* INCONTACT | FIFTHBUTTON */
+    return 1ULL | ((uint64_t)f << 16);
+}
+
+static uint64_t pointer_screen_lp(uint64_t hwnd) {
+    int ox = 0, oy = 0;
+    win32_get_hwnd_pos(hwnd ? hwnd : win32_primary_hwnd(), &ox, &oy);
+    return ((uint64_t)(uint16_t)(oy + g_mouse_y) << 16) | (uint16_t)(ox + g_mouse_x);
+}
+
 static uint64_t win32_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1913,31 +1987,66 @@ static void pump_sdl_to_msgq(void) {
                 uint64_t hraw = push_raw_mouse(ev.motion.xrel, ev.motion.yrel, 0, 0);
                 msg_push(h, 0x00FF /* WM_INPUT */, 0, hraw);
             }
-            if (!rel || !g_raw_mouse_reg) {
+            if (!rel) {
+                uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
+                msg_push(h, 0x0245 /* WM_POINTERUPDATE */, pointer_wparam(), pointer_screen_lp(h));
+                msg_push(h, 0x0200 /* WM_MOUSEMOVE */, mouse_mk_flags(), lp);
+            } else if (!g_raw_mouse_reg) {
                 uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
                 msg_push(h, 0x0200 /* WM_MOUSEMOVE */, mouse_mk_flags(), lp);
             }
         } else if (ev.type == SDL_MOUSEBUTTONDOWN || ev.type == SDL_MOUSEBUTTONUP) {
             uint64_t h = hwnd_for_sdl_id(ev.button.windowID);
             int dn = (ev.type == SDL_MOUSEBUTTONDOWN);
+            int was_down = pointer_any_btn();
             if (!SDL_GetRelativeMouseMode())
                 scale_sdl_mouse(ev.button.windowID, ev.button.x, ev.button.y, &g_mouse_x, &g_mouse_y);
             uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
             uint32_t wm = 0;
-            if (ev.button.button == SDL_BUTTON_LEFT)       { wm = dn ? 0x0201 : 0x0202; g_vk_down[0x01] = (uint8_t)dn; }
-            else if (ev.button.button == SDL_BUTTON_RIGHT) { wm = dn ? 0x0204 : 0x0205; g_vk_down[0x02] = (uint8_t)dn; }
-            else if (ev.button.button == SDL_BUTTON_MIDDLE){ wm = dn ? 0x0207 : 0x0208; g_vk_down[0x04] = (uint8_t)dn; }
+            uint16_t ri_btn = 0;
+            if (ev.button.button == SDL_BUTTON_LEFT)       { wm = dn ? 0x0201 : 0x0202; ri_btn = dn ? 0x0001 : 0x0002; g_vk_down[0x01] = (uint8_t)dn; }
+            else if (ev.button.button == SDL_BUTTON_RIGHT) { wm = dn ? 0x0204 : 0x0205; ri_btn = dn ? 0x0004 : 0x0008; g_vk_down[0x02] = (uint8_t)dn; }
+            else if (ev.button.button == SDL_BUTTON_MIDDLE){ wm = dn ? 0x0207 : 0x0208; ri_btn = dn ? 0x0010 : 0x0020; g_vk_down[0x04] = (uint8_t)dn; }
+            else if (ev.button.button == SDL_BUTTON_X1)    { ri_btn = dn ? 0x0040 : 0x0080; g_xbtn_down[0] = (uint8_t)dn; }
+            else if (ev.button.button == SDL_BUTTON_X2)    { ri_btn = dn ? 0x0100 : 0x0200; g_xbtn_down[1] = (uint8_t)dn; }
+            if (g_raw_mouse_reg && ri_btn) {
+                uint64_t hraw = push_raw_mouse(0, 0, ri_btn, 0);
+                msg_push(h, 0x00FF /* WM_INPUT */, 0, hraw);
+            }
+            if (ri_btn) {
+                int now_down = pointer_any_btn();
+                uint32_t pwm = (dn && !was_down) ? 0x0246U /* WM_POINTERDOWN */
+                             : (!dn && !now_down) ? 0x0247U /* WM_POINTERUP */
+                             : 0x0245U /* WM_POINTERUPDATE */;
+                msg_push(h, pwm, pointer_wparam(), pointer_screen_lp(h));
+            }
             if (wm) {
                 if (io_log_enabled())
-                    fprintf(stderr, "[io] mouse btn=%d dn=%d xy=(%d,%d) hwnd=0x%llx\n",
-                            ev.button.button, dn, g_mouse_x, g_mouse_y, (unsigned long long)h);
+                    fprintf(stderr, "[io] mouse btn=%d dn=%d xy=(%d,%d) raw=%d hwnd=0x%llx\n",
+                            ev.button.button, dn, g_mouse_x, g_mouse_y, g_raw_mouse_reg, (unsigned long long)h);
                 msg_push(h, wm, mouse_mk_flags(), lp);
             }
         } else if (ev.type == SDL_MOUSEWHEEL) {
             uint64_t h = hwnd_for_sdl_id(ev.wheel.windowID);
-            uint64_t wp = ((uint64_t)(uint16_t)(int16_t)(ev.wheel.y * 120) << 16) | mouse_mk_flags();
-            uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
-            msg_push(h, 0x020A /* WM_MOUSEWHEEL */, wp, lp);
+            float wy = (ev.wheel.preciseY != 0.0f) ? ev.wheel.preciseY : (float)ev.wheel.y;
+            float wx = (ev.wheel.preciseX != 0.0f) ? ev.wheel.preciseX : (float)ev.wheel.x;
+            int16_t delta = (int16_t)(wy * 120.0f);
+            int16_t hdelta = (int16_t)(wx * 120.0f);
+            if (io_log_enabled())
+                fprintf(stderr, "[io] sdl_wheel y=%d py=%.2f x=%d px=%.2f delta=%d raw=%d hwnd=0x%llx\n",
+                        ev.wheel.y, ev.wheel.preciseY, ev.wheel.x, ev.wheel.preciseX, delta, g_raw_mouse_reg, (unsigned long long)h);
+            if (g_raw_mouse_reg && delta) {
+                uint64_t hraw = push_raw_mouse(0, 0, 0x0400 /* RI_MOUSE_WHEEL */, (uint16_t)delta);
+                msg_push(h, 0x00FF /* WM_INPUT */, 0, hraw);
+            }
+            if (delta) {
+                msg_push(h, 0x024E /* WM_POINTERWHEEL */, 1ULL | ((uint64_t)(uint16_t)delta << 16), pointer_screen_lp(h));
+                uint64_t wp = ((uint64_t)(uint16_t)delta << 16) | mouse_mk_flags();
+                uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
+                msg_push(h, 0x020A /* WM_MOUSEWHEEL */, wp, lp);
+            }
+            if (hdelta)
+                msg_push(h, 0x024F /* WM_POINTERHWHEEL */, 1ULL | ((uint64_t)(uint16_t)hdelta << 16), pointer_screen_lp(h));
         } else if (ev.type == SDL_KEYDOWN || ev.type == SDL_KEYUP) {
             uint64_t h = hwnd_for_sdl_id(ev.key.windowID);
             int dn = (ev.type == SDL_KEYDOWN);
@@ -1949,9 +2058,13 @@ static void pump_sdl_to_msgq(void) {
                 uint64_t lp = 1ULL | ((uint64_t)(vsc & 0xFF) << 16)
                             | (ext ? (1ULL << 24) : 0ULL)
                             | (dn ? 0ULL : (3ULL << 30));
+                if (g_raw_kbd_reg) {
+                    uint64_t hraw = push_raw_keyboard((uint16_t)vk, (uint16_t)vsc, ext, dn, wm);
+                    msg_push(h, 0x00FF /* WM_INPUT */, 0, hraw);
+                }
                 if (io_log_enabled())
-                    fprintf(stderr, "[io] key vk=0x%02x vsc=0x%02x dn=%d hwnd=0x%llx\n",
-                            vk, vsc, dn, (unsigned long long)h);
+                    fprintf(stderr, "[io] key vk=0x%02x vsc=0x%02x dn=%d raw=%d hwnd=0x%llx\n",
+                            vk, vsc, dn, g_raw_kbd_reg, (unsigned long long)h);
                 msg_push(h, wm, (uint64_t)vk, lp);
             }
         } else if (ev.type == SDL_TEXTINPUT && ev.text.text[0]) {
@@ -1960,14 +2073,16 @@ static void pump_sdl_to_msgq(void) {
         } else if (ev.type == SDL_WINDOWEVENT) {
             uint64_t h = hwnd_for_sdl_id(ev.window.windowID);
             if (ev.window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
-                if (g_cursor_count < 0 && !getenv("ELF64_HEADLESS")) {
-                    SDL_SetRelativeMouseMode(SDL_TRUE);
-                    SDL_ShowCursor(SDL_DISABLE);
+                if (!getenv("ELF64_HEADLESS")) {
+                    SDL_SetRelativeMouseMode(g_cursor_locked ? SDL_TRUE : SDL_FALSE);
+                    SDL_ShowCursor(g_cursor_count < 0 ? SDL_DISABLE : SDL_ENABLE);
                 }
                 msg_push(h, 0x001C /* WM_ACTIVATEAPP */, 1, 0);
                 msg_push(h, 0x0006 /* WM_ACTIVATE */, 1, 0);
                 msg_push(h, 0x0007 /* WM_SETFOCUS */, 0, 0);
             } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                memset(g_vk_down, 0, sizeof(g_vk_down));
+                memset(g_xbtn_down, 0, sizeof(g_xbtn_down));
                 SDL_SetRelativeMouseMode(SDL_FALSE);
                 SDL_ShowCursor(SDL_ENABLE);
                 msg_push(h, 0x001C /* WM_ACTIVATEAPP */, 0, 0);

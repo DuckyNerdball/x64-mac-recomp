@@ -1420,6 +1420,14 @@ def lift_sse(insn: Insn) -> Optional[str]:
             f"_r.sd[2] = _b.sd[0] - _b.sd[1]; _r.sd[3] = _b.sd[2] - _b.sd[3]; {d} = _r; }}"
         )
     if m == "pmaddubsw":
+        if ops[0] in REG_INFO and REG_INFO[ops[0]][2] == "mm":
+            dn = REG_INFO[ops[0]][0]
+            sv = f"c->{REG_INFO[ops[1]][0]}" if ops[1] in REG_INFO else f"R64({parse_mem(ops[1], nr)[1]})"
+            return (
+                f"{{ Xmm128 _a = {{0}}, _b = {{0}}, _r = {{0}}; _a.q[0] = c->{dn}; _b.q[0] = {sv}; "
+                f"for (int _i=0; _i<4; _i++) {{ int32_t _v = (int32_t)_a.b[2*_i]*(int32_t)_b.sb[2*_i] + (int32_t)_a.b[2*_i+1]*(int32_t)_b.sb[2*_i+1]; "
+                f"_r.sw[_i] = (int16_t)(_v > 32767 ? 32767 : (_v < -32768 ? -32768 : _v)); }} c->{dn} = _r.q[0]; }}"
+            )
         d = f"c->{REG_INFO[ops[0]][0]}"
         return (
             f"{{ Xmm128 _a = {d}, _b = {read_xmm128(ops[1], nr)}, _r; "
@@ -3808,6 +3816,26 @@ def _func_has_ind_jmp(func: LiftedFunc, is_arch32: bool = False) -> bool:
     )
 
 
+# Unity 6's Windows Mono serializer loads and stores List<T>._size at +0x18.
+# Identify both instructions by their surrounding code. The intervening bytes
+# include RIP-relative displacements that vary between builds.
+_UNITY_LIST_SIZE_PATTERN = re.compile(
+    bytes.fromhex("48 8b 45 bf") + b"(" + bytes.fromhex("8b 48 18") + b")"
+    + bytes.fromhex("89 4d 8f 48 8d 55 97 33 c9 ff 15") + rb".{115}"
+    + bytes.fromhex("83 7d df 01 75 3d 48 8b 45 bf 8b 4d 9f")
+    + b"(" + bytes.fromhex("89 48 18") + b")" + bytes.fromhex("48 8b 05"),
+    re.DOTALL,
+)
+
+
+def _unity_list_size_sites(image: bytes, base: int) -> Set[int]:
+    return {
+        base + match.start(group)
+        for match in _UNITY_LIST_SIZE_PATTERN.finditer(image)
+        for group in (1, 2)
+    }
+
+
 def emit_function_c(
     func: LiftedFunc,
     unimpl: List[str],
@@ -3815,6 +3843,7 @@ def emit_function_c(
     direct_addrs: Optional[Set[int]] = None,
     is_arch32: bool = False,
     eh_funcs: Optional[Set[int]] = None,
+    unity_list_size_sites: Optional[Set[int]] = None,
 ) -> str:
     local_addrs = {ins.addr for ins in func.insns}
     is_eh = bool(eh_funcs and func.addr in eh_funcs and not is_arch32)
@@ -3884,6 +3913,13 @@ def emit_function_c(
                 f"else {{ c->rax = (uint64_t)_jr; }} }}"
             )
             continue
+        if unity_list_size_sites and ins.addr in unity_list_size_sites:
+            addr = "rt_mono_list_size_address(c->rax)"
+            if ins.ops[0] == "ecx":
+                body_lines.append(f"    SET32(c->rcx, R32({addr}));")
+            else:
+                body_lines.append(f"    W32({addr}, GET32(c->rcx));")
+            continue
         try:
             stmt = lift_insn(ins, local_addrs, has_ind_jmp, unimpl, flags_dead=dead_flags[i], direct_addrs=direct_addrs, is_arch32=is_arch32)
         except (KeyError, ValueError, TypeError, IndexError):
@@ -3946,12 +3982,13 @@ def emit_function_c(
     return "\n".join(header_lines + body_lines + ["}"])
 
 
-def _emit_shard_worker(task: Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool, Set[int]]) -> Tuple[str, List[str]]:
-    cpath, header, bucket, mod_setjmps, mod_direct, is_arch32, mod_eh = task
+def _emit_shard_worker(task: Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool, Set[int], Set[int]]) -> Tuple[str, List[str]]:
+    cpath, header, bucket, mod_setjmps, mod_direct, is_arch32, mod_eh, unity_list_size_sites = task
     local_unimpl: List[str] = []
     chunks = [header]
     for fn in bucket:
-        chunks.append(emit_function_c(fn, local_unimpl, mod_setjmps, direct_addrs=mod_direct, is_arch32=is_arch32, eh_funcs=mod_eh))
+        chunks.append(emit_function_c(fn, local_unimpl, mod_setjmps, direct_addrs=mod_direct, is_arch32=is_arch32,
+                                      eh_funcs=mod_eh, unity_list_size_sites=unity_list_size_sites))
         chunks.append("\n\n")
     with open(cpath, "w") as f:
         f.write("".join(chunks))
@@ -4016,7 +4053,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             f.write(f"void fn_{fn.addr:x}(CPU64 *c);\n")
         f.write("#endif\n")
 
-    shard_tasks: List[Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool, Set[int]]] = []
+    shard_tasks: List[Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool, Set[int], Set[int]]] = []
     for mi, mod, mfuncs in per_mod_dedup:
         mod_setjmps = {fn.addr for fn in mfuncs if _is_msvc_setjmp(fn)}
         if mod_setjmps:
@@ -4027,6 +4064,13 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
                         mod_setjmps.add(fn.addr)
         mod_direct = direct_addrs - mod_setjmps
         mod_eh = set(mod.get("eh_funcs", []))
+        mod_header = header
+        unity_list_size_sites: Set[int] = set()
+        if layout.get("abi") == "win64" and mod["name"].lower() == "unityplayer.dll":
+            with open(mod["image_path"], "rb") as image:
+                unity_list_size_sites = _unity_list_size_sites(image.read(), mod["map_addr"])
+            if unity_list_size_sites:
+                mod_header += "uint64_t rt_mono_list_size_address(uint64_t object);\n\n"
         safe = re.sub(r"[^a-zA-Z0-9_]", "_", mod["name"])
         mshards = max(1, min(shards, (len(mfuncs) + 1999) // 2000))
         buckets: List[List[LiftedFunc]] = [[] for _ in range(mshards)]
@@ -4034,7 +4078,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             buckets[i % mshards].append(fn)
         for si, bucket in enumerate(buckets):
             cpath = os.path.join(out_dir, f"m{mi:02d}_{safe}_{si:02d}.c")
-            shard_tasks.append((cpath, header, bucket, mod_setjmps, mod_direct, is_arch32, mod_eh))
+            shard_tasks.append((cpath, mod_header, bucket, mod_setjmps, mod_direct, is_arch32, mod_eh, unity_list_size_sites))
 
     _main_file = getattr(sys.modules.get("__main__"), "__file__", None)
     _can_mp = bool(_main_file and os.path.isfile(_main_file))
