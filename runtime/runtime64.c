@@ -1,5 +1,6 @@
 #include "runtime64.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <execinfo.h>
 #include <fcntl.h>
@@ -15,9 +16,11 @@
 
 #ifdef ELF64_ARCH32
 #define RT_DYN_THUNK_BASE  0x70780000ULL
+#define RT_DYN_THUNK_END   0x70800000ULL
 uint8_t *g_mem32_base = NULL;
 #else
 #define RT_DYN_THUNK_BASE  0x7078000000ULL
+#define RT_DYN_THUNK_END   0x7080000000ULL
 #endif
 #define RT_RETURN_SENTINEL 0xDEADBEEFCAFEBABEULL
 #define RT_STACK_CANARY    0x00A1B2C3D4E5F600ULL /* low byte 0 like glibc canary */
@@ -51,6 +54,16 @@ typedef struct {
 
 static DispatchSlot   *g_disp_table = NULL;
 static size_t          g_disp_mask = 0;
+static size_t          g_disp_used = 0;
+
+typedef struct {
+    RTShimFn fn;
+    void    *userdata;
+    uint64_t addr;
+} DynThunkEntry;
+static DynThunkEntry  *g_dyn_thunks = NULL;
+static size_t          g_dyn_thunk_count = 0;
+static size_t          g_dyn_thunk_cap = 0;
 
 static ShimEntry      *g_shims = NULL;
 static size_t          g_shim_count = 0;
@@ -93,11 +106,13 @@ static void disp_insert(uint64_t addr, SlotKind kind, RTLiftedFn lifted,
     for (size_t probe = 0; probe <= g_disp_mask; probe++) {
         DispatchSlot *s = &g_disp_table[(idx + probe) & g_disp_mask];
         if (s->kind == SLOT_EMPTY || s->addr == addr) {
+            int was_empty = (s->kind == SLOT_EMPTY);
             s->addr = addr;
             s->lifted = lifted;
             s->shim = shim;
             s->userdata = userdata;
             s->name = name;
+            if (was_empty) g_disp_used++;
             /* Release store so concurrent readers see fully initialized slot. */
             __atomic_store_n(&s->kind, kind, __ATOMIC_RELEASE);
             return;
@@ -205,9 +220,29 @@ RTShimFn rt_find_shim(const char *name, void **out_userdata) {
 
 uint64_t rt_alloc_dynamic_thunk(const char *name, RTShimFn fn, void *userdata) {
     pthread_mutex_lock(&g_rt_mu);
+    for (size_t i = 0; i < g_dyn_thunk_count; i++) {
+        if (g_dyn_thunks[i].fn == fn && g_dyn_thunks[i].userdata == userdata) {
+            uint64_t existing = g_dyn_thunks[i].addr;
+            pthread_mutex_unlock(&g_rt_mu);
+            return existing;
+        }
+    }
+    if (!g_disp_table || g_disp_used >= g_disp_mask || g_next_dyn_thunk > RT_DYN_THUNK_END - 8ULL) {
+        pthread_mutex_unlock(&g_rt_mu);
+        fprintf(stderr, "elf64-recomp: dynamic thunk pool exhausted\n");
+        return 0;
+    }
     uint64_t addr = g_next_dyn_thunk;
     g_next_dyn_thunk += 8;
     disp_insert(addr, SLOT_SHIM, NULL, fn, userdata, name);
+    if (g_dyn_thunk_count == g_dyn_thunk_cap) {
+        size_t ncap = g_dyn_thunk_cap ? g_dyn_thunk_cap * 2 : 128;
+        DynThunkEntry *nt = (DynThunkEntry *)realloc(g_dyn_thunks, ncap * sizeof(DynThunkEntry));
+        if (nt) { g_dyn_thunks = nt; g_dyn_thunk_cap = ncap; }
+    }
+    if (g_dyn_thunk_count < g_dyn_thunk_cap) {
+        g_dyn_thunks[g_dyn_thunk_count++] = (DynThunkEntry){ fn, userdata, addr };
+    }
     pthread_mutex_unlock(&g_rt_mu);
     return addr;
 }
@@ -384,15 +419,27 @@ static void load_module_images(void) {
         const RTModuleSpec *m = &g_rt_modules[i];
         void *mem = map_exact_rw(m->map_addr, (size_t)m->mem_size, m->name);
         const char *img_dir = getenv("ELF64_IMG_DIR");
+        const char *base = strrchr(m->image_path, '/');
+        base = base ? base + 1 : m->image_path;
         char alt_path[1024];
         const char *open_path = m->image_path;
         if (img_dir && *img_dir) {
-            const char *base = strrchr(m->image_path, '/');
-            snprintf(alt_path, sizeof(alt_path), "%s/%s", img_dir, base ? base + 1 : m->image_path);
+            snprintf(alt_path, sizeof(alt_path), "%s/%s", img_dir, base);
             open_path = alt_path;
         }
         int fd = open(open_path, O_RDONLY);
         if (fd < 0 && open_path != m->image_path) fd = open(m->image_path, O_RDONLY);
+        if (fd < 0) {
+            Dl_info dli;
+            if (dladdr((const void *)&load_module_images, &dli) && dli.dli_fname) {
+                const char *slash = strrchr(dli.dli_fname, '/');
+                if (slash) {
+                    int dir_len = (int)(slash - dli.dli_fname);
+                    snprintf(alt_path, sizeof(alt_path), "%.*s/../Resources/%s", dir_len, dli.dli_fname, base);
+                    fd = open(alt_path, O_RDONLY);
+                }
+            }
+        }
         if (fd < 0) {
             fprintf(stderr, "elf64-recomp: cannot open %s: %s\n",
                     open_path, strerror(errno));
@@ -723,6 +770,10 @@ __attribute__((weak)) int rt_dyn_exec64(CPU64 *c, uint64_t target) {
     return 0;
 }
 
+#ifndef ELF64_ARCH32
+__attribute__((weak)) void dyn_x86_invalidate(void) {}
+#endif
+
 static int rt_try_ind_span(CPU64 *c, uint64_t target) {
     static _Thread_local uint64_t tls_miss_guard = 0;
     if (!g_ind_span_count || target == tls_miss_guard) return 0;
@@ -779,11 +830,15 @@ void rt_call(CPU64 *c, uint64_t target) {
         }
         s->shim(c, s->userdata);
         if (!c->halted) {
+            if (c->skip_ret_pop) {
+                c->skip_ret_pop = 0;
+            } else {
 #ifdef ELF64_ARCH32
-            c->rip = pop32(c);
+                c->rip = pop32(c);
 #else
-            c->rip = pop64(c);
+                c->rip = pop64(c);
 #endif
+            }
         }
     } else {
 #ifdef ELF64_ARCH32
@@ -801,11 +856,13 @@ void rt_call(CPU64 *c, uint64_t target) {
         static uint64_t s_warned[256];
         static int s_warned_n = 0;
         int seen = 0;
+        pthread_mutex_lock(&g_rt_mu);
         for (int i = 0; i < s_warned_n; i++) {
             if (s_warned[i] == target) { seen = 1; break; }
         }
+        if (!seen && s_warned_n < 256) s_warned[s_warned_n++] = target;
+        pthread_mutex_unlock(&g_rt_mu);
         if (!seen) {
-            if (s_warned_n < 256) s_warned[s_warned_n++] = target;
             fprintf(stderr, "elf64-recomp: [warn] unimplemented 64-bit host shim '%s' -> returning 0\n",
                     s->name ? s->name : "?");
         }

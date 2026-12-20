@@ -106,6 +106,7 @@ typedef struct {
     uint32_t                            dst_blend;
     int                                 has_depth;
     int                                 mrt_count;
+    MTLPixelFormat                      rt_fmts[D3D9_MAX_MRTS];
     __strong id<MTLRenderPipelineState> pso;
 } D3D9PsoCache;
 
@@ -507,10 +508,39 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
         size_t pitch = d9_row_pitch(tx->fmt, tx->w);
         if (tx->mtl_tex && (tx->usage & 1U /* D3DUSAGE_RENDERTARGET */) && !d9_fmt_is_bc(tx->fmt)) {
             @autoreleasepool {
-                [tx->mtl_tex getBytes:RT_PTR(tx->guest_va)
-                          bytesPerRow:pitch
-                           fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)tx->w, (NSUInteger)tx->h)
-                          mipmapLevel:0];
+                if (tx->fmt == 20U || tx->fmt == 50U || tx->fmt == 51U || tx->fmt == 23U || tx->fmt == 26U) {
+                    size_t npix = (size_t)tx->w * (size_t)tx->h;
+                    uint8_t *tmp = (uint8_t *)malloc(npix * 4U);
+                    if (tmp) {
+                        [tx->mtl_tex getBytes:tmp
+                                  bytesPerRow:(NSUInteger)tx->w * 4U
+                                   fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)tx->w, (NSUInteger)tx->h)
+                                  mipmapLevel:0];
+                        uint8_t *dst = (uint8_t *)RT_PTR(tx->guest_va);
+                        for (size_t i = 0; i < npix; i++) {
+                            uint8_t b = tmp[i * 4 + 0], g = tmp[i * 4 + 1], r = tmp[i * 4 + 2], a = tmp[i * 4 + 3];
+                            if (tx->fmt == 20U) {
+                                dst[i * 3 + 0] = b; dst[i * 3 + 1] = g; dst[i * 3 + 2] = r;
+                            } else if (tx->fmt == 50U) {
+                                dst[i] = r;
+                            } else if (tx->fmt == 51U) {
+                                dst[i * 2 + 0] = r; dst[i * 2 + 1] = a;
+                            } else if (tx->fmt == 23U) {
+                                uint16_t v = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+                                dst[i * 2 + 0] = (uint8_t)v; dst[i * 2 + 1] = (uint8_t)(v >> 8);
+                            } else {
+                                uint16_t v = (uint16_t)(((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
+                                dst[i * 2 + 0] = (uint8_t)v; dst[i * 2 + 1] = (uint8_t)(v >> 8);
+                            }
+                        }
+                        free(tmp);
+                    }
+                } else {
+                    [tx->mtl_tex getBytes:RT_PTR(tx->guest_va)
+                              bytesPerRow:pitch
+                               fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)tx->w, (NSUInteger)tx->h)
+                              mipmapLevel:0];
+                }
             }
         }
         uint32_t ptr = tx->guest_va;
@@ -1384,7 +1414,17 @@ static void d9_unpack_elem(const uint8_t *p, uint8_t type, float dst[4]) {
     }
 }
 
-static void d9_unpack_vertex(const uint8_t *src0, uint32_t vidx, uint32_t fvf, D3D9MtlVert *out) {
+static size_t d9_decl_type_size(uint8_t type) {
+    switch (type) {
+        case 0: case 4: case 5: case 6: case 8: case 9: case 11: case 15: return 4;
+        case 1: case 7: case 10: case 12: case 16: return 8;
+        case 2: return 12;
+        case 3: return 16;
+        default: return 12;
+    }
+}
+
+static void d9_unpack_vertex(const uint8_t *src0, size_t src0_avail, uint32_t vidx, uint32_t fvf, D3D9MtlVert *out) {
     memset(out, 0, sizeof(*out));
     out->color[0][0] = out->color[0][1] = out->color[0][2] = out->color[0][3] = 1.0f;
     out->color[1][0] = out->color[1][1] = out->color[1][2] = out->color[1][3] = 1.0f;
@@ -1394,16 +1434,22 @@ static void d9_unpack_vertex(const uint8_t *src0, uint32_t vidx, uint32_t fvf, D
         const D3D9VDecl *vd = &g_d3d9_vdecls[g_d3d9.bound_vdecl];
         for (int i = 0; i < vd->count; i++) {
             const D3D9VertElem *e = &vd->elems[i];
+            size_t esz = d9_decl_type_size(e->type);
             const uint8_t *sptr = NULL;
             if (e->stream == 0) {
-                sptr = src0;
+                if ((size_t)e->offset <= src0_avail && esz <= src0_avail - (size_t)e->offset)
+                    sptr = src0;
             } else if (e->stream < D3D9_MAX_STREAMS) {
                 uint32_t vbid = g_d3d9.stream_vb[e->stream];
                 uint32_t st = g_d3d9.stream_stride[e->stream];
                 if (vbid >= 1U && vbid < D3D9_MAX_BUFS && g_d3d9_bufs[vbid].used && st > 0) {
-                    size_t off = (size_t)g_d3d9.stream_off[e->stream] + (size_t)vidx * (size_t)st;
-                    if (off + e->offset + 4U <= g_d3d9_bufs[vbid].size)
-                        sptr = (const uint8_t *)RT_PTR(g_d3d9_bufs[vbid].guest_va) + off;
+                    uint32_t soff = g_d3d9.stream_off[e->stream];
+                    uint32_t bsz = g_d3d9_bufs[vbid].size;
+                    if (soff <= bsz && (size_t)vidx <= (size_t)(bsz - soff) / st) {
+                        size_t off = (size_t)soff + (size_t)vidx * (size_t)st;
+                        if ((size_t)e->offset <= bsz - off && esz <= bsz - off - (size_t)e->offset)
+                            sptr = (const uint8_t *)RT_PTR(g_d3d9_bufs[vbid].guest_va) + off;
+                    }
                 }
             }
             if (!sptr) continue;
@@ -1422,15 +1468,22 @@ static void d9_unpack_vertex(const uint8_t *src0, uint32_t vidx, uint32_t fvf, D
     }
     size_t off = 0;
     if (fvf & D3DFVF_XYZRHW) {
+        if (src0_avail < 16U) return;
         memcpy(out->pos, src0 + off, 16);
         off += 16;
     } else {
+        if (src0_avail < 12U) return;
         memcpy(out->pos, src0 + off, 12);
         out->pos[3] = 1.0f;
         off += 12;
     }
-    if (fvf & D3DFVF_NORMAL) { memcpy(out->normal, src0 + off, 12); off += 12; }
+    if (fvf & D3DFVF_NORMAL) {
+        if (src0_avail - off < 12U) return;
+        memcpy(out->normal, src0 + off, 12);
+        off += 12;
+    }
     if (fvf & D3DFVF_DIFFUSE) {
+        if (src0_avail - off < 4U) return;
         uint32_t col = 0;
         memcpy(&col, src0 + off, 4);
         off += 4;
@@ -1439,9 +1492,13 @@ static void d9_unpack_vertex(const uint8_t *src0, uint32_t vidx, uint32_t fvf, D
         out->color[0][2] = (float)(col & 0xFFU) / 255.0f;
         out->color[0][3] = (float)((col >> 24) & 0xFFU) / 255.0f;
     }
-    if (fvf & D3DFVF_SPECULAR) off += 4;
+    if (fvf & D3DFVF_SPECULAR) {
+        if (src0_avail - off < 4U) return;
+        off += 4;
+    }
     uint32_t tcnt = (fvf & D3DFVF_TEXCOUNT_MASK) >> D3DFVF_TEXCOUNT_SHIFT;
     for (uint32_t t = 0; t < tcnt && t < 8U; t++) {
+        if (src0_avail - off < 8U) break;
         memcpy(out->uv[t], src0 + off, 8);
         off += 8;
     }
@@ -1963,14 +2020,23 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
     int blend = g_d3d9.render_states[27 /* D3DRS_ALPHABLENDENABLE */] != 0;
     uint32_t sb = g_d3d9.render_states[19 /* D3DRS_SRCBLEND */];
     uint32_t db = g_d3d9.render_states[20 /* D3DRS_DESTBLEND */];
-    if (!g_d3d9.bound_vs && !g_d3d9.bound_ps && has_depth && mrt_cnt == 1 && (!blend || (sb == 5U && db == 6U))) {
+    MTLPixelFormat rt_fmts[D3D9_MAX_MRTS] = {0};
+    id<MTLTexture> rt0 = d9_get_rt_tex(0);
+    for (int m = 0; m < mrt_cnt && m < D3D9_MAX_MRTS; m++) {
+        id<MTLTexture> rtm = d9_get_rt_tex(m);
+        if (!rtm) rtm = rt0;
+        rt_fmts[m] = rtm ? rtm.pixelFormat : MTLPixelFormatBGRA8Unorm;
+    }
+    if (!g_d3d9.bound_vs && !g_d3d9.bound_ps && has_depth && mrt_cnt == 1 &&
+        rt_fmts[0] == MTLPixelFormatBGRA8Unorm && (!blend || (sb == 5U && db == 6U))) {
         return (blend && g_d3d9.mtl_pso_blend) ? g_d3d9.mtl_pso_blend : g_d3d9.mtl_pso;
     }
     for (int i = 0; i < D3D9_MAX_PSOS; i++) {
         if (g_d3d9_psos[i].used && g_d3d9_psos[i].vs_id == g_d3d9.bound_vs &&
             g_d3d9_psos[i].ps_id == g_d3d9.bound_ps && g_d3d9_psos[i].blend == blend &&
             g_d3d9_psos[i].src_blend == sb && g_d3d9_psos[i].dst_blend == db &&
-            g_d3d9_psos[i].has_depth == has_depth && g_d3d9_psos[i].mrt_count == mrt_cnt) {
+            g_d3d9_psos[i].has_depth == has_depth && g_d3d9_psos[i].mrt_count == mrt_cnt &&
+            memcmp(g_d3d9_psos[i].rt_fmts, rt_fmts, sizeof(rt_fmts)) == 0) {
             return g_d3d9_psos[i].pso;
         }
     }
@@ -1985,8 +2051,7 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
         pd.vertexFunction = vfn;
         pd.fragmentFunction = ffn;
         for (int m = 0; m < mrt_cnt && m < D3D9_MAX_MRTS; m++) {
-            id<MTLTexture> rtm = d9_get_rt_tex(m);
-            pd.colorAttachments[(NSUInteger)m].pixelFormat = rtm ? rtm.pixelFormat : MTLPixelFormatBGRA8Unorm;
+            pd.colorAttachments[(NSUInteger)m].pixelFormat = rt_fmts[m];
             if (blend && m == 0) {
                 pd.colorAttachments[0].blendingEnabled = YES;
                 pd.colorAttachments[0].sourceRGBBlendFactor = d9_blend_to_mtl(sb, MTLBlendFactorSourceAlpha);
@@ -2008,6 +2073,7 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
                 g_d3d9_psos[i].dst_blend = db;
                 g_d3d9_psos[i].has_depth = has_depth;
                 g_d3d9_psos[i].mrt_count = mrt_cnt;
+                memcpy(g_d3d9_psos[i].rt_fmts, rt_fmts, sizeof(rt_fmts));
                 g_d3d9_psos[i].pso = pso;
                 break;
             }
@@ -2143,22 +2209,27 @@ static void d9d_SetPSConstB(CPU64 *c, void *ud) {
 }
 
 static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, uint32_t stride,
-                           const uint8_t *idx_ptr, int idx_32, int base_v) {
+                           size_t vb_bytes, const uint8_t *idx_ptr, size_t ib_bytes, int idx_32, int base_v) {
     id<MTLTexture> rt0 = d9_get_rt_tex(0);
     if (!g_d3d9.mtl_q || !rt0 || !g_d3d9.mtl_pso || !vbase || stride == 0 || pcnt == 0) return;
     uint32_t nverts = d9_prim_vert_count(ptype, pcnt);
     if (nverts == 0 || nverts > 262144U) return;
+    size_t isz = idx_32 ? 4U : 2U;
+    if (idx_ptr && ib_bytes != SIZE_MAX && (size_t)nverts > ib_bytes / isz) return;
+    size_t max_verts = vb_bytes / stride;
     D3D9MtlVert *verts = (D3D9MtlVert *)calloc(nverts, sizeof(D3D9MtlVert));
     if (!verts) return;
     for (uint32_t i = 0; i < nverts; i++) {
-        uint32_t vi = i;
+        int64_t sv;
         if (idx_ptr) {
-            if (idx_32) { uint32_t v32 = 0; memcpy(&v32, idx_ptr + i * 4U, 4); vi = (uint32_t)((int)v32 + base_v); }
-            else        { uint16_t v16 = 0; memcpy(&v16, idx_ptr + i * 2U, 2); vi = (uint32_t)((int)v16 + base_v); }
+            if (idx_32) { uint32_t v32 = 0; memcpy(&v32, idx_ptr + (size_t)i * 4U, 4); sv = (int64_t)v32 + (int64_t)base_v; }
+            else        { uint16_t v16 = 0; memcpy(&v16, idx_ptr + (size_t)i * 2U, 2); sv = (int64_t)v16 + (int64_t)base_v; }
         } else {
-            vi = (uint32_t)((int)i + base_v);
+            sv = (int64_t)i + (int64_t)base_v;
         }
-        d9_unpack_vertex(vbase + (size_t)vi * (size_t)stride, vi, g_d3d9.fvf, &verts[i]);
+        if (sv < 0 || (size_t)sv >= max_verts) continue;
+        size_t voff = (size_t)sv * (size_t)stride;
+        d9_unpack_vertex(vbase + voff, vb_bytes - voff, (uint32_t)sv, g_d3d9.fvf, &verts[i]);
     }
 
     D3D9MtlUniforms u;
@@ -2264,8 +2335,11 @@ static void d9d_DrawPrimitive(CPU64 *c, void *ud) {
     stdcall_clean(c, 4);
     uint32_t id = g_d3d9.stream_vb[0];
     if (id >= 1U && id < D3D9_MAX_BUFS && g_d3d9_bufs[id].used) {
-        const uint8_t *base = (const uint8_t *)RT_PTR(g_d3d9_bufs[id].guest_va + g_d3d9.stream_off[0]);
-        d9_submit_draw(pt, cnt, base, g_d3d9.stream_stride[0], NULL, 0, (int)start);
+        uint32_t off = g_d3d9.stream_off[0], sz = g_d3d9_bufs[id].size;
+        if (off <= sz) {
+            const uint8_t *base = (const uint8_t *)RT_PTR(g_d3d9_bufs[id].guest_va + off);
+            d9_submit_draw(pt, cnt, base, g_d3d9.stream_stride[0], sz - off, NULL, 0, 0, (int)start);
+        }
     }
     c->rax = 0;
 }
@@ -2278,9 +2352,14 @@ static void d9d_DrawIndexedPrimitive(CPU64 *c, void *ud) {
     if (vbid >= 1U && vbid < D3D9_MAX_BUFS && g_d3d9_bufs[vbid].used &&
         ibid >= 1U && ibid < D3D9_MAX_BUFS && g_d3d9_bufs[ibid].used) {
         int is32 = (g_d3d9_bufs[ibid].fmt == 102U /* D3DFMT_INDEX32 */);
-        const uint8_t *vb = (const uint8_t *)RT_PTR(g_d3d9_bufs[vbid].guest_va + g_d3d9.stream_off[0]);
-        const uint8_t *ib = (const uint8_t *)RT_PTR(g_d3d9_bufs[ibid].guest_va) + start_i * (is32 ? 4U : 2U);
-        d9_submit_draw(pt, cnt, vb, g_d3d9.stream_stride[0], ib, is32, base_v);
+        uint32_t vb_off = g_d3d9.stream_off[0], vb_sz = g_d3d9_bufs[vbid].size;
+        uint64_t ib_off = (uint64_t)start_i * (is32 ? 4U : 2U);
+        uint32_t ib_sz = g_d3d9_bufs[ibid].size;
+        if (vb_off <= vb_sz && ib_off <= ib_sz) {
+            const uint8_t *vb = (const uint8_t *)RT_PTR(g_d3d9_bufs[vbid].guest_va + vb_off);
+            const uint8_t *ib = (const uint8_t *)RT_PTR(g_d3d9_bufs[ibid].guest_va) + (size_t)ib_off;
+            d9_submit_draw(pt, cnt, vb, g_d3d9.stream_stride[0], vb_sz - vb_off, ib, ib_sz - (size_t)ib_off, is32, base_v);
+        }
     }
     c->rax = 0;
 }
@@ -2288,7 +2367,7 @@ static void d9d_DrawPrimitiveUP(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t pt = x86_arg(c, 1), cnt = x86_arg(c, 2), vptr = x86_arg(c, 3), stride = x86_arg(c, 4);
     stdcall_clean(c, 5);
-    if (vptr) d9_submit_draw(pt, cnt, (const uint8_t *)RT_PTR(vptr), stride, NULL, 0, 0);
+    if (vptr) d9_submit_draw(pt, cnt, (const uint8_t *)RT_PTR(vptr), stride, SIZE_MAX, NULL, 0, 0, 0);
     c->rax = 0;
 }
 static void d9d_DrawIndexedPrimitiveUP(CPU64 *c, void *ud) {
@@ -2297,8 +2376,8 @@ static void d9d_DrawIndexedPrimitiveUP(CPU64 *c, void *ud) {
     uint32_t vptr = x86_arg(c, 7), stride = x86_arg(c, 8);
     stdcall_clean(c, 9);
     if (vptr && iptr) {
-        d9_submit_draw(pt, cnt, (const uint8_t *)RT_PTR(vptr), stride,
-                       (const uint8_t *)RT_PTR(iptr), ifmt == 102U, 0);
+        d9_submit_draw(pt, cnt, (const uint8_t *)RT_PTR(vptr), stride, SIZE_MAX,
+                       (const uint8_t *)RT_PTR(iptr), SIZE_MAX, ifmt == 102U, 0);
     }
     c->rax = 0;
 }

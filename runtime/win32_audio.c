@@ -3,6 +3,7 @@
 #include <SDL.h>
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -467,9 +468,7 @@ static void xa2_fire_buf_end(CPU64 *c, XA2SourceVoice *v, uint64_t ctx_va) {
     if (fn > 0x10000ULL) rt_invoke_win64(c, fn, v->cb_va, ctx_va, 0, 0, 0, 0);
 }
 
-static void xa2_drain_voice(CPU64 *c, XA2SourceVoice *v, int force_all) {
-    if (!v) return;
-    if (__atomic_exchange_n(&v->draining, 1, __ATOMIC_ACQ_REL)) return;
+static void xa2_drain_voice_claimed(CPU64 *c, XA2SourceVoice *v, int force_all) {
     uint64_t done_ctx[32];
     int n_done = 0;
     pthread_mutex_lock(&g_xa2_mu);
@@ -491,10 +490,19 @@ static void xa2_drain_voice(CPU64 *c, XA2SourceVoice *v, int force_all) {
     __atomic_store_n(&v->draining, 0, __ATOMIC_RELEASE);
 }
 
+static void xa2_drain_voice(CPU64 *c, XA2SourceVoice *v, int force_all) {
+    if (!v) return;
+    if (__atomic_exchange_n(&v->draining, 1, __ATOMIC_ACQ_REL)) return;
+    xa2_drain_voice_claimed(c, v, force_all);
+}
+
 void win32_poll_audio_callbacks(CPU64 *c) {
     for (int i = 0; i < XA2_MAX_VOICES; i++) {
+        pthread_mutex_lock(&g_xa2_mu);
         XA2SourceVoice *v = g_xa2_voices[i];
-        if (v) xa2_drain_voice(c, v, 0);
+        int claimed = (v && !__atomic_exchange_n(&v->draining, 1, __ATOMIC_ACQ_REL));
+        pthread_mutex_unlock(&g_xa2_mu);
+        if (claimed) xa2_drain_voice_claimed(c, v, 0);
     }
 }
 
@@ -650,14 +658,17 @@ static void xa2s_SetFreqRatio(CPU64 *c, void *ud) {
 static void xa2s_DestroyVoice(CPU64 *c, void *ud) {
     (void)ud;
     XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (sv) {
-        if (sv->dev) { SDL_CloseAudioDevice(sv->dev); sv->dev = 0; }
-        pthread_mutex_lock(&g_xa2_mu);
-        for (int i = 0; i < XA2_MAX_VOICES; i++) {
-            if (g_xa2_voices[i] == sv) g_xa2_voices[i] = NULL;
-        }
-        pthread_mutex_unlock(&g_xa2_mu);
+    if (!sv) return;
+    pthread_mutex_lock(&g_xa2_mu);
+    for (int i = 0; i < XA2_MAX_VOICES; i++) {
+        if (g_xa2_voices[i] == sv) g_xa2_voices[i] = NULL;
     }
+    SDL_AudioDeviceID dev = sv->dev;
+    sv->dev = 0;
+    pthread_mutex_unlock(&g_xa2_mu);
+    while (__atomic_load_n(&sv->draining, __ATOMIC_ACQUIRE)) sched_yield();
+    if (dev) SDL_CloseAudioDevice(dev);
+    free(sv);
 }
 static void xa2s_Start(CPU64 *c, void *ud) {
     (void)ud;

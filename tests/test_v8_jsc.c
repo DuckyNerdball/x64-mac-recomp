@@ -1241,6 +1241,7 @@ int main(void) {
         uint16_t sp_out[128] = {0};
         uint64_t sp_fp = 0;
         {
+            uint64_t saved_rsp = g_cpu.rsp;
             void *ud = NULL;
             RTShimFn fn = rt_find_shim("SearchPathW", &ud);
             assert(fn != NULL);
@@ -1251,6 +1252,7 @@ int main(void) {
             g_cpu.rsp = (uint64_t)(uintptr_t)stk;
             g_cpu.rcx = 0; g_cpu.rdx = (uint64_t)(uintptr_t)wxa7; g_cpu.r8 = 0; g_cpu.r9 = 128;
             fn(&g_cpu, ud);
+            g_cpu.rsp = saved_rsp;
             assert(g_cpu.rax > 13 && sp_fp != 0);
         }
         call_shim("LoadLibraryW", (uint64_t)(uintptr_t)wxa9, 0, 0, 0, 0);
@@ -1296,6 +1298,7 @@ int main(void) {
 
         /* D3D11 Metal com_Release: buffer/texture/SRV/RTV must drop refcount to 0 and free cleanly */
         {
+            uint64_t saved_rsp = g_cpu.rsp;
             void *ud = NULL;
             RTShimFn fn = rt_find_shim("D3D11CreateDevice", &ud);
             assert(fn != NULL);
@@ -1337,6 +1340,7 @@ int main(void) {
                 uint64_t r_tex = rt_invoke_win64(&g_cpu, R64(R64(tex) + 2ULL * 8ULL), tex, 0, 0, 0, 0, 0);
                 assert(r_rtv == 0 && r_tex == 0);
             }
+            g_cpu.rsp = saved_rsp;
         }
 
         /* Dynamic x86-64 fallback (VirtualAlloc RWX JIT buffer: >5000-iter loop, ALU/mul/div/bit/CMOV/string/GS, SSE2, host-shim call) */

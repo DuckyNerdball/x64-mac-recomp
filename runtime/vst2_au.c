@@ -224,6 +224,7 @@ static OSStatus au_Initialize(void *self) {
     g_vst2_cur_bs = inst->max_frames;
     vst2_call_dispatcher(inst, VST_EFF_SET_SR, 0, 0, NULL, (float)inst->sample_rate);
     vst2_call_dispatcher(inst, VST_EFF_SET_BLOCKSIZE, 0, (int64_t)inst->max_frames, NULL, 0.0f);
+    if (inst->max_frames > 0) vst2_ensure_bufs(inst, inst->max_frames);
     vst2_call_dispatcher(inst, VST_EFF_MAINS_CHANGED, 0, 1, NULL, 0.0f);
     inst->initialized = 1;
     pthread_mutex_unlock(&inst->lock);
@@ -272,26 +273,33 @@ static OSStatus au_GetProperty(void *self, AudioUnitPropertyID prop, AudioUnitSc
             *ioSize = sizeof(AudioStreamBasicDescription);
             return noErr;
         case kAudioUnitProperty_SampleRate:
+            if (*ioSize < sizeof(Float64)) return kAudio_ParamError;
             *(Float64 *)outData = inst->sample_rate;
             *ioSize = sizeof(Float64);
             return noErr;
         case kAudioUnitProperty_MaximumFramesPerSlice:
+            if (*ioSize < sizeof(UInt32)) return kAudio_ParamError;
             *(UInt32 *)outData = inst->max_frames;
             *ioSize = sizeof(UInt32);
             return noErr;
         case kAudioUnitProperty_ElementCount:
+            if (*ioSize < sizeof(UInt32)) return kAudio_ParamError;
             *(UInt32 *)outData = 1;
             *ioSize = sizeof(UInt32);
             return noErr;
         case kAudioUnitProperty_ParameterList: {
             int n = inst->num_params > 0 ? inst->num_params : 0;
             AudioUnitParameterID *list = (AudioUnitParameterID *)outData;
-            for (int i = 0; i < n && (size_t)(i + 1) * sizeof(AudioUnitParameterID) <= *ioSize; i++)
+            UInt32 written = 0;
+            for (int i = 0; i < n && (size_t)(i + 1) * sizeof(AudioUnitParameterID) <= *ioSize; i++) {
                 list[i] = (AudioUnitParameterID)i;
-            *ioSize = (UInt32)n * sizeof(AudioUnitParameterID);
+                written++;
+            }
+            *ioSize = written * sizeof(AudioUnitParameterID);
             return noErr;
         }
         case kAudioUnitProperty_ParameterInfo: {
+            if (*ioSize < sizeof(AudioUnitParameterInfo)) return kAudio_ParamError;
             AudioUnitParameterInfo *pi = (AudioUnitParameterInfo *)outData;
             memset(pi, 0, sizeof(*pi));
             char name[64] = {0};
@@ -325,9 +333,11 @@ static OSStatus au_SetProperty(void *self, AudioUnitPropertyID prop, AudioUnitSc
             if (inst->stream_fmt.mSampleRate > 0.0) inst->sample_rate = inst->stream_fmt.mSampleRate;
             return noErr;
         case kAudioUnitProperty_SampleRate:
+            if (inSize < sizeof(Float64)) return kAudio_ParamError;
             inst->sample_rate = *(const Float64 *)inData;
             return noErr;
         case kAudioUnitProperty_MaximumFramesPerSlice:
+            if (inSize < sizeof(UInt32)) return kAudio_ParamError;
             inst->max_frames = *(const UInt32 *)inData;
             return noErr;
         case kAudioUnitProperty_SetRenderCallback:
@@ -368,26 +378,39 @@ static OSStatus au_Render(void *self, AudioUnitRenderActionFlags *ioFlags, const
                           UInt32 inBus, UInt32 inFrames, AudioBufferList *ioData) {
     Vst2AUInstance *inst = (Vst2AUInstance *)self;
     if (!ioData || inFrames == 0) return noErr;
+    if (inFrames > (UInt32)INT32_MAX) return kAudio_ParamError;
+    size_t need = (size_t)inFrames * sizeof(float);
+    UInt32 nch = ioData->mNumberBuffers;
+    for (UInt32 ch = 0; ch < nch && ch < 2; ch++) {
+        if (ioData->mBuffers[ch].mData && ioData->mBuffers[ch].mDataByteSize < need)
+            return kAudio_ParamError;
+    }
+    pthread_mutex_lock(&inst->lock);
+    AURenderCallbackStruct cb = inst->render_cb;
+    pthread_mutex_unlock(&inst->lock);
+    if (cb.inputProc) {
+        OSStatus st = cb.inputProc(cb.inputProcRefCon, ioFlags, inTimeStamp, inBus, inFrames, ioData);
+        if (st != noErr) return st;
+        nch = ioData->mNumberBuffers;
+        for (UInt32 ch = 0; ch < nch && ch < 2; ch++) {
+            if (ioData->mBuffers[ch].mData && ioData->mBuffers[ch].mDataByteSize < need)
+                return kAudio_ParamError;
+        }
+    }
     pthread_mutex_lock(&inst->lock);
     vst2_ensure_bufs(inst, inFrames);
-    if (inst->render_cb.inputProc) {
-        OSStatus st = inst->render_cb.inputProc(inst->render_cb.inputProcRefCon, ioFlags,
-                                                inTimeStamp, inBus, inFrames, ioData);
-        if (st != noErr) { pthread_mutex_unlock(&inst->lock); return st; }
-    }
-    UInt32 nch = ioData->mNumberBuffers;
     for (UInt32 ch = 0; ch < 2; ch++) {
         if (ch < nch && ioData->mBuffers[ch].mData) {
-            memcpy(inst->in_bufs[ch], ioData->mBuffers[ch].mData, inFrames * sizeof(float));
+            memcpy(inst->in_bufs[ch], ioData->mBuffers[ch].mData, need);
         } else {
-            memset(inst->in_bufs[ch], 0, inFrames * sizeof(float));
+            memset(inst->in_bufs[ch], 0, need);
         }
-        memset(inst->out_bufs[ch], 0, inFrames * sizeof(float));
+        memset(inst->out_bufs[ch], 0, need);
     }
     vst2_call_process_replacing(inst, inst->in_ptrs, inst->out_ptrs, (int32_t)inFrames);
     for (UInt32 ch = 0; ch < nch && ch < 2; ch++) {
         if (ioData->mBuffers[ch].mData) {
-            memcpy(ioData->mBuffers[ch].mData, inst->out_bufs[ch], inFrames * sizeof(float));
+            memcpy(ioData->mBuffers[ch].mData, inst->out_bufs[ch], need);
         }
     }
     pthread_mutex_unlock(&inst->lock);
@@ -451,6 +474,7 @@ static OSStatus au_Close(void *self) {
         free(inst->in_bufs[ch]);
         free(inst->out_bufs[ch]);
     }
+    rt_destroy_thread_cpu(&inst->cpu);
     pthread_mutex_destroy(&inst->lock);
     free(inst);
     return noErr;

@@ -19,7 +19,6 @@ import shlex
 import shutil
 import subprocess
 import sys
-from typing import List
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME_DIR = os.path.join(REPO_ROOT, "runtime")
@@ -149,6 +148,11 @@ def build_vst2_au(
     os.makedirs(res_dir, exist_ok=True)
 
     # Copy prepared .img files alongside the bundle Resources so runtime64 finds them if moved
+    with open(layout_path, encoding="utf-8") as f:
+        for mod in json.load(f).get("modules", []):
+            img_p = mod.get("image_path")
+            if img_p and os.path.isfile(img_p):
+                shutil.copy2(img_p, os.path.join(res_dir, os.path.basename(img_p)))
     out_bin = os.path.join(macos_dir, exec_name)
     link_cmd = (
         ["clang", "-bundle", "-o", out_bin] + objs + sdl_libs + [
@@ -186,7 +190,7 @@ def build_vst2_au(
     with open(os.path.join(comp_dir, "Contents", "Info.plist"), "wb") as f:
         plistlib.dump(info, f)
 
-    subprocess.run(["codesign", "--force", "--sign", "-", "--deep", comp_dir], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.check_call(["codesign", "--force", "--sign", "-", "--deep", comp_dir])
     return comp_dir
 
 

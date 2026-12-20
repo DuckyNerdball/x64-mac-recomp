@@ -658,6 +658,10 @@ def test_mono_bridge64(tmp: str) -> None:
 
 def main() -> int:
     which = sys.argv[1] if len(sys.argv) > 1 else "all"
+    valid = ("all", "smoke64", "vulkan", "win64", "d3d11", "d3d12", "opengl", "win32", "macho32", "macho64", "vst2", "mono")
+    if which not in valid:
+        print(f"Unknown E2E target: {which!r} (expected one of: {', '.join(valid)})", file=sys.stderr)
+        return 2
     with tempfile.TemporaryDirectory(prefix="elf64_recomp_e2e_") as tmp:
         if which in ("all", "smoke64"):
             test_smoke64(tmp)

@@ -286,7 +286,7 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         int a_id = dxil_rel_id(m, ops[0]);
         int b_id = dxil_rel_id(m, ops[1]);
         uint32_t bop = (uint32_t)ops[2];
-        int is_int_bop = (bop == 8 || bop == 9 || bop == 10 || bop == 11 || bop == 12 || bop == 13);
+        int is_int_bop = (bop >= 7 && bop <= 12);
         int a_cb = (a_id >= 0 && a_id < m->nvals) ? m->vals[a_id].from_cb : 0;
         int b_cb = (b_id >= 0 && b_id < m->nvals) ? m->vals[b_id].from_cb : 0;
         int is_fp = !is_int_bop && (
@@ -295,19 +295,25 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         char ba[64], bb[64], wa[96], wb[96];
         const char *sa = dxil_val_expr(m, a_id, ba);
         const char *sb = dxil_val_expr(m, b_id, bb);
-        if (!is_fp && a_cb) { snprintf(wa, sizeof(wa), "as_type<uint>(%s)", sa); sa = wa; }
-        if (!is_fp && b_cb) { snprintf(wb, sizeof(wb), "as_type<uint>(%s)", sb); sb = wb; }
+        if (bop == 9) {
+            snprintf(wa, sizeof(wa), a_cb ? "as_type<int>(%s)" : "int(%s)", sa); sa = wa;
+            snprintf(wb, sizeof(wb), b_cb ? "as_type<int>(%s)" : "int(%s)", sb); sb = wb;
+        } else if (!is_fp) {
+            if (a_cb) { snprintf(wa, sizeof(wa), "as_type<uint>(%s)", sa); sa = wa; }
+            if (b_cb) { snprintf(wb, sizeof(wb), "as_type<uint>(%s)", sb); sb = wb; }
+        }
         const char *op_str = "+";
         switch (bop) {
             case 0: op_str = "+"; break;
             case 1: op_str = "-"; break;
             case 2: op_str = "*"; break;
-            case 3: case 4: case 5: op_str = "/"; break;
-            case 8: op_str = "<<"; break;
-            case 9: case 10: op_str = ">>"; break;
-            case 11: op_str = "&"; break;
-            case 12: op_str = "|"; break;
-            case 13: op_str = "^"; break;
+            case 3: case 4: op_str = "/"; break;
+            case 5: case 6: op_str = "%"; break;
+            case 7: op_str = "<<"; break;
+            case 8: case 9: op_str = ">>"; break;
+            case 10: op_str = "&"; break;
+            case 11: op_str = "|"; break;
+            case 12: op_str = "^"; break;
             default: op_str = "+"; break;
         }
         int dst = m->nvals++;
@@ -315,7 +321,12 @@ static void dxil_handle_record(DxilMod *m, uint32_t block_id, uint32_t code,
         memset(dv, 0, sizeof(*dv));
         dv->kind = is_fp ? DV_FLOAT : DV_INT;
         snprintf(dv->expr, sizeof(dv->expr), "t_%d", dst);
-        dxil_emit_assign(m, is_fp ? "float" : "uint", dst, "(%s %s %s)", sa, op_str, sb);
+        if (is_fp && (bop == 5 || bop == 6))
+            dxil_emit_assign(m, "float", dst, "fmod(%s, %s)", sa, sb);
+        else if (bop == 9)
+            dxil_emit_assign(m, "uint", dst, "uint(%s >> %s)", sa, sb);
+        else
+            dxil_emit_assign(m, is_fp ? "float" : "uint", dst, "(%s %s %s)", sa, op_str, sb);
     } else if ((code == 28 || code == 9) /* CMP2 / CMP */ && nops >= 3 && m->nvals < DXIL_MAX_VALS) {
         int a_id = dxil_rel_id(m, ops[0]);
         int b_id = dxil_rel_id(m, ops[1]);

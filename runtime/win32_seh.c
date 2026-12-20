@@ -28,8 +28,15 @@ static int             g_veh_count = 0;
 static pthread_mutex_t g_veh_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static _Thread_local uint8_t  g_seh_raise_ctx[SEH_MAX_RAISE_DEPTH][SEH_CONTEXT_SIZE];
+static _Thread_local uint64_t g_seh_raise_exc[SEH_MAX_RAISE_DEPTH];
 static _Thread_local int      g_seh_raise_depth = 0;
 static _Thread_local uint64_t g_seh_target_ctx_va = 0;
+
+static inline int seh_mod_range(const RTModuleSpec *m, uint64_t va, uint64_t len) {
+    if (!m || va < m->map_addr) return 0;
+    uint64_t off = va - m->map_addr;
+    return off <= m->mem_size && len <= m->mem_size - off;
+}
 
 static const RTModuleSpec *seh_find_module(uint64_t pc) {
     for (size_t i = 0; i < g_rt_module_count; i++) {
@@ -109,45 +116,67 @@ static void seh_apply_context(CPU64 *c, uint64_t ctx_va) {
     for (int i = 0; i < 16; i++) c->xmm[i] = R128(ctx_va + 0x1A0ULL + (uint64_t)i * 16ULL);
 }
 
-static uint64_t seh_root_fn_addr(uint64_t image_base, uint64_t fn_entry) {
+static uint64_t seh_root_fn_addr(const RTModuleSpec *m, uint64_t image_base, uint64_t fn_entry) {
+    if (!m) m = seh_find_module(image_base);
+    if (!m || m->map_addr != image_base) return 0ULL;
     for (int hop = 0; hop < 8 && fn_entry; hop++) {
+        if (!seh_mod_range(m, fn_entry, 12)) return 0ULL;
         uint32_t uw_rva = R32(fn_entry + 8);
-        if (uw_rva & 1U) { fn_entry = image_base + (uw_rva & ~1U); continue; }
+        if (uw_rva & 1U) {
+            uint64_t rva = (uint64_t)(uw_rva & ~1U);
+            if (rva > m->mem_size) return 0ULL;
+            fn_entry = image_base + rva;
+            continue;
+        }
+        if ((uint64_t)uw_rva > m->mem_size) return 0ULL;
         uint64_t uw = image_base + uw_rva;
+        if (!seh_mod_range(m, uw, 4)) return 0ULL;
         uint8_t flags = R8(uw + 0) >> 3;
         if (flags & SEH_UNW_FLAG_CHAININFO) {
             uint8_t ncodes = R8(uw + 2);
             uint32_t aligned = (ncodes + 1U) & ~1U;
-            fn_entry = uw + 4ULL + (uint64_t)aligned * 2ULL;
+            uint64_t tail = uw + 4ULL + (uint64_t)aligned * 2ULL;
+            if (!seh_mod_range(m, uw, 4ULL + (uint64_t)ncodes * 2ULL) || !seh_mod_range(m, tail, 12))
+                return 0ULL;
+            fn_entry = tail;
             continue;
         }
         return image_base + (uint64_t)R32(fn_entry + 0);
     }
-    return fn_entry ? (image_base + (uint64_t)R32(fn_entry + 0)) : 0ULL;
+    return (fn_entry && seh_mod_range(m, fn_entry, 4)) ? (image_base + (uint64_t)R32(fn_entry + 0)) : 0ULL;
 }
 
 static uint64_t seh_virtual_unwind_step(
-    uint32_t handler_type, uint64_t image_base, uint64_t control_pc,
+    const RTModuleSpec *m, uint32_t handler_type, uint64_t image_base, uint64_t control_pc,
     uint64_t fn_entry, uint64_t ctx_va, uint64_t *out_hdata, uint64_t *out_est_frame
 ) {
-    if (!ctx_va || !fn_entry || !image_base) return 0;
+    if (!m) m = seh_find_module(image_base);
+    if (!ctx_va || !fn_entry || !image_base || !m || m->map_addr != image_base) return 0;
     uint64_t rsp = R64(ctx_va + 0x98);
     uint64_t est = 0;
     int est_set = 0;
+    int mach_frame = 0;
     uint64_t handler_va = 0, hdata_va = 0;
     uint64_t cur_fn = fn_entry;
 
     for (int hop = 0; hop < 8 && cur_fn; hop++) {
+        if (!seh_mod_range(m, cur_fn, 12)) { if (hop == 0) return 0; break; }
         uint32_t beg_rva = R32(cur_fn + 0);
         uint32_t uw_rva  = R32(cur_fn + 8);
         if (uw_rva & 1U) {
-            cur_fn = image_base + (uw_rva & ~1U);
+            uint64_t rva = (uint64_t)(uw_rva & ~1U);
+            if (rva > m->mem_size) { if (hop == 0) return 0; break; }
+            cur_fn = image_base + rva;
+            if (!seh_mod_range(m, cur_fn, 12)) { if (hop == 0) return 0; break; }
             beg_rva = R32(cur_fn + 0);
             uw_rva  = R32(cur_fn + 8);
         }
+        if ((uint64_t)uw_rva > m->mem_size) { if (hop == 0) return 0; break; }
         uint64_t uw = image_base + uw_rva;
+        if (!seh_mod_range(m, uw, 4)) { if (hop == 0) return 0; break; }
         uint8_t flags = R8(uw + 0) >> 3;
         uint8_t ncodes = R8(uw + 2);
+        if (!seh_mod_range(m, uw, 4ULL + (uint64_t)ncodes * 2ULL)) { if (hop == 0) return 0; break; }
         uint8_t fpreg_off = R8(uw + 3);
         uint8_t fpreg = fpreg_off & 0x0FU;
         uint8_t fpoff = fpreg_off >> 4;
@@ -166,6 +195,7 @@ static uint64_t seh_virtual_unwind_step(
             if (op == 1) step = (info == 0) ? 2 : 3;
             else if (op == 4 || op == 8) step = 2;
             else if (op == 5 || op == 9) step = 3;
+            if (i + step > ncodes) break;
             if (coff <= prolog_off) {
                 if (op == 0) {
                     W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp));
@@ -191,7 +221,11 @@ static uint64_t seh_virtual_unwind_step(
                     uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
                     W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
                 } else if (op == 10) {
-                    rsp += info ? 48ULL : 40ULL;
+                    uint64_t mf = rsp + (info ? 8ULL : 0ULL);
+                    W64(ctx_va + 0xF8, R64(mf));
+                    rsp = R64(mf + 24ULL);
+                    W64(ctx_va + 0x98, rsp);
+                    mach_frame = 1;
                 }
             }
             i += step;
@@ -199,18 +233,22 @@ static uint64_t seh_virtual_unwind_step(
         uint32_t aligned_codes = (ncodes + 1U) & ~1U;
         uint64_t tail = uw + 4ULL + (uint64_t)aligned_codes * 2ULL;
         if (flags & SEH_UNW_FLAG_CHAININFO) {
+            if (!seh_mod_range(m, tail, 12)) break;
             cur_fn = tail;
             continue;
         }
         if ((flags & handler_type) && (flags & 0x3U)) {
+            if (!seh_mod_range(m, tail, 4)) break;
             uint32_t hrva = R32(tail);
             if (hrva) handler_va = image_base + hrva;
             hdata_va = tail + 4ULL;
         }
         break;
     }
-    W64(ctx_va + 0xF8, R64(rsp));
-    W64(ctx_va + 0x98, rsp + 8ULL);
+    if (!mach_frame) {
+        W64(ctx_va + 0xF8, R64(rsp));
+        W64(ctx_va + 0x98, rsp + 8ULL);
+    }
     if (out_est_frame) *out_est_frame = est;
     if (out_hdata)     *out_hdata = hdata_va;
     return handler_va;
@@ -224,6 +262,7 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
     }
 
     uint8_t local_exc[152], uw_ctx[SEH_CONTEXT_SIZE], next_ctx[SEH_CONTEXT_SIZE];
+    int had_exc_rec = (exc_rec != 0);
     if (!exc_rec) {
         memset(local_exc, 0, sizeof(local_exc));
         W32((uint64_t)(uintptr_t)local_exc, SEH_STATUS_UNWIND);
@@ -235,7 +274,8 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
     if ((orig_flags & SEH_EXC_TARGET_UNWIND) && target_ip && g_seh_target_ctx_va) {
         uint64_t tctx = g_seh_target_ctx_va;
         g_seh_target_ctx_va = 0;
-        if (g_seh_raise_depth > 0) g_seh_raise_depth--;
+        if (g_seh_raise_depth > 0 && (!had_exc_rec || g_seh_raise_exc[g_seh_raise_depth - 1] == exc_rec))
+            g_seh_raise_depth--;
         seh_apply_context(c, tctx);
         if (retval) c->rax = retval;
         if (R32(exc_rec) == SEH_STATUS_GCC_UNWIND) {
@@ -243,17 +283,18 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
         }
         uint64_t tf_base = 0;
         uint64_t tf_rf = seh_lookup_pdata(target_ip, &tf_base);
-        if (tf_rf) rt_seh_resume(c, seh_root_fn_addr(tf_base, tf_rf), target_frame, target_ip);
+        if (tf_rf) rt_seh_resume(c, seh_root_fn_addr(seh_find_module(tf_base), tf_base, tf_rf), target_frame, target_ip);
+        c->skip_ret_pop = 1;
         return;
     }
     W32(exc_rec + 4, orig_flags | SEH_EXC_UNWINDING);
 
     uint64_t ctx_va = orig_ctx_va ? orig_ctx_va : (uint64_t)(uintptr_t)uw_ctx;
     int popped_raise = 0;
-    if (g_seh_raise_depth > 0) {
+    if (g_seh_raise_depth > 0 && (!had_exc_rec || g_seh_raise_exc[g_seh_raise_depth - 1] == exc_rec)) {
         memcpy((void *)(uintptr_t)ctx_va, g_seh_raise_ctx[g_seh_raise_depth - 1], SEH_CONTEXT_SIZE);
         popped_raise = 1;
-    } else {
+    } else if (!orig_ctx_va) {
         seh_capture_context(c, ctx_va);
     }
 
@@ -270,10 +311,11 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
             W64(ctx_va + 0x98, sp + 8ULL);
             continue;
         }
+        const RTModuleSpec *m = seh_find_module(img_base);
         memcpy(next_ctx, (const void *)(uintptr_t)ctx_va, sizeof(next_ctx));
         uint64_t hdata = 0, est_frame = 0;
         uint64_t handler = seh_virtual_unwind_step(
-            SEH_UNW_FLAG_UHANDLER, img_base, lookup_pc, rf,
+            m, SEH_UNW_FLAG_UHANDLER, img_base, lookup_pc, rf,
             (uint64_t)(uintptr_t)next_ctx, &hdata, &est_frame
         );
         int is_target = (target_frame && est_frame == target_frame) ||
@@ -297,10 +339,12 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
             if (target_ip) {
                 uint64_t tf_base = 0;
                 uint64_t tf_rf = seh_lookup_pdata(target_ip, &tf_base);
-                uint64_t fn_addr = tf_rf ? seh_root_fn_addr(tf_base, tf_rf) : seh_root_fn_addr(img_base, rf);
+                uint64_t fn_addr = tf_rf ? seh_root_fn_addr(seh_find_module(tf_base), tf_base, tf_rf)
+                                         : seh_root_fn_addr(m, img_base, rf);
                 rt_seh_resume(c, fn_addr, target_frame, target_ip);
             }
             c->rax = retval;
+            c->skip_ret_pop = 1;
             return;
         }
         if (handler && rt_is_lifted_code(handler)) {
@@ -319,7 +363,9 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
         if (tf_rf) {
             seh_apply_context(c, ctx_va);
             c->rax = retval;
-            rt_seh_resume(c, seh_root_fn_addr(tf_base, tf_rf), target_frame, target_ip);
+            rt_seh_resume(c, seh_root_fn_addr(seh_find_module(tf_base), tf_base, tf_rf), target_frame, target_ip);
+            c->skip_ret_pop = 1;
+            return;
         }
     }
     c->rax = 0;
@@ -351,7 +397,7 @@ static void w_RtlVirtualUnwind(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t hdata = 0, est = 0;
     uint64_t h = seh_virtual_unwind_step(
-        (uint32_t)c->rcx, c->rdx, c->r8, c->r9,
+        seh_find_module(c->rdx), (uint32_t)c->rcx, c->rdx, c->r8, c->r9,
         win64_arg_i(c, 4), &hdata, &est
     );
     uint64_t p_hdata = win64_arg_i(c, 5);
@@ -377,15 +423,18 @@ static void w_AddVectoredExceptionHandler(CPU64 *c, void *ud) {
     uint64_t fn = c->rdx;
     if (!fn) { c->rax = 0; return; }
     pthread_mutex_lock(&g_veh_mu);
-    if (g_veh_count < SEH_MAX_VEH) {
-        if (first && g_veh_count > 0) {
-            memmove(&g_veh_list[1], &g_veh_list[0], (size_t)g_veh_count * sizeof(uint64_t));
-            g_veh_list[0] = fn;
-        } else {
-            g_veh_list[g_veh_count] = fn;
-        }
-        g_veh_count++;
+    if (g_veh_count >= SEH_MAX_VEH) {
+        pthread_mutex_unlock(&g_veh_mu);
+        c->rax = 0;
+        return;
     }
+    if (first && g_veh_count > 0) {
+        memmove(&g_veh_list[1], &g_veh_list[0], (size_t)g_veh_count * sizeof(uint64_t));
+        g_veh_list[0] = fn;
+    } else {
+        g_veh_list[g_veh_count] = fn;
+    }
+    g_veh_count++;
     pthread_mutex_unlock(&g_veh_mu);
     c->rax = fn;
 }
@@ -433,12 +482,17 @@ static void w_RaiseException(CPU64 *c, void *ud) {
     pthread_mutex_unlock(&g_veh_mu);
     for (int i = 0; i < nveh; i++) {
         int32_t disp = (int32_t)rt_invoke_win64(c, vehs[i], (uint64_t)(uintptr_t)exc_ptrs, 0, 0, 0, 0, 0);
-        if (disp == -1 /* EXCEPTION_CONTINUE_EXECUTION */) return;
+        if (disp == -1 /* EXCEPTION_CONTINUE_EXECUTION */) {
+            seh_apply_context(c, (uint64_t)(uintptr_t)ctx_buf);
+            c->skip_ret_pop = 1;
+            return;
+        }
     }
 
     int saved_depth = g_seh_raise_depth;
     if (g_seh_raise_depth < SEH_MAX_RAISE_DEPTH) {
         memcpy(g_seh_raise_ctx[g_seh_raise_depth], ctx_buf, SEH_CONTEXT_SIZE);
+        g_seh_raise_exc[g_seh_raise_depth] = (uint64_t)(uintptr_t)exc_rec;
         g_seh_raise_depth++;
     }
     uint8_t walk_ctx[SEH_CONTEXT_SIZE], next_ctx[SEH_CONTEXT_SIZE];
@@ -460,7 +514,7 @@ static void w_RaiseException(CPU64 *c, void *ud) {
         memcpy(next_ctx, walk_ctx, sizeof(next_ctx));
         uint64_t hdata = 0, est_frame = 0;
         uint64_t handler = seh_virtual_unwind_step(
-            SEH_UNW_FLAG_EHANDLER, img_base, lookup_pc, rf,
+            seh_find_module(img_base), SEH_UNW_FLAG_EHANDLER, img_base, lookup_pc, rf,
             (uint64_t)(uintptr_t)next_ctx, &hdata, &est_frame
         );
         if (handler && rt_is_lifted_code(handler)) {
@@ -478,6 +532,7 @@ static void w_RaiseException(CPU64 *c, void *ud) {
             if ((uint32_t)d == 0U /* ExceptionContinueExecution */) {
                 g_seh_raise_depth = saved_depth;
                 seh_apply_context(c, (uint64_t)(uintptr_t)walk_ctx);
+                c->skip_ret_pop = 1;
                 return;
             }
         }

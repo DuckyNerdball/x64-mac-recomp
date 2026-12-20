@@ -742,6 +742,9 @@ static void w_SHGetKnownFolderPath(CPU64 *c, void *ud) {
     const char *home = getenv("HOME");
     char dir[1024], win[1024];
     snprintf(dir, sizeof(dir), "%s/Library/Application Support/elf64-recomp", home ? home : "/tmp");
+    for (char *p = dir + 1; *p; p++) {
+        if (*p == '/') { *p = '\0'; mkdir(dir, 0755); *p = '/'; }
+    }
     mkdir(dir, 0755);
     snprintf(win, sizeof(win), "C:%s", dir);
     for (char *p = win; *p; p++) if (*p == '/') *p = '\\';

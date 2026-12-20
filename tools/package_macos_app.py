@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Dict, Iterable, List, Set
+from xml.sax.saxutils import escape as xml_escape
 
 LAUNCHER_C = r"""#include <mach-o/dyld.h>
 #include <limits.h>
@@ -154,17 +155,40 @@ def apfs_clone_file(src: str, dst: str) -> None:
         shutil.copy2(src, dst)
 
 
-def clone_tree_deref(src_root: str, dst_root: str, skip_rel: Set[str]) -> int:
+def clone_tree_deref(src_root: str, dst_root: str, skip_rel: Set[str], allow_external: bool = True) -> int:
+    # allow_external defaults True because scripts/build_*.sh merge Steam depots via out-of-tree symlinks.
     src_root = os.path.realpath(src_root)
+    root_st = os.stat(src_root)
+    visited = {(root_st.st_dev, root_st.st_ino)}
+
+    def _in_root(rp: str) -> bool:
+        try:
+            return os.path.commonpath([src_root, rp]) == src_root
+        except ValueError:
+            return False
+
     count = 0
     for dirpath, dirnames, filenames in os.walk(src_root, followlinks=True):
         rel_dir = os.path.relpath(dirpath, src_root)
         if rel_dir == ".":
             rel_dir = ""
-        dirnames[:] = [
-            d for d in dirnames
-            if os.path.normpath(os.path.join(rel_dir, d)) not in skip_rel
-        ]
+        kept_dirs: List[str] = []
+        for d in dirnames:
+            if os.path.normpath(os.path.join(rel_dir, d)) in skip_rel:
+                continue
+            try:
+                rp = os.path.realpath(os.path.join(dirpath, d))
+                st = os.stat(rp)
+            except OSError:
+                continue
+            if not allow_external and not _in_root(rp):
+                continue
+            key = (st.st_dev, st.st_ino)
+            if key in visited:
+                continue
+            visited.add(key)
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         out_dir = os.path.join(dst_root, rel_dir) if rel_dir else dst_root
         os.makedirs(out_dir, exist_ok=True)
         for fn in filenames:
@@ -172,7 +196,7 @@ def clone_tree_deref(src_root: str, dst_root: str, skip_rel: Set[str]) -> int:
             if rel_f in skip_rel:
                 continue
             sp = os.path.realpath(os.path.join(dirpath, fn))
-            if not os.path.isfile(sp):
+            if (not allow_external and not _in_root(sp)) or not os.path.isfile(sp):
                 continue
             apfs_clone_file(sp, os.path.join(out_dir, fn))
             count += 1
@@ -329,6 +353,8 @@ def package_app(
         f.write(FONTS_CONF)
 
     exec_name = "".join(ch for ch in name if ch.isalnum()) or "AppLauncher"
+    esc_name = xml_escape(name)
+    esc_bundle_id = xml_escape(bundle_id)
     with open(os.path.join(contents, "Info.plist"), "w") as f:
         f.write(
             f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -336,12 +362,12 @@ def package_app(
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key><string>en</string>
-    <key>CFBundleDisplayName</key><string>{name}</string>
+    <key>CFBundleDisplayName</key><string>{esc_name}</string>
     <key>CFBundleExecutable</key><string>{exec_name}</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
-    <key>CFBundleIdentifier</key><string>{bundle_id}</string>
+    <key>CFBundleIdentifier</key><string>{esc_bundle_id}</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-    <key>CFBundleName</key><string>{name}</string>
+    <key>CFBundleName</key><string>{esc_name}</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0.0</string>
     <key>CFBundleVersion</key><string>1</string>
@@ -354,9 +380,10 @@ def package_app(
 """
         )
 
-    def_args_c = "".join(
-        '"' + a.replace("\\", "\\\\").replace('"', '\\"') + '", ' for a in default_args
-    )
+    def _c_esc(s: str) -> str:
+        return s.replace("\r", "").replace("\n", "").replace("\\", "\\\\").replace('"', '\\"')
+
+    def_args_c = "".join(f'"{_c_esc(a)}", ' for a in default_args)
     launcher_bin = os.path.join(macos, exec_name)
     with tempfile.NamedTemporaryFile("w", suffix=".c", delete=False) as tf:
         tf.write(LAUNCHER_C)
@@ -365,9 +392,9 @@ def package_app(
         subprocess.check_call(
             [
                 "clang", "-O2", "-arch", "arm64",
-                f'-DLAUNCH_BIN_NAME="{bin_name}"',
-                f'-DLAUNCH_SUBDIR="{launch_subdir}"',
-                f'-DDEFAULT_CFG_REL="{default_cfg_rel}"',
+                f'-DLAUNCH_BIN_NAME="{_c_esc(bin_name)}"',
+                f'-DLAUNCH_SUBDIR="{_c_esc(launch_subdir)}"',
+                f'-DDEFAULT_CFG_REL="{_c_esc(default_cfg_rel)}"',
                 f"-DDEFAULT_ARGS_INIT={def_args_c}",
                 lc_path, "-o", launcher_bin,
             ]

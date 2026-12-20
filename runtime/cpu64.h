@@ -45,6 +45,7 @@ typedef struct CPU64 {
     void    *rt_disp_l1;
     uint64_t seh_resume_rip;
     uint64_t entry_rip;
+    uint8_t  skip_ret_pop;
 } CPU64;
 
 #ifdef ELF64_ARCH32

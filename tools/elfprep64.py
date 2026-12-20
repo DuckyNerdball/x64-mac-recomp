@@ -354,8 +354,8 @@ def prepare_modules(elf_paths: List[str], out_dir: str) -> dict:
     total_tls_size = align_up(tls_cursor, 16)
 
     # Build global export table following ELF ld.so rules (load order; strong beats weak).
-    # Maps symbol name -> (addr, bind, stype, size, mod_name)
-    global_exports: Dict[str, Tuple[int, int, int, int, str]] = {}
+    # Maps symbol name -> (addr, bind, stype, size, mod_name, tls_mod_id, tls_tpoff)
+    global_exports: Dict[str, Tuple[int, int, int, int, str, int, int]] = {}
     for mod in modules:
         for sym in mod.dynsyms:
             if not sym.name or sym.shndx == SHN_UNDEF:
@@ -365,7 +365,7 @@ def prepare_modules(elf_paths: List[str], out_dir: str) -> dict:
             addr = (mod.base + sym.value) if sym.stype != STT_TLS else sym.value
             prev = global_exports.get(sym.name)
             if prev is None or (prev[1] == STB_WEAK and sym.bind != STB_WEAK):
-                global_exports[sym.name] = (addr, sym.bind, sym.stype, sym.size, mod.name)
+                global_exports[sym.name] = (addr, sym.bind, sym.stype, sym.size, mod.name, mod.tls_mod_id, mod.tls_tpoff)
 
     # Pre-scan R_X86_64_COPY in main executable: COPY binds the symbol globally to main's BSS slot.
     copy_relocs: List[dict] = []
@@ -389,7 +389,7 @@ def prepare_modules(elf_paths: List[str], out_dir: str) -> dict:
                     "src": src_info[0],
                     "size": sym.size or src_info[3],
                 })
-                global_exports[sym.name] = (dst, STB_GLOBAL, sym.stype, sym.size, mod.name)
+                global_exports[sym.name] = (dst, STB_GLOBAL, sym.stype, sym.size, mod.name, mod.tls_mod_id, mod.tls_tpoff)
 
     # Allocate external thunks and data imports on demand.
     imports: Dict[str, int] = {}
@@ -462,14 +462,19 @@ def prepare_modules(elf_paths: List[str], out_dir: str) -> dict:
                 if disp < -(1 << 31) or disp >= (1 << 31):
                     raise ValueError(f"{mod.name}: PC32 overflow at 0x{place:x}: disp=0x{disp:x}")
                 mod.w32(place, disp)
-            elif r_type == R_X86_64_DTPMOD64:
-                mod.w64(place, mod.tls_mod_id or 1)
-            elif r_type == R_X86_64_DTPOFF64:
-                sym = mod.dynsyms[r_sym] if r_sym < len(mod.dynsyms) else None
-                mod.w64(place, (sym.value if sym else 0) + r_addend)
-            elif r_type == R_X86_64_TPOFF64:
-                sym = mod.dynsyms[r_sym] if r_sym < len(mod.dynsyms) else None
-                mod.w64(place, (mod.tls_tpoff + (sym.value if sym else 0) + r_addend) & 0xFFFFFFFFFFFFFFFF)
+            elif r_type in (R_X86_64_DTPMOD64, R_X86_64_DTPOFF64, R_X86_64_TPOFF64):
+                sym = mod.dynsyms[r_sym] if (r_sym and r_sym < len(mod.dynsyms)) else None
+                exp = global_exports.get(sym.name) if (sym and sym.name) else None
+                t_off, t_mod_id, t_tpoff = (
+                    (exp[0], exp[5], exp[6]) if exp is not None
+                    else ((sym.value if sym else 0), mod.tls_mod_id, mod.tls_tpoff)
+                )
+                if r_type == R_X86_64_DTPMOD64:
+                    mod.w64(place, t_mod_id or 1)
+                elif r_type == R_X86_64_DTPOFF64:
+                    mod.w64(place, (t_off + r_addend) & 0xFFFFFFFFFFFFFFFF)
+                else:
+                    mod.w64(place, (t_tpoff + t_off + r_addend) & 0xFFFFFFFFFFFFFFFF)
             elif r_type == R_X86_64_IRELATIVE:
                 resolver = mod.base + r_addend
                 mod.w64(place, resolver)

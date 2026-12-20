@@ -8,6 +8,9 @@
 #include <fnmatch.h>
 #include <limits.h>
 #include <locale.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -631,7 +634,15 @@ static void w_aligned_realloc(CPU64 *c, void *ud) {
     if (sz == 0) { free(old); c->rax = 0; return; }
     void *np = NULL;
     if (posix_memalign(&np, align, sz) != 0) { c->rax = 0; return; }
-    if (old) { memcpy(np, old, sz); free(old); }
+    if (old) {
+#ifdef __APPLE__
+        size_t old_sz = malloc_size(old);
+        memcpy(np, old, old_sz < sz ? old_sz : sz);
+#else
+        memcpy(np, old, sz);
+#endif
+        free(old);
+    }
     c->rax = (uint64_t)(uintptr_t)np;
 }
 static void w_std_exception_copy(CPU64 *c, void *ud) {
@@ -914,7 +925,7 @@ typedef struct {
     char dir_path[1024];
     char pat[256];
 } UcrtFindHandle;
-static int ucrt_fill_wfind(UcrtFindHandle *fh, uint64_t fd_va) {
+static int ucrt_fill_wfind(UcrtFindHandle *fh, uint64_t fd_va, int is_64, int is_wide) {
     struct dirent *de;
     while ((de = readdir(fh->dir)) != NULL) {
         if (fnmatch(fh->pat, de->d_name, 0) != 0) continue;
@@ -923,20 +934,23 @@ static int ucrt_fill_wfind(UcrtFindHandle *fh, uint64_t fd_va) {
         struct stat st;
         memset(&st, 0, sizeof(st));
         stat(full, &st);
-        /* struct _wfinddata64i32_t: attrib(4), pad(4), time_create(8), time_access(8), time_write(8), size(4), name[260](520) */
-        memset((void *)(uintptr_t)fd_va, 0, 560);
+        /* _finddata64i32_t: 296B (name[260]@36); _finddata64_t: 300B (@40); wide: 556B / 560B */
+        size_t sz = is_wide ? (is_64 ? 560 : 556) : (is_64 ? 300 : 296);
+        memset((void *)(uintptr_t)fd_va, 0, sz);
         W32(fd_va + 0, S_ISDIR(st.st_mode) ? 0x10U : 0x20U);
         W64(fd_va + 8,  (uint64_t)st.st_ctime);
         W64(fd_va + 16, (uint64_t)st.st_atime);
         W64(fd_va + 24, (uint64_t)st.st_mtime);
-        W32(fd_va + 32, (uint32_t)st.st_size);
-        win32_u8_to_w16(de->d_name, (uint16_t *)(uintptr_t)(fd_va + 36), 260);
+        uint64_t noff = is_64 ? 40 : 36;
+        if (is_64) W64(fd_va + 32, (uint64_t)st.st_size);
+        else       W32(fd_va + 32, (uint32_t)st.st_size);
+        if (is_wide) win32_u8_to_w16(de->d_name, (uint16_t *)(uintptr_t)(fd_va + noff), 260);
+        else         snprintf((char *)(uintptr_t)(fd_va + noff), 260, "%s", de->d_name);
         return 0;
     }
     return -1;
 }
-static void w_wfindfirst64i32(CPU64 *c, void *ud) {
-    (void)ud;
+static void w_wfindfirst_impl(CPU64 *c, int is_64, int is_wide) {
     if (!c->rcx || !c->rdx) { c->rax = (uint64_t)-1; return; }
     char u8[1024], px[1024];
     win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
@@ -954,7 +968,7 @@ static void w_wfindfirst64i32(CPU64 *c, void *ud) {
     }
     if (strcmp(fh->pat, "*.*") == 0) strcpy(fh->pat, "*");
     fh->dir = opendir(fh->dir_path);
-    if (!fh->dir || ucrt_fill_wfind(fh, c->rdx) != 0) {
+    if (!fh->dir || ucrt_fill_wfind(fh, c->rdx, is_64, is_wide) != 0) {
         if (fh->dir) closedir(fh->dir);
         free(fh);
         errno = ENOENT;
@@ -963,12 +977,15 @@ static void w_wfindfirst64i32(CPU64 *c, void *ud) {
     }
     c->rax = (uint64_t)(uintptr_t)fh;
 }
-static void w_wfindnext64i32(CPU64 *c, void *ud) {
-    (void)ud;
+static void w_wfindfirst64i32(CPU64 *c, void *ud) { (void)ud; w_wfindfirst_impl(c, 0, 1); }
+static void w_wfindfirst64(CPU64 *c, void *ud)    { (void)ud; w_wfindfirst_impl(c, 1, 1); }
+static void w_wfindnext_impl(CPU64 *c, int is_64, int is_wide) {
     UcrtFindHandle *fh = (UcrtFindHandle *)(uintptr_t)c->rcx;
     if (!fh || !fh->dir || !c->rdx) { c->rax = (uint64_t)-1; return; }
-    c->rax = (ucrt_fill_wfind(fh, c->rdx) == 0) ? 0ULL : (uint64_t)-1;
+    c->rax = (ucrt_fill_wfind(fh, c->rdx, is_64, is_wide) == 0) ? 0ULL : (uint64_t)-1;
 }
+static void w_wfindnext64i32(CPU64 *c, void *ud) { (void)ud; w_wfindnext_impl(c, 0, 1); }
+static void w_wfindnext64(CPU64 *c, void *ud)    { (void)ud; w_wfindnext_impl(c, 1, 1); }
 static void w_findclose(CPU64 *c, void *ud) {
     (void)ud;
     UcrtFindHandle *fh = (UcrtFindHandle *)(uintptr_t)c->rcx;
@@ -1363,41 +1380,22 @@ static void w_crt_fputws(CPU64 *c, void *ud) {
     char u8[2048]; win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     c->rax = (fputs(u8, fp) >= 0) ? 0ULL : (uint64_t)-1;
 }
-static void w_crt_findfirst_a(CPU64 *c, void *ud) {
-    (void)ud;
+static void w_crt_findfirst_a_impl(CPU64 *c, int is_64) {
     if (!c->rcx || !c->rdx) { c->rax = (uint64_t)-1; return; }
     uint16_t wpat[1024];
     win32_u8_to_w16((const char *)(uintptr_t)c->rcx, wpat, 1024);
     uint64_t saved = c->rcx;
     c->rcx = (uint64_t)(uintptr_t)wpat;
-    w_wfindfirst64i32(c, NULL);
+    w_wfindfirst_impl(c, is_64, 0);
     c->rcx = saved;
-    if (c->rax != (uint64_t)-1) {
-        char n8[260]; win32_w16_to_u8((const uint16_t *)(uintptr_t)(c->rdx + 36), n8, sizeof(n8));
-        memcpy((void *)(uintptr_t)(c->rdx + 36), n8, strlen(n8) + 1);
-    }
 }
-static void w_crt_findnext_a(CPU64 *c, void *ud) {
-    (void)ud;
-    w_wfindnext64i32(c, NULL);
-    if (c->rax == 0 && c->rdx) {
-        char n8[260]; win32_w16_to_u8((const uint16_t *)(uintptr_t)(c->rdx + 36), n8, sizeof(n8));
-        memcpy((void *)(uintptr_t)(c->rdx + 36), n8, strlen(n8) + 1);
-    }
+static void w_crt_findfirst_a(CPU64 *c, void *ud)   { (void)ud; w_crt_findfirst_a_impl(c, 0); }
+static void w_crt_findfirst64_a(CPU64 *c, void *ud) { (void)ud; w_crt_findfirst_a_impl(c, 1); }
+static void w_crt_findnext_a_impl(CPU64 *c, int is_64) {
+    w_wfindnext_impl(c, is_64, 0);
 }
-static void w_stdio_vsnwprintf_s(CPU64 *c, void *ud) {
-    (void)ud;
-    /* (opts, buf, bufsz, maxcnt, fmt, locale, va) */
-    uint16_t *wdst = (uint16_t *)(uintptr_t)c->rdx;
-    size_t bsz = (size_t)c->r8;
-    const uint16_t *wfmt = (const uint16_t *)(uintptr_t)win64_arg_i(c, 4);
-    uint64_t va = win64_arg_i(c, 6);
-    char fmt8[1024], out8[4096];
-    win32_w16_to_u8(wfmt, fmt8, sizeof(fmt8));
-    int n = win32_vfmt(out8, sizeof(out8), fmt8, va);
-    if (wdst && bsz > 0) win32_u8_to_w16(out8, wdst, bsz);
-    c->rax = (uint64_t)(int64_t)n;
-}
+static void w_crt_findnext_a(CPU64 *c, void *ud)   { (void)ud; w_crt_findnext_a_impl(c, 0); }
+static void w_crt_findnext64_a(CPU64 *c, void *ud) { (void)ud; w_crt_findnext_a_impl(c, 1); }
 
 void rt_register_win32_ucrt(void) {
     #define REG(name, fn) rt_register_shim(name, fn, NULL)
@@ -1618,10 +1616,9 @@ void rt_register_win32_ucrt(void) {
     REG("_chsize_s", w_crt_chsize_s); REG("_telli64", w_crt_telli64);
     REG("_fstat64i32", w_crt_fstat64i32); REG("_fsopen", w_crt_fsopen);
     REG("fputws", w_crt_fputws); REG("fgetwc", w_u_ret0); REG("getchar", w_u_ret0);
-    REG("__stdio_common_vsnwprintf_s", w_stdio_vsnwprintf_s);
-    REG("_findfirst64", w_crt_findfirst_a); REG("_findnext64", w_crt_findnext_a);
+    REG("_findfirst64", w_crt_findfirst64_a); REG("_findnext64", w_crt_findnext64_a);
     REG("_findfirst64i32", w_crt_findfirst_a); REG("_findnext64i32", w_crt_findnext_a);
-    REG("_wfindfirst64", w_wfindfirst64i32); REG("_wfindnext64", w_wfindnext64i32);
+    REG("_wfindfirst64", w_wfindfirst64); REG("_wfindnext64", w_wfindnext64);
     REG("_getdrive", w_u_ret1); REG("_umask", w_u_ret0); REG("_wchmod", w_u_ret0);
     REG("_kbhit", w_u_ret0); REG("_open_osfhandle", w_u_ret0); REG("_sopen", w_u_ret0); REG("_sopen_s", w_u_ret0);
     REG("_wfreopen", w_u_ret0); REG("_mktemp_s", w_u_ret0); REG("_splitpath_s", w_u_ret0);

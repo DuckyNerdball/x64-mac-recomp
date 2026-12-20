@@ -42,10 +42,35 @@ static int x86_vformat(char *out, size_t cap, const char *fmt, const CPU64 *c, i
         }
         p++;
         if (*p == '%') { if (pos + 1 < cap) out[pos++] = '%'; continue; }
-        char spec[32];
+        char spec[64];
         size_t si = 0;
         spec[si++] = '%';
-        while (*p && strchr("-+ #0123456789.*", *p) && si + 3 < sizeof(spec)) spec[si++] = *p++;
+        while (*p && strchr("-+ #0", *p) && si + 16 < sizeof(spec)) spec[si++] = *p++;
+        if (*p == '*') {
+            int64_t w = (int32_t)x86_arg(c, arg_idx++);
+            if (w < 0) { spec[si++] = '-'; w = -w; }
+            if (w > 1000) w = 1000;
+            int wn = snprintf(spec + si, sizeof(spec) - si - 4, "%lld", (long long)w);
+            if (wn > 0 && (size_t)wn < sizeof(spec) - si - 4) si += (size_t)wn;
+            p++;
+        } else {
+            while (*p >= '0' && *p <= '9' && si + 16 < sizeof(spec)) spec[si++] = *p++;
+        }
+        if (*p == '.') {
+            p++;
+            if (*p == '*') {
+                int64_t pr = (int32_t)x86_arg(c, arg_idx++);
+                if (pr >= 0) {
+                    if (pr > 1000) pr = 1000;
+                    int pn = snprintf(spec + si, sizeof(spec) - si - 4, ".%lld", (long long)pr);
+                    if (pn > 0 && (size_t)pn < sizeof(spec) - si - 4) si += (size_t)pn;
+                }
+                p++;
+            } else {
+                if (si + 4 < sizeof(spec)) spec[si++] = '.';
+                while (*p >= '0' && *p <= '9' && si + 16 < sizeof(spec)) spec[si++] = *p++;
+            }
+        }
         int is_ll = 0;
         while (*p == 'l' || *p == 'h' || *p == 'z') {
             if (*p == 'l') is_ll++;
@@ -90,7 +115,10 @@ static int x86_vformat(char *out, size_t cap, const char *fmt, const CPU64 *c, i
                 else { spec[si++] = conv; spec[si] = '\0'; n = snprintf(tmp, sizeof(tmp), spec, v); }
             }
         }
-        for (int i = 0; i < n && pos + 1 < cap; i++) out[pos++] = tmp[i];
+        if (n > 0) {
+            if (n > (int)sizeof(tmp) - 1) n = (int)sizeof(tmp) - 1;
+            for (int i = 0; i < n && pos + 1 < cap; i++) out[pos++] = tmp[i];
+        }
     }
     if (cap) out[pos] = '\0';
     return (int)pos;
@@ -110,7 +138,10 @@ static void s32_sprintf(CPU64 *c, void *ud) {
     uint32_t dst = x86_arg(c, 0);
     char buf[4096];
     int n = x86_vformat(buf, sizeof(buf), x86_cstr(x86_arg(c, 1)), c, 2);
-    if (dst) memcpy(RT_PTR(dst), buf, (size_t)n + 1);
+    if (n < 0) n = 0;
+    if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+    if (dst && (uint64_t)dst + (uint64_t)n + 1ULL <= 0x100000000ULL)
+        memcpy(RT_PTR(dst), buf, (size_t)n + 1);
     c->rax = (uint32_t)n;
 }
 static void s32_snprintf(CPU64 *c, void *ud) {
@@ -248,7 +279,7 @@ typedef struct { int used, fd; } File32Slot;
 typedef struct { int used; DIR *dir; char dirpath[512]; char pat[256]; } Find32Slot;
 typedef struct { int used, fd; uint32_t size; } Map32Slot;
 typedef struct {
-    int used, done, suspended;
+    int used, done, closed, suspended;
     pthread_t pt;
     uint32_t entry, param, exit_code, tid;
 } Thr32Slot;
@@ -277,7 +308,11 @@ static Reg32Val   g_reg32_vals[REG32_MAX_VALS];
 static pthread_mutex_t g_f32_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_sync32_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_sync32_cv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_slist32_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_cs32_pool[CS32_MAX];
+static uint32_t        g_cs32_free[CS32_MAX];
+static uint32_t        g_cs32_free_top = 0;
+static uint8_t         g_cs32_inited[CS32_MAX];
 static uint32_t        g_cs32_next = 0;
 static pthread_mutex_t g_cs32_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -448,6 +483,8 @@ static void w32_FlushFileBuffers(CPU64 *c, void *ud) {
 static void w32_CloseHandle(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t h = x86_arg(c, 0); stdcall_clean(c, 1);
+    pthread_t detach_pt = (pthread_t)0;
+    int do_detach = 0;
     pthread_mutex_lock(&g_f32_mu);
     if (h >= F32_HANDLE_BASE && h < F32_HANDLE_BASE + F32_MAX_FILES) {
         File32Slot *s = &g_f32[h - F32_HANDLE_BASE];
@@ -455,7 +492,16 @@ static void w32_CloseHandle(CPU64 *c, void *ud) {
     } else if (h >= MAP32_BASE && h < MAP32_BASE + MAP32_MAX) {
         g_map32[h - MAP32_BASE].used = 0;
     } else if (h >= THR32_BASE && h < THR32_BASE + THR32_MAX) {
-        g_thr32[h - THR32_BASE].used = 0;
+        pthread_mutex_lock(&g_sync32_mu);
+        Thr32Slot *t = &g_thr32[h - THR32_BASE];
+        if (t->used && !t->closed) {
+            t->closed = 1;
+            detach_pt = t->pt;
+            do_detach = (detach_pt != (pthread_t)0);
+            if (t->done) t->used = 0;
+            pthread_cond_broadcast(&g_sync32_cv);
+        }
+        pthread_mutex_unlock(&g_sync32_mu);
     } else if (h >= SYNC32_BASE && h < SYNC32_BASE + SYNC32_MAX) {
         pthread_mutex_lock(&g_sync32_mu);
         g_sync32[h - SYNC32_BASE].used = 0;
@@ -463,6 +509,7 @@ static void w32_CloseHandle(CPU64 *c, void *ud) {
         pthread_mutex_unlock(&g_sync32_mu);
     }
     pthread_mutex_unlock(&g_f32_mu);
+    if (do_detach) pthread_detach(detach_pt);
     c->rax = 1;
 }
 static void w32_GetFileAttributesA(CPU64 *c, void *ud) {
@@ -757,8 +804,18 @@ static void *thr32_trampoline(void *arg) {
     g_tid32 = t->tid;
     CPU64 tc;
     memset(&tc, 0, sizeof(tc));
+    tc.mxcsr = 0x1F80U;
     uint32_t stk = rt_alloc32(256U * 1024U);
     uint32_t teb = rt_alloc32(4096U);
+    if (!stk || !teb) {
+        pthread_mutex_lock(&g_sync32_mu);
+        t->exit_code = 1U;
+        t->done = 1;
+        if (t->closed) t->used = 0;
+        pthread_cond_broadcast(&g_sync32_cv);
+        pthread_mutex_unlock(&g_sync32_mu);
+        return NULL;
+    }
     W32(teb + 0x00U, 0xFFFFFFFFU);
     W32(teb + 0x04U, stk + 256U * 1024U);
     W32(teb + 0x08U, stk);
@@ -768,9 +825,11 @@ static void *thr32_trampoline(void *arg) {
     tc.fs_base = teb;
     tc.rsp = stk + 256U * 1024U - 64U;
     uint32_t a[1] = { t->param };
-    t->exit_code = t->entry ? rt_invoke_x86(&tc, t->entry, 1, a) : 0U;
+    uint32_t ec = t->entry ? rt_invoke_x86(&tc, t->entry, 1, a) : 0U;
     pthread_mutex_lock(&g_sync32_mu);
+    t->exit_code = ec;
     t->done = 1;
+    if (t->closed) t->used = 0;
     pthread_cond_broadcast(&g_sync32_cv);
     pthread_mutex_unlock(&g_sync32_mu);
     return NULL;
@@ -780,17 +839,24 @@ static void w32_CreateThread(CPU64 *c, void *ud) {
     uint32_t start = x86_arg(c, 2), param = x86_arg(c, 3), flags = x86_arg(c, 4), ptid = x86_arg(c, 5);
     stdcall_clean(c, 6);
     pthread_mutex_lock(&g_f32_mu);
+    pthread_mutex_lock(&g_sync32_mu);
     int slot = -1;
     for (int i = 0; i < THR32_MAX; i++) if (!g_thr32[i].used) { slot = i; break; }
-    if (slot < 0) { pthread_mutex_unlock(&g_f32_mu); c->rax = 0; return; }
+    if (slot < 0) { pthread_mutex_unlock(&g_sync32_mu); pthread_mutex_unlock(&g_f32_mu); c->rax = 0; return; }
     Thr32Slot *t = &g_thr32[slot];
     memset(t, 0, sizeof(*t));
     t->used = 1; t->entry = start; t->param = param;
     t->suspended = (flags & 4U) ? 1 : 0;
     t->tid = __atomic_fetch_add(&g_tid32_next, 1U, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&g_sync32_mu);
     pthread_mutex_unlock(&g_f32_mu);
     if (pthread_create(&t->pt, NULL, thr32_trampoline, t) != 0) {
-        t->used = 0; c->rax = 0; return;
+        pthread_mutex_lock(&g_f32_mu);
+        pthread_mutex_lock(&g_sync32_mu);
+        t->used = 0;
+        pthread_mutex_unlock(&g_sync32_mu);
+        pthread_mutex_unlock(&g_f32_mu);
+        c->rax = 0; return;
     }
     uint32_t h = THR32_BASE + (uint32_t)slot;
     if (ptid) W32(ptid, t->tid);
@@ -877,6 +943,7 @@ static uint32_t w32_wait_multi_impl(uint32_t cnt, uint32_t handles, uint32_t wai
     struct timespec dl;
     if (ms != 0U && ms != 0xFFFFFFFFU) w32_sync_abs_timeout(ms, &dl);
     pthread_mutex_lock(&g_sync32_mu);
+    int timed_out = 0;
     for (;;) {
         if (wait_all) {
             int all = 1;
@@ -895,11 +962,11 @@ static uint32_t w32_wait_multi_impl(uint32_t cnt, uint32_t handles, uint32_t wai
                 }
             }
         }
-        if (ms == 0U) { pthread_mutex_unlock(&g_sync32_mu); return 0x102U; }
+        if (ms == 0U || timed_out) { pthread_mutex_unlock(&g_sync32_mu); return 0x102U; }
         int rc = (ms == 0xFFFFFFFFU)
             ? pthread_cond_wait(&g_sync32_cv, &g_sync32_mu)
             : pthread_cond_timedwait(&g_sync32_cv, &g_sync32_mu, &dl);
-        if (rc == ETIMEDOUT) { pthread_mutex_unlock(&g_sync32_mu); return 0x102U; }
+        if (rc == ETIMEDOUT) timed_out = 1;
     }
 }
 static void w32_WaitForSingleObject(CPU64 *c, void *ud) {
@@ -924,38 +991,35 @@ static void w32_WaitForMultipleObjectsEx(CPU64 *c, void *ud) {
     stdcall_clean(c, 5);
     c->rax = w32_wait_multi_impl(cnt, hs, all, ms);
 }
-static uint32_t w32_sync_alloc(int kind, const char *name, int *existed) {
+static uint32_t w32_sync_alloc_locked(int kind, const char *name, int *existed) {
     if (existed) *existed = 0;
-    pthread_mutex_lock(&g_sync32_mu);
     if (name && name[0]) {
         for (int i = 0; i < SYNC32_MAX; i++) {
             if (g_sync32[i].used && g_sync32[i].kind == kind && strcmp(g_sync32[i].name, name) == 0) {
                 if (existed) *existed = 1;
-                pthread_mutex_unlock(&g_sync32_mu);
                 return SYNC32_BASE + (uint32_t)i;
             }
         }
     }
     int slot = -1;
     for (int i = 0; i < SYNC32_MAX; i++) if (!g_sync32[i].used) { slot = i; break; }
-    if (slot < 0) { pthread_mutex_unlock(&g_sync32_mu); return 0; }
+    if (slot < 0) return 0;
     memset(&g_sync32[slot], 0, sizeof(g_sync32[slot]));
     g_sync32[slot].used = 1;
     g_sync32[slot].kind = kind;
     if (name && name[0]) snprintf(g_sync32[slot].name, sizeof(g_sync32[slot].name), "%s", name);
-    pthread_mutex_unlock(&g_sync32_mu);
     return SYNC32_BASE + (uint32_t)slot;
 }
 static void w32_CreateEventCommon(CPU64 *c, uint32_t manual, uint32_t init, const char *name) {
     int existed = 0;
-    uint32_t h = w32_sync_alloc(SYNC32_EVENT, name, &existed);
+    pthread_mutex_lock(&g_sync32_mu);
+    uint32_t h = w32_sync_alloc_locked(SYNC32_EVENT, name, &existed);
     if (h && !existed) {
-        pthread_mutex_lock(&g_sync32_mu);
         Sync32Slot *s = &g_sync32[h - SYNC32_BASE];
         s->manual_reset = manual ? 1 : 0;
         s->signaled = init ? 1 : 0;
-        pthread_mutex_unlock(&g_sync32_mu);
     }
+    pthread_mutex_unlock(&g_sync32_mu);
     g_last_err32 = existed ? 183U : 0U;
     c->rax = h;
 }
@@ -1018,14 +1082,15 @@ static void w32_CreateSemaphoreA(CPU64 *c, void *ud) {
     int32_t init = (int32_t)x86_arg(c, 1), maxc = (int32_t)x86_arg(c, 2);
     uint32_t nm = x86_arg(c, 3); stdcall_clean(c, 4);
     int existed = 0;
-    uint32_t h = w32_sync_alloc(SYNC32_SEM, nm ? x86_cstr(nm) : NULL, &existed);
+    pthread_mutex_lock(&g_sync32_mu);
+    uint32_t h = w32_sync_alloc_locked(SYNC32_SEM, nm ? x86_cstr(nm) : NULL, &existed);
     if (h && !existed) {
-        pthread_mutex_lock(&g_sync32_mu);
         Sync32Slot *s = &g_sync32[h - SYNC32_BASE];
-        s->count = init > 0 ? init : 0;
         s->max_count = maxc > 0 ? maxc : 1;
-        pthread_mutex_unlock(&g_sync32_mu);
+        s->count = init > 0 ? init : 0;
+        if (s->count > s->max_count) s->count = s->max_count;
     }
+    pthread_mutex_unlock(&g_sync32_mu);
     g_last_err32 = existed ? 183U : 0U;
     c->rax = h;
 }
@@ -1039,7 +1104,7 @@ static void w32_ReleaseSemaphore(CPU64 *c, void *ud) {
         Sync32Slot *s = &g_sync32[h - SYNC32_BASE];
         if (s->used && s->kind == SYNC32_SEM) {
             if (pprev) W32(pprev, (uint32_t)s->count);
-            if (rel > 0 && s->count + rel <= s->max_count) {
+            if (rel > 0 && s->count <= s->max_count && rel <= s->max_count - s->count) {
                 s->count += rel;
                 pthread_cond_broadcast(&g_sync32_cv);
             } else ok = 0;
@@ -1050,14 +1115,15 @@ static void w32_ReleaseSemaphore(CPU64 *c, void *ud) {
 }
 static void w32_CreateMutexCommon(CPU64 *c, uint32_t init_own, const char *name) {
     int existed = 0;
-    uint32_t h = w32_sync_alloc(SYNC32_MUTEX, name, &existed);
+    uint32_t tid = init_own ? w32_cur_tid() : 0;
+    pthread_mutex_lock(&g_sync32_mu);
+    uint32_t h = w32_sync_alloc_locked(SYNC32_MUTEX, name, &existed);
     if (h && !existed && init_own) {
-        pthread_mutex_lock(&g_sync32_mu);
         Sync32Slot *s = &g_sync32[h - SYNC32_BASE];
-        s->owner_tid = w32_cur_tid();
+        s->owner_tid = tid;
         s->lock_count = 1;
-        pthread_mutex_unlock(&g_sync32_mu);
     }
+    pthread_mutex_unlock(&g_sync32_mu);
     g_last_err32 = existed ? 183U : 0U;
     c->rax = h;
 }
@@ -1076,22 +1142,30 @@ static void w32_CreateMutexW(CPU64 *c, void *ud) {
 static void w32_ReleaseMutex(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t h = x86_arg(c, 0); stdcall_clean(c, 1);
+    int ok = 1;
     if (h >= SYNC32_BASE && h < SYNC32_BASE + SYNC32_MAX) {
         pthread_mutex_lock(&g_sync32_mu);
         Sync32Slot *s = &g_sync32[h - SYNC32_BASE];
-        if (s->used && s->kind == SYNC32_MUTEX && s->lock_count > 0) {
-            if (--s->lock_count == 0) { s->owner_tid = 0; pthread_cond_broadcast(&g_sync32_cv); }
+        if (s->used && s->kind == SYNC32_MUTEX) {
+            if (s->lock_count > 0 && s->owner_tid == w32_cur_tid()) {
+                if (--s->lock_count == 0) { s->owner_tid = 0; pthread_cond_broadcast(&g_sync32_cv); }
+            } else {
+                ok = 0;
+            }
         }
         pthread_mutex_unlock(&g_sync32_mu);
     }
-    c->rax = 1;
+    c->rax = (uint32_t)ok;
 }
 static void w32_GetExitCodeThread(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t h = x86_arg(c, 0), out = x86_arg(c, 1); stdcall_clean(c, 2);
     uint32_t ec = 0;
-    if (h >= THR32_BASE && h < THR32_BASE + THR32_MAX && g_thr32[h - THR32_BASE].used) {
-        ec = g_thr32[h - THR32_BASE].done ? g_thr32[h - THR32_BASE].exit_code : 259U /* STILL_ACTIVE */;
+    if (h >= THR32_BASE && h < THR32_BASE + THR32_MAX) {
+        pthread_mutex_lock(&g_sync32_mu);
+        Thr32Slot *t = &g_thr32[h - THR32_BASE];
+        if (t->used) ec = t->done ? t->exit_code : 259U /* STILL_ACTIVE */;
+        pthread_mutex_unlock(&g_sync32_mu);
     }
     if (out) W32(out, ec);
     c->rax = 1;
@@ -1690,7 +1764,12 @@ static void w32_GlobalMemoryStatusEx(CPU64 *c, void *ud) {
 static void w32_InterlockedXchgAdd(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t p = x86_arg(c, 0), v = x86_arg(c, 1); stdcall_clean(c, 2);
-    uint32_t old = p ? R32(p) : 0; if (p) W32(p, old + v); c->rax = old;
+    uint32_t old = 0;
+    if (p) {
+        if ((p & 3U) == 0) old = __atomic_fetch_add((uint32_t *)RT_PTR(p), v, __ATOMIC_SEQ_CST);
+        else { pthread_mutex_lock(&g_slist32_mu); old = R32(p); W32(p, old + v); pthread_mutex_unlock(&g_slist32_mu); }
+    }
+    c->rax = old;
 }
 static void w32_GetComputerOrUser(CPU64 *c, void *ud) {
     (void)ud;
@@ -1990,32 +2069,50 @@ static void w32_GetSystemTime(CPU64 *c, void *ud) {
 static void w32_SwitchToThread(CPU64 *c, void *ud) { (void)ud; sched_yield(); c->rax = 1; }
 static void w32_ExitThread(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->halted = 1; }
 static void w32_FreeLibraryAndExitThread(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 2); c->halted = 1; }
-static void w32_InitializeSListHead(CPU64 *c, void *ud) { (void)ud; uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1); if (p) { W32(p, 0); W32(p + 4, 0); } }
+static void w32_InitializeSListHead(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
+    if (!p) return;
+    pthread_mutex_lock(&g_slist32_mu);
+    W32(p, 0); W32(p + 4, 0);
+    pthread_mutex_unlock(&g_slist32_mu);
+}
 static void w32_InterlockedPushEntrySList(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t h = x86_arg(c, 0), e = x86_arg(c, 1); stdcall_clean(c, 2);
     if (!h || !e) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_slist32_mu);
     uint32_t prev = R32(h); W32(e, prev); W32(h, e); W16(h + 4, (uint16_t)(R16(h + 4) + 1U));
+    pthread_mutex_unlock(&g_slist32_mu);
     c->rax = prev;
 }
 static void w32_InterlockedPopEntrySList(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t h = x86_arg(c, 0); stdcall_clean(c, 1);
     if (!h) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_slist32_mu);
     uint32_t head = R32(h);
     if (head) { W32(h, R32(head)); uint16_t d = R16(h + 4); if (d) W16(h + 4, (uint16_t)(d - 1U)); }
+    pthread_mutex_unlock(&g_slist32_mu);
     c->rax = head;
 }
 static void w32_InterlockedFlushSList(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t h = x86_arg(c, 0); stdcall_clean(c, 1);
     if (!h) { c->rax = 0; return; }
-    uint32_t head = R32(h); W32(h, 0); W16(h + 4, 0); c->rax = head;
+    pthread_mutex_lock(&g_slist32_mu);
+    uint32_t head = R32(h); W32(h, 0); W16(h + 4, 0);
+    pthread_mutex_unlock(&g_slist32_mu);
+    c->rax = head;
 }
 static void w32_QueryDepthSList(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t h = x86_arg(c, 0); stdcall_clean(c, 1);
-    c->rax = h ? R16(h + 4) : 0U;
+    if (!h) { c->rax = 0U; return; }
+    pthread_mutex_lock(&g_slist32_mu);
+    uint32_t d = R16(h + 4);
+    pthread_mutex_unlock(&g_slist32_mu);
+    c->rax = d;
 }
 static void w32_ret0_7(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 7); c->rax = 0; }
 static void w32_cdecl_empty_str(CPU64 *c, void *ud) {
@@ -2189,14 +2286,22 @@ static pthread_mutex_t *w32_cs_get(uint32_t cs_va) {
         pthread_mutex_unlock(&g_cs32_alloc_mu);
         return &g_cs32_pool[tag & 0xFFFFU];
     }
-    uint32_t idx = g_cs32_next;
-    if (idx >= CS32_MAX) { pthread_mutex_unlock(&g_cs32_alloc_mu); return NULL; }
-    g_cs32_next++;
-    pthread_mutexattr_t attr;
-    pthread_mutexattr_init(&attr);
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&g_cs32_pool[idx], &attr);
-    pthread_mutexattr_destroy(&attr);
+    uint32_t idx;
+    if (g_cs32_free_top > 0) {
+        idx = g_cs32_free[--g_cs32_free_top];
+    } else {
+        idx = g_cs32_next;
+        if (idx >= CS32_MAX) { pthread_mutex_unlock(&g_cs32_alloc_mu); return NULL; }
+        g_cs32_next++;
+    }
+    if (!g_cs32_inited[idx]) {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&g_cs32_pool[idx], &attr);
+        pthread_mutexattr_destroy(&attr);
+        g_cs32_inited[idx] = 1;
+    }
     W32(cs_va + 16U, CS32_TAG | idx);
     pthread_mutex_unlock(&g_cs32_alloc_mu);
     return &g_cs32_pool[idx];
@@ -2227,7 +2332,17 @@ static void w32_LeaveCs(CPU64 *c, void *ud) {
 static void w32_DeleteCs(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
-    if (p) W32(p + 16U, 0U);
+    if (!p) return;
+    pthread_mutex_lock(&g_cs32_alloc_mu);
+    uint32_t tag = R32(p + 16U);
+    if ((tag & 0xFFFF0000U) == CS32_TAG) {
+        uint32_t idx = tag & 0xFFFFU;
+        if (idx < CS32_MAX && g_cs32_inited[idx] && g_cs32_free_top < CS32_MAX) {
+            g_cs32_free[g_cs32_free_top++] = idx;
+        }
+    }
+    W32(p + 16U, 0U);
+    pthread_mutex_unlock(&g_cs32_alloc_mu);
 }
 
 static void w32_GetSystemTimeAsFileTime(CPU64 *c, void *ud) {
@@ -2652,22 +2767,44 @@ static void w32_RaiseException(CPU64 *c, void *ud) {
 static void w32_InterlockedInc(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
-    uint32_t v = p ? (R32(p) + 1U) : 0; if (p) W32(p, v); c->rax = v;
+    uint32_t v = 0;
+    if (p) {
+        if ((p & 3U) == 0) v = __atomic_add_fetch((uint32_t *)RT_PTR(p), 1U, __ATOMIC_SEQ_CST);
+        else { pthread_mutex_lock(&g_slist32_mu); v = R32(p) + 1U; W32(p, v); pthread_mutex_unlock(&g_slist32_mu); }
+    }
+    c->rax = v;
 }
 static void w32_InterlockedDec(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
-    uint32_t v = p ? (R32(p) - 1U) : 0; if (p) W32(p, v); c->rax = v;
+    uint32_t v = 0;
+    if (p) {
+        if ((p & 3U) == 0) v = __atomic_sub_fetch((uint32_t *)RT_PTR(p), 1U, __ATOMIC_SEQ_CST);
+        else { pthread_mutex_lock(&g_slist32_mu); v = R32(p) - 1U; W32(p, v); pthread_mutex_unlock(&g_slist32_mu); }
+    }
+    c->rax = v;
 }
 static void w32_InterlockedXchg(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t p = x86_arg(c, 0), nv = x86_arg(c, 1); stdcall_clean(c, 2);
-    uint32_t old = p ? R32(p) : 0; if (p) W32(p, nv); c->rax = old;
+    uint32_t old = 0;
+    if (p) {
+        if ((p & 3U) == 0) old = __atomic_exchange_n((uint32_t *)RT_PTR(p), nv, __ATOMIC_SEQ_CST);
+        else { pthread_mutex_lock(&g_slist32_mu); old = R32(p); W32(p, nv); pthread_mutex_unlock(&g_slist32_mu); }
+    }
+    c->rax = old;
 }
 static void w32_InterlockedCmpXchg(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t p = x86_arg(c, 0), nv = x86_arg(c, 1), cmp = x86_arg(c, 2); stdcall_clean(c, 3);
-    uint32_t old = p ? R32(p) : 0; if (p && old == cmp) W32(p, nv); c->rax = old;
+    uint32_t old = cmp;
+    if (p) {
+        if ((p & 3U) == 0) __atomic_compare_exchange_n((uint32_t *)RT_PTR(p), &old, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        else { pthread_mutex_lock(&g_slist32_mu); old = R32(p); if (old == cmp) W32(p, nv); pthread_mutex_unlock(&g_slist32_mu); }
+    } else {
+        old = 0;
+    }
+    c->rax = old;
 }
 static void w32_ret0_0(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
 static void w32_ret0_1(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 0; }

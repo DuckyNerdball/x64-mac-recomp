@@ -1140,9 +1140,6 @@ def lift_sse(insn: Insn) -> Optional[str]:
     if m == "phaddd":
         d = f"c->{REG_INFO[ops[0]][0]}"
         return f"{{ Xmm128 _a={d}, _b={read_xmm128(ops[1], nr)}; {d}.d[0]=_a.d[0]+_a.d[1]; {d}.d[1]=_a.d[2]+_a.d[3]; {d}.d[2]=_b.d[0]+_b.d[1]; {d}.d[3]=_b.d[2]+_b.d[3]; }}"
-    if m == "psignw":
-        d = f"c->{REG_INFO[ops[0]][0]}"
-        return f"{{ Xmm128 _s={read_xmm128(ops[1], nr)}; for (int _i=0;_i<8;_i++) {{ int16_t _k=_s.sw[_i]; {d}.sw[_i]=_k<0?(int16_t)(-{d}.sw[_i]):(_k==0?0:{d}.sw[_i]); }} }}"
     if m == "phminposuw":
         d = f"c->{REG_INFO[ops[0]][0]}"
         return f"{{ Xmm128 _s={read_xmm128(ops[1], nr)}; uint16_t _mv=_s.w[0], _mi=0; for (uint16_t _i=1;_i<8;_i++) if (_s.w[_i]<_mv) {{ _mv=_s.w[_i]; _mi=_i; }} memset(&{d},0,16); {d}.w[0]=_mv; {d}.w[1]=_mi; }}"
@@ -1195,15 +1192,15 @@ def lift_sse(insn: Insn) -> Optional[str]:
         cnt_map = {"w": (8, 16), "d": (4, 32), "q": (2, 64)}
         lanes, bits = cnt_map[sz]
         d = f"c->{REG_INFO[ops[0]][0]}"
-        sh = f"{parse_imm(ops[1])}U" if parse_imm(ops[1]) is not None else f"(unsigned)({read_xmm128(ops[1], nr)}.q[0])"
+        sh = f"{parse_imm(ops[1])}ULL" if parse_imm(ops[1]) is not None else f"({read_xmm128(ops[1], nr)}.q[0])"
         op_s = "<<" if is_l else ">>"
-        return f"{{ unsigned _sh = {sh}; for (int _i=0; _i<{lanes}; _i++) {d}.{sz}[_i] = (_sh >= {bits}) ? 0 : ({d}.{sz}[_i] {op_s} _sh); }}"
+        return f"{{ uint64_t _sh = {sh}; for (int _i=0; _i<{lanes}; _i++) {d}.{sz}[_i] = (_sh >= {bits}ULL) ? 0 : ({d}.{sz}[_i] {op_s} _sh); }}"
     if m in ("psraw", "psrad"):
         sz = m[-1]
         lanes, bits, sf = (8, 16, "sw") if sz == "w" else (4, 32, "sd")
         d = f"c->{REG_INFO[ops[0]][0]}"
-        sh = f"{parse_imm(ops[1])}U" if parse_imm(ops[1]) is not None else f"(unsigned)({read_xmm128(ops[1], nr)}.q[0])"
-        return f"{{ unsigned _sh = {sh}; if (_sh >= {bits}) _sh = {bits - 1}; for (int _i=0; _i<{lanes}; _i++) {d}.{sf}[_i] >>= _sh; }}"
+        sh = f"{parse_imm(ops[1])}ULL" if parse_imm(ops[1]) is not None else f"({read_xmm128(ops[1], nr)}.q[0])"
+        return f"{{ uint64_t _sh = {sh}; if (_sh >= {bits}ULL) _sh = {bits - 1}ULL; for (int _i=0; _i<{lanes}; _i++) {d}.{sf}[_i] >>= _sh; }}"
     if m == "pshufb":
         d = f"c->{REG_INFO[ops[0]][0]}"
         if ops[0].startswith("mm"):
@@ -1750,11 +1747,12 @@ def lift_avx512(insn: Insn) -> Optional[str]:
                 lines = ["{ uint64_t _out = 0;"]
                 if mask_k is not None:
                     lines.append(f"uint64_t _km = c->kreg[{mask_k}];")
+                ct = "uint64_t" if is_uns else "int64_t"
                 for k in range(nc):
                     lines.append(f"Xmm128 _a{k} = {asrc[k]}, _b{k} = {bsrc[k]};")
                     km_chk = f"((_km >> ({k * per} + _i)) & 1ULL) && " if mask_k is not None else ""
                     lines.append(
-                        f"for (int _i=0; _i<{per}; _i++) {{ uint64_t _a = (uint64_t)_a{k}.{fld}[_i], _b = (uint64_t)_b{k}.{fld}[_i]; "
+                        f"for (int _i=0; _i<{per}; _i++) {{ {ct} _a = ({ct})_a{k}.{fld}[_i], _b = ({ct})_b{k}.{fld}[_i]; "
                         f"if ({km_chk}({cond_expr})) _out |= (1ULL << ({k * per} + _i)); }}"
                     )
                 lines.append(f"c->kreg[{ki}] = _out; }}")
@@ -3099,8 +3097,8 @@ def lift_insn(
         return f"push64(c, {v});"
     if m == "pop":
         if is_arch32:
-            return f"{write_op(ops[0], 32, 'pop32(c)', nr)};"
-        return f"{write_op(ops[0], 64, 'pop64(c)', nr)};"
+            return f"{{ uint32_t _pv = pop32(c); {write_op(ops[0], 32, '_pv', nr)}; }}"
+        return f"{{ uint64_t _pv = pop64(c); {write_op(ops[0], 64, '_pv', nr)}; }}"
     if m == "leave":
         if is_arch32:
             return "c->rsp = (uint32_t)c->rbp; c->rbp = pop32(c);"
@@ -3497,13 +3495,13 @@ def lift_insn(
                 f"{{ uint64_t _cnt = ({cnt}) & {cmask}U; if (_cnt) {{ "
                 f"uint64_t _a = {d}, _b = {s}; "
                 f"uint64_t _r = (_cnt >= {w}) ? 0 : ((_a << _cnt) | (_b >> ({w} - _cnt))); "
-                f"c->cf = (uint8_t)((_a >> ({w} - _cnt)) & 1); f_logic(c, _r, {w}); {write_op(ops[0], w, '_r', nr)}; }} }}"
+                f"uint8_t _cf = (uint8_t)((_a >> ({w} - _cnt)) & 1); f_logic(c, _r, {w}); c->cf = _cf; {write_op(ops[0], w, '_r', nr)}; }} }}"
             )
         return (
             f"{{ uint64_t _cnt = ({cnt}) & {cmask}U; if (_cnt) {{ "
             f"uint64_t _a = {d}, _b = {s}; "
             f"uint64_t _r = (_cnt >= {w}) ? 0 : ((_a >> _cnt) | (_b << ({w} - _cnt))); "
-            f"c->cf = (uint8_t)((_a >> (_cnt - 1)) & 1); f_logic(c, _r, {w}); {write_op(ops[0], w, '_r', nr)}; }} }}"
+            f"uint8_t _cf = (uint8_t)((_a >> (_cnt - 1)) & 1); f_logic(c, _r, {w}); c->cf = _cf; {write_op(ops[0], w, '_r', nr)}; }} }}"
         )
 
     if m == "crc32":
@@ -3600,20 +3598,33 @@ def lift_insn(
         w = op_width(ops[0], nr) or 64
         b = read_op(ops[1], w, nr)
         pm = parse_mem(ops[0], nr)
-        if pm is not None and parse_imm(ops[1]) is None:
+        imm_b = parse_imm(ops[1])
+        if pm is not None and (imm_b is None or pfx == "lock"):
             st = {16: "int16_t", 32: "int32_t", 64: "int64_t"}.get(w, "int64_t")
             ea = pm[1]
+            bo_expr = f"(int64_t)({imm_b & (w - 1)}U)" if imm_b is not None else f"(int64_t)({st})({b})"
             if m == "bt":
                 return (
-                    f"{{ int64_t _bo = (int64_t)({st})({b}); "
-                    f"int64_t _by = (_bo >= 0) ? (_bo / 8) : ((_bo - 7) / 8); "
+                    f"{{ int64_t _bo = {bo_expr}; "
+                    f"int64_t _by = (_bo >= 0) ? (_bo / 8) : (((_bo + 1) / 8) - 1); "
                     f"uint64_t _ea = (uint64_t)({ea}) + (uint64_t)_by; "
                     f"c->cf = (uint8_t)((R8(_ea) >> ((uint64_t)_bo & 7U)) & 1U); }}"
                 )
+            if pfx == "lock":
+                afn = {"bts": "__atomic_fetch_or", "btr": "__atomic_fetch_and", "btc": "__atomic_fetch_xor"}[m]
+                amk = "(uint8_t)(~_mk)" if m == "btr" else "_mk"
+                return (
+                    f"{{ int64_t _bo = {bo_expr}; "
+                    f"int64_t _by = (_bo >= 0) ? (_bo / 8) : (((_bo + 1) / 8) - 1); "
+                    f"uint64_t _ea = (uint64_t)({ea}) + (uint64_t)_by; "
+                    f"uint8_t _mk = (uint8_t)(1U << ((uint64_t)_bo & 7U)); "
+                    f"uint8_t _v = {afn}((uint8_t *)RT_PTR(_ea), {amk}, __ATOMIC_SEQ_CST); "
+                    f"c->cf = ((_v & _mk) != 0); }}"
+                )
             bit_op = {"bts": "|", "btr": "& ~", "btc": "^"}[m]
             return (
-                f"{{ int64_t _bo = (int64_t)({st})({b}); "
-                f"int64_t _by = (_bo >= 0) ? (_bo / 8) : ((_bo - 7) / 8); "
+                f"{{ int64_t _bo = {bo_expr}; "
+                f"int64_t _by = (_bo >= 0) ? (_bo / 8) : (((_bo + 1) / 8) - 1); "
                 f"uint64_t _ea = (uint64_t)({ea}) + (uint64_t)_by; "
                 f"uint8_t _v = R8(_ea), _mk = (uint8_t)(1U << ((uint64_t)_bo & 7U)); "
                 f"c->cf = ((_v & _mk) != 0); W8(_ea, (uint8_t)(_v {bit_op}(_mk))); }}"
@@ -4101,6 +4112,9 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
             raise RuntimeError(f"{len(unimpl)} unimplemented x86_64 instructions")
 
     # Emit recomp_manifest.c binding all modules, imports, exports, and lifted functions.
+    def _c_str(s: object) -> str:
+        return json.dumps(str(s), ensure_ascii=True)
+
     manifest_path = os.path.join(out_dir, "recomp_manifest.c")
     with open(manifest_path, "w") as f:
         f.write('#include "runtime64.h"\n\n')
@@ -4110,7 +4124,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
         for m in layout["modules"]:
             t = m["tls"]
             f.write(
-                f'    {{ "{m["name"]}", "{m["image_path"]}", '
+                f'    {{ {_c_str(m["name"])}, {_c_str(m["image_path"])}, '
                 f'0x{m["map_addr"]:x}ULL, 0x{m["mem_size"]:x}ULL, '
                 f'0x{t["vaddr"]:x}ULL, 0x{t["filesz"]:x}ULL, 0x{t["memsz"]:x}ULL, {t["tpoff"]}LL }},\n'
             )
@@ -4118,13 +4132,13 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
 
         f.write("const RTImportSpec g_rt_imports[] = {\n")
         for imp in layout["imports"]:
-            dll = f'"{imp["dll"]}"' if imp.get("dll") else "NULL"
-            f.write(f'    {{ "{imp["name"]}", {dll}, 0x{imp["addr"]:x}ULL }},\n')
+            dll = _c_str(imp["dll"]) if imp.get("dll") else "NULL"
+            f.write(f'    {{ {_c_str(imp["name"])}, {dll}, 0x{imp["addr"]:x}ULL }},\n')
         f.write(f"    {{ NULL, NULL, 0 }}\n}};\nconst size_t g_rt_import_count = {len(layout['imports'])};\n\n")
 
         f.write("const RTImportSpec g_rt_data_imports[] = {\n")
         for imp in layout["data_imports"]:
-            f.write(f'    {{ "{imp["name"]}", NULL, 0x{imp["addr"]:x}ULL }},\n')
+            f.write(f'    {{ {_c_str(imp["name"])}, NULL, 0x{imp["addr"]:x}ULL }},\n')
         f.write(f"    {{ NULL, NULL, 0 }}\n}};\nconst size_t g_rt_data_import_count = {len(layout['data_imports'])};\n\n")
 
         f.write("const RTCopyReloc g_rt_copy_relocs[] = {\n")
@@ -4149,7 +4163,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
                 exports.append((name, mbase, addr))
         f.write("const RTExportSpec g_rt_exports[] = {\n")
         for name, mbase, addr in exports:
-            f.write(f'    {{ "{name}", 0x{mbase:x}ULL, 0x{addr:x}ULL }},\n')
+            f.write(f'    {{ {_c_str(name)}, 0x{mbase:x}ULL, 0x{addr:x}ULL }},\n')
         f.write(f"    {{ NULL, 0, 0 }}\n}};\nconst size_t g_rt_export_count = {len(exports)};\n\n")
 
         f.write("const RTFuncEntry g_rt_funcs[] = {\n")
@@ -4161,7 +4175,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
         dll_inits = layout.get("dll_inits", [])
         f.write("const RTDllInit g_rt_dll_inits[] = {\n")
         for di in dll_inits:
-            f.write(f'    {{ "{di["name"]}", 0x{di["entry"]:x}ULL, 0x{di["hmodule"]:x}ULL }},\n')
+            f.write(f'    {{ {_c_str(di["name"])}, 0x{di["entry"]:x}ULL, 0x{di["hmodule"]:x}ULL }},\n')
         f.write(f"    {{ NULL, 0, 0 }}\n}};\nconst size_t g_rt_dll_init_count = {len(dll_inits)};\n\n")
 
         f.write(f"const uint64_t g_rt_entry_addr = 0x{layout['entry']:x}ULL;\n")

@@ -133,6 +133,16 @@ void win32_path_to_posix(const char *in, char *out, size_t cap) {
 #define u8_to_w16 win32_u8_to_w16
 #define win_path_to_posix win32_path_to_posix
 
+static void crt_mkdirs(const char *path) {
+    char tmp[1024];
+    if (!path || !path[0]) return;
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = '\0'; mkdir(tmp, 0755); *p = '/'; }
+    }
+    mkdir(tmp, 0755);
+}
+
 /* ---- Time & FILETIME (100ns ticks since 1601-01-01) ---- */
 static uint64_t unix_to_filetime(time_t sec, long nsec) {
     return ((uint64_t)sec + 11644473600ULL) * 10000000ULL + (uint64_t)(nsec / 100);
@@ -468,7 +478,7 @@ static const char *win32_getenv_or_synth(const char *name, char *buf, size_t cap
     if (strcasecmp(name, "APPDATA") == 0 || strcasecmp(name, "LOCALAPPDATA") == 0) {
         char px[1024];
         snprintf(px, sizeof(px), "%s/Library/Application Support/elf64-recomp", home);
-        mkdir(px, 0755);
+        crt_mkdirs(px);
         posix_to_win_path(px, buf, cap);
         return buf;
     }
@@ -864,6 +874,7 @@ static void w_UnmapViewOfFile(CPU64 *c, void *ud) {
             munmap(g_win_views[i].base, g_win_views[i].len);
             g_win_views[i].base = NULL;
             g_win_views[i].len = 0;
+            dyn_x86_invalidate();
             break;
         }
     }
@@ -1919,10 +1930,21 @@ static void w_SysReAllocString(CPU64 *c, void *ud) {
 }
 static void w_SHGetSpecialFolderPathA(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rdx) {
-        const char *home = getenv("HOME");
-        snprintf((char *)(uintptr_t)c->rdx, 260, "%s/Library/Application Support/elf64-recomp", home ? home : "/tmp");
-    }
+    if (!c->rdx) { c->rax = 0; return; }
+    int csidl = (int)c->r8 & 0xFF;
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    char px[1024];
+    if (csidl == 0x28 /* CSIDL_PROFILE */)
+        snprintf(px, sizeof(px), "%s", home);
+    else if (csidl == 0x05 /* CSIDL_PERSONAL */)
+        snprintf(px, sizeof(px), "%s/Documents", home);
+    else if (csidl == 0x00 || csidl == 0x10 /* CSIDL_DESKTOP */)
+        snprintf(px, sizeof(px), "%s/Desktop", home);
+    else
+        snprintf(px, sizeof(px), "%s/Library/Application Support/elf64-recomp", home);
+    crt_mkdirs(px);
+    posix_to_win_path(px, (char *)(uintptr_t)c->rdx, 260);
     c->rax = 1;
 }
 static void w_GetComputerNameExW(CPU64 *c, void *ud) {
@@ -2266,6 +2288,18 @@ static void w_MoveFileExA(CPU64 *c, void *ud) {
     win_path_to_posix((const char *)(uintptr_t)c->rdx, dp, sizeof(dp));
     c->rax = (rename(sp, dp) == 0) ? 1 : 0;
 }
+static void w_MoveFileExW(CPU64 *c, void *ud) {
+    if (!c->rcx || !c->rdx) { c->rax = 0; return; }
+    char sp[1024], dp[1024];
+    w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, sp, sizeof(sp));
+    w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, dp, sizeof(dp));
+    uint64_t sc = c->rcx, sd = c->rdx;
+    c->rcx = (uint64_t)(uintptr_t)sp;
+    c->rdx = (uint64_t)(uintptr_t)dp;
+    w_MoveFileExA(c, ud);
+    c->rcx = sc;
+    c->rdx = sd;
+}
 static void w_SetCurrentDirectoryA(CPU64 *c, void *ud) {
     (void)ud;
     char px[1024];
@@ -2333,9 +2367,22 @@ static void w_SHGetFolderPathW(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t out_va = win64_arg_i(c, 4);
     if (!out_va) { c->rax = 0x80070057ULL; return; }
-    char sbuf[1024];
-    const char *p = win32_getenv_or_synth("APPDATA", sbuf, sizeof(sbuf));
-    u8_to_w16(p ? p : "C:\\tmp", (uint16_t *)(uintptr_t)out_va, 260);
+    int csidl = (int)c->rdx & 0xFF;
+    char sbuf[1024], px[1024], win[1024];
+    const char *p = NULL;
+    if (csidl == 0x28 || csidl == 0x05 || csidl == 0x00 || csidl == 0x10) {
+        const char *home = getenv("HOME");
+        if (!home) home = "/tmp";
+        if (csidl == 0x28) snprintf(px, sizeof(px), "%s", home);
+        else if (csidl == 0x05) snprintf(px, sizeof(px), "%s/Documents", home);
+        else snprintf(px, sizeof(px), "%s/Desktop", home);
+    } else {
+        p = win32_getenv_or_synth("APPDATA", sbuf, sizeof(sbuf));
+        win_path_to_posix(p ? p : "/tmp", px, sizeof(px));
+    }
+    crt_mkdirs(px);
+    posix_to_win_path(px, win, sizeof(win));
+    u8_to_w16(win, (uint16_t *)(uintptr_t)out_va, 260);
     c->rax = 0; /* S_OK */
 }
 static void w_GetModuleHandleExA(CPU64 *c, void *ud) {
@@ -2974,7 +3021,7 @@ void rt_register_win32_extra(void) {
     REG("SetEndOfFile", w_SetEndOfFile); REG("GetFileInformationByHandle", w_GetFileInformationByHandle);
     REG("GetFileInformationByHandleEx", w_ret_0);
     REG("DeleteFileA", w_DeleteFileA); REG("DeleteFileW", w_DeleteFileW);
-    REG("MoveFileExW", w_ret_0); REG("SetFileAttributesW", w_ret_1);
+    REG("MoveFileExW", w_MoveFileExW); REG("SetFileAttributesW", w_ret_1);
     REG("AreFileApisANSI", w_ret_1); REG("GetDriveTypeW", w_ret_1);
     REG("GetDiskFreeSpaceA", w_ret_0); REG("GetLocaleInfoEx", w_ret_0);
     REG("FormatMessageA", w_ret_0); REG("FormatMessageW", w_ret_0);

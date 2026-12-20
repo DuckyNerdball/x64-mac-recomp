@@ -30,11 +30,9 @@ static void *dl_open_brew(const char *name) {
 }
 
 static void *g_dl_cairo, *g_dl_pango, *g_dl_pangoft2, *g_dl_ft, *g_dl_fc, *g_dl_gobj, *g_dl_glib;
-static int g_dl_init;
+static pthread_once_t g_dl_once = PTHREAD_ONCE_INIT;
 
-static void ensure_dls(void) {
-    if (g_dl_init) return;
-    g_dl_init = 1;
+static void init_dls(void) {
     g_dl_glib     = dl_open_brew("libglib-2.0.dylib");
     g_dl_gobj     = dl_open_brew("libgobject-2.0.dylib");
     g_dl_ft       = dl_open_brew("libfreetype.dylib");
@@ -42,6 +40,10 @@ static void ensure_dls(void) {
     g_dl_cairo    = dl_open_brew("libcairo.dylib");
     g_dl_pango    = dl_open_brew("libpango-1.0.dylib");
     g_dl_pangoft2 = dl_open_brew("libpangoft2-1.0.dylib");
+}
+
+static void ensure_dls(void) {
+    pthread_once(&g_dl_once, init_dls);
 }
 
 typedef enum {
@@ -171,9 +173,10 @@ typedef struct {
     uint64_t           guest_equal;
 } WrappedPangoClass;
 
-static WrappedPangoClass g_pango_classes[32];
-static int               g_pango_class_count = 0;
-static pthread_mutex_t   g_pango_class_mu = PTHREAD_MUTEX_INITIALIZER;
+static WrappedPangoClass **g_pango_classes = NULL;
+static int                 g_pango_class_count = 0;
+static int                 g_pango_class_cap = 0;
+static pthread_mutex_t     g_pango_class_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static HostPangoAttr *host_pango_copy(const HostPangoAttr *attr) {
     if (!attr || !attr->klass) return NULL;
@@ -184,9 +187,7 @@ static HostPangoAttr *host_pango_copy(const HostPangoAttr *attr) {
         if (dup) dup->klass = &w->host;
         return dup;
     }
-    HostPangoAttr *dup = (HostPangoAttr *)calloc(1, 64);
-    if (dup) { memcpy(dup, attr, 64); dup->klass = &w->host; }
-    return dup;
+    return NULL;
 }
 
 static void host_pango_destroy(HostPangoAttr *attr) {
@@ -219,31 +220,34 @@ static void w_pango_attribute_init(CPU64 *c, void *ud) {
     pthread_mutex_lock(&g_pango_class_mu);
     WrappedPangoClass *w = NULL;
     for (int i = 0; i < g_pango_class_count; i++) {
-        if (g_pango_classes[i].guest_klass_va == klass_va) { w = &g_pango_classes[i]; break; }
+        if (g_pango_classes[i]->guest_klass_va == klass_va) { w = g_pango_classes[i]; break; }
     }
-    if (!w && g_pango_class_count < 32) {
-        w = &g_pango_classes[g_pango_class_count++];
-        w->guest_klass_va = klass_va;
-        w->host.type      = (int)R32(klass_va + 0);
-        w->guest_copy     = R64(klass_va + 8);
-        w->guest_destroy  = R64(klass_va + 16);
-        w->guest_equal    = R64(klass_va + 24);
-        w->host.copy      = host_pango_copy;
-        w->host.destroy   = host_pango_destroy;
-        w->host.equal     = host_pango_equal;
+    if (!w) {
+        if (g_pango_class_count == g_pango_class_cap) {
+            int ncap = g_pango_class_cap ? g_pango_class_cap * 2 : 32;
+            WrappedPangoClass **nl = (WrappedPangoClass **)realloc(
+                g_pango_classes, (size_t)ncap * sizeof(*nl));
+            if (nl) { g_pango_classes = nl; g_pango_class_cap = ncap; }
+        }
+        if (g_pango_class_count < g_pango_class_cap) {
+            w = (WrappedPangoClass *)calloc(1, sizeof(*w));
+            if (w) {
+                w->guest_klass_va = klass_va;
+                w->host.type      = (int)R32(klass_va + 0);
+                w->guest_copy     = R64(klass_va + 8);
+                w->guest_destroy  = R64(klass_va + 16);
+                w->guest_equal    = R64(klass_va + 24);
+                w->host.copy      = host_pango_copy;
+                w->host.destroy   = host_pango_destroy;
+                w->host.equal     = host_pango_equal;
+                g_pango_classes[g_pango_class_count++] = w;
+            }
+        }
     }
     pthread_mutex_unlock(&g_pango_class_mu);
+    if (!w) return;
 
-    fn((void *)(uintptr_t)attr_va, w ? (const void *)&w->host : (const void *)(uintptr_t)klass_va);
-}
-
-static void win_to_px_path(const char *in, char *out, size_t cap) {
-    if (!in || cap == 0) { if (cap) out[0] = '\0'; return; }
-    if (strncmp(in, "\\\\?\\", 4) == 0) in += 4;
-    if (isalpha((unsigned char)in[0]) && in[1] == ':') in += 2;
-    size_t j = 0;
-    for (size_t i = 0; in[i] && j + 1 < cap; i++) out[j++] = (in[i] == '\\') ? '/' : in[i];
-    out[j] = '\0';
+    fn((void *)(uintptr_t)attr_va, (const void *)&w->host);
 }
 
 static void w_FcConfigAppFontAdd(CPU64 *c, void *ud) {
@@ -253,7 +257,7 @@ static void w_FcConfigAppFontAdd(CPU64 *c, void *ud) {
     Fn fn = g_dl_fc ? (Fn)dlsym(g_dl_fc, sym) : NULL;
     if (!fn || !c->rdx) { c->rax = 0; return; }
     char px[1024];
-    win_to_px_path((const char *)(uintptr_t)c->rdx, px, sizeof(px));
+    win32_path_to_posix((const char *)(uintptr_t)c->rdx, px, sizeof(px));
     c->rax = (uint64_t)fn((void *)(uintptr_t)c->rcx, (const unsigned char *)px);
 }
 
@@ -346,7 +350,6 @@ static CpSpec g_cp_specs[] = {
     { LIB_PANGO, "pango_attr_type_register", "p_p", NULL },
     { LIB_PANGO, "pango_attr_underline_new", "p_p", NULL },
     { LIB_PANGO, "pango_attr_weight_new", "p_p", NULL },
-    { LIB_PANGO, "pango_attribute_init", "v_pp", NULL },
     { LIB_PANGO, "pango_context_get_font_map", "p_p", NULL },
     { LIB_PANGO, "pango_context_get_language", "p_p", NULL },
     { LIB_PANGO, "pango_context_get_metrics", "p_ppp", NULL },

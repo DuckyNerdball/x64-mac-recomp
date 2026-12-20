@@ -626,7 +626,6 @@ static void gdi_ext_text_out(CPU64 *c, int is_wide) {
     void *bits = b->bits;
     CTFontRef ct = f ? (CTFontRef)CFRetain(f->ct) : NULL;
     int asc = f ? f->ascent : 13;
-    pthread_mutex_unlock(&g_gdi_mu);
 
     if ((opts & 2U) && rect_va) {
         int32_t rl = (int32_t)R32(rect_va + 0), rt = (int32_t)R32(rect_va + 4);
@@ -678,13 +677,12 @@ static void gdi_ext_text_out(CPU64 *c, int is_wide) {
             }
             CGContextRelease(ctx);
             if (ta & 1) {
-                pthread_mutex_lock(&g_gdi_mu);
                 GdiDC *dc2 = gdi_dc_get(hdc);
                 if (dc2) dc2->cur_x = (int32_t)llround(pen_x);
-                pthread_mutex_unlock(&g_gdi_mu);
             }
         }
     }
+    pthread_mutex_unlock(&g_gdi_mu);
     if (ct) CFRelease(ct);
     c->rax = 1;
 }

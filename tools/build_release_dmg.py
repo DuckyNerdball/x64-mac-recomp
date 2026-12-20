@@ -389,7 +389,6 @@ def sign_bundle(app_path: str) -> None:
     bin_dir = os.path.join(app_path, "Contents", "Resources", "bin")
     exe = os.path.join(app_path, "Contents", "MacOS", "x64-mac-recomp")
 
-    signed: Set[str] = set()
     for d in (fw_dir, bin_dir):
         if not os.path.isdir(d):
             continue
@@ -398,7 +397,6 @@ def sign_bundle(app_path: str) -> None:
             if os.path.islink(p) or not os.path.isfile(p):
                 continue
             run(["codesign", "--force", "--sign", "-", p])
-            signed.add(p)
     run(["codesign", "--force", "--sign", "-", exe])
     run(["codesign", "--force", "--deep", "--sign", "-", app_path])
     run(["codesign", "--verify", "--deep", "--strict", app_path])

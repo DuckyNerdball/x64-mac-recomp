@@ -895,9 +895,6 @@ void rt_register_vulkan64(void) {
     rt_register_shim("vkGetDeviceProcAddr", sh_vkGetDeviceProcAddr, NULL);
     rt_register_shim("vkCreateInstance", sh_vkCreateInstance, NULL);
     rt_register_shim("vkCreateDevice", sh_vkCreateDevice, NULL);
-    rt_register_shim("vkEnumerateInstanceExtensionProperties", sh_vkEnumerateInstanceExtensionProperties, NULL);
-    rt_register_shim("vkCreateWin32SurfaceKHR", sh_vkCreateWin32SurfaceKHR, NULL);
-    rt_register_shim("vkGetPhysicalDeviceWin32PresentationSupportKHR", sh_vkGetPhysicalDeviceWin32PresentationSupportKHR, NULL);
 
     /* Also register direct MoltenVK exports for binaries linked against libvulkan.so.1. */
     if (ensure_moltenvk()) {
@@ -914,5 +911,22 @@ void rt_register_vulkan64(void) {
                 rt_register_shim(name, g_vk_cmd_tramps[i].tramp, sym);
             }
         }
+        void *sym;
+        if ((sym = dlsym(g_mvk_handle, "vkCreateShaderModule"))) {
+            g_mvk_create_shader_module = (PFN_vkCreateShaderModule)sym;
+            rt_register_shim("vkCreateShaderModule", sh_vkCreateShaderModule, sym);
+        }
+        if ((sym = dlsym(g_mvk_handle, "vkDestroyShaderModule"))) {
+            g_mvk_destroy_shader_module = (PFN_vkDestroyShaderModule)sym;
+            rt_register_shim("vkDestroyShaderModule", sh_vkDestroyShaderModule, sym);
+        }
+        if ((sym = dlsym(g_mvk_handle, "vkCreateGraphicsPipelines"))) {
+            g_mvk_create_graphics_pipelines = (PFN_vkCreateGraphicsPipelines)sym;
+            rt_register_shim("vkCreateGraphicsPipelines", sh_vkCreateGraphicsPipelines, sym);
+        }
     }
+    /* Register custom wrappers after the MoltenVK loop so direct imports never bypass them. */
+    rt_register_shim("vkEnumerateInstanceExtensionProperties", sh_vkEnumerateInstanceExtensionProperties, NULL);
+    rt_register_shim("vkCreateWin32SurfaceKHR", sh_vkCreateWin32SurfaceKHR, NULL);
+    rt_register_shim("vkGetPhysicalDeviceWin32PresentationSupportKHR", sh_vkGetPhysicalDeviceWin32PresentationSupportKHR, NULL);
 }

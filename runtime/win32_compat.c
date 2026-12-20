@@ -370,7 +370,10 @@ static void w_VirtualFreeEx(CPU64 *c, void *ud) {
     uint64_t addr = c->rdx;
     size_t sz = (size_t)c->r8;
     uint32_t ftype = (uint32_t)c->r9;
-    if ((ftype & 0x8000U /* MEM_RELEASE */) && addr && sz) munmap((void *)(uintptr_t)addr, sz);
+    if ((ftype & 0x8000U /* MEM_RELEASE */) && addr && sz) {
+        munmap((void *)(uintptr_t)addr, sz);
+        dyn_x86_invalidate();
+    }
     c->rax = 1;
 }
 static void w_VirtualProtectEx(CPU64 *c, void *ud) {
@@ -474,6 +477,7 @@ typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t  cv;
     int pending;
+    int closed;
 } WinTpWork;
 
 typedef struct {
@@ -500,10 +504,20 @@ static void *tp_worker_main(void *arg) {
         free(stk);
     }
     if (ta->work) {
-        pthread_mutex_lock(&ta->work->mu);
-        ta->work->pending--;
-        if (ta->work->pending <= 0) pthread_cond_broadcast(&ta->work->cv);
-        pthread_mutex_unlock(&ta->work->mu);
+        WinTpWork *w = ta->work;
+        int destroy = 0;
+        pthread_mutex_lock(&w->mu);
+        w->pending--;
+        if (w->pending <= 0) {
+            if (w->closed) destroy = 1;
+            else pthread_cond_broadcast(&w->cv);
+        }
+        pthread_mutex_unlock(&w->mu);
+        if (destroy) {
+            pthread_mutex_destroy(&w->mu);
+            pthread_cond_destroy(&w->cv);
+            free(w);
+        }
     }
     free(ta);
     return NULL;
@@ -526,6 +540,7 @@ static void w_SubmitThreadpoolWork(CPU64 *c, void *ud) {
     if (!ta) return;
     ta->work = w; ta->fn_va = w->fn_va; ta->ctx_va = w->ctx_va; ta->is_tp = 1;
     pthread_mutex_lock(&w->mu);
+    if (w->closed) { pthread_mutex_unlock(&w->mu); free(ta); return; }
     w->pending++;
     pthread_mutex_unlock(&w->mu);
     pthread_t th;
@@ -550,9 +565,16 @@ static void w_CloseThreadpoolWork(CPU64 *c, void *ud) {
     (void)ud;
     WinTpWork *w = (WinTpWork *)(uintptr_t)c->rcx;
     if (!w) return;
-    pthread_mutex_destroy(&w->mu);
-    pthread_cond_destroy(&w->cv);
-    free(w);
+    int destroy = 0;
+    pthread_mutex_lock(&w->mu);
+    w->closed = 1;
+    if (w->pending <= 0) destroy = 1;
+    pthread_mutex_unlock(&w->mu);
+    if (destroy) {
+        pthread_mutex_destroy(&w->mu);
+        pthread_cond_destroy(&w->cv);
+        free(w);
+    }
 }
 static void w_QueueUserWorkItem(CPU64 *c, void *ud) {
     (void)ud;
@@ -1068,14 +1090,28 @@ static void w_PathMatchSpecW(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 
+static int compat_mkdirs(const char *path);
 /* ---- Shell32 / Userenv / Advapi32 ---- */
 static void w_SHGetSpecialFolderPathW(CPU64 *c, void *ud) {
     (void)ud;
     uint16_t *dst = (uint16_t *)(uintptr_t)c->rdx;
     if (!dst) { c->rax = 0; return; }
+    int csidl = (int)c->r8 & 0xFF;
     const char *home = getenv("HOME");
     if (!home) home = "/tmp";
-    win32_u8_to_w16(home, dst, 260);
+    char px[1024], win[1024];
+    if (csidl == 0x28 /* CSIDL_PROFILE */)
+        snprintf(px, sizeof(px), "%s", home);
+    else if (csidl == 0x05 /* CSIDL_PERSONAL */)
+        snprintf(px, sizeof(px), "%s/Documents", home);
+    else if (csidl == 0x00 || csidl == 0x10 /* CSIDL_DESKTOP */)
+        snprintf(px, sizeof(px), "%s/Desktop", home);
+    else
+        snprintf(px, sizeof(px), "%s/Library/Application Support/elf64-recomp", home);
+    compat_mkdirs(px);
+    snprintf(win, sizeof(win), "%s%s", px[0] == '/' ? "C:" : "", px);
+    for (char *p = win; *p; p++) if (*p == '/') *p = '\\';
+    win32_u8_to_w16(win, dst, 260);
     c->rax = 1;
 }
 static void w_GetUserProfileDirectoryW(CPU64 *c, void *ud) {
@@ -1829,41 +1865,65 @@ static void w_PropVariantInit(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 
-static void compat_mkdirs(const char *path) {
-    char tmp[1024];
-    size_t n = strlen(path);
-    if (n == 0 || n >= sizeof(tmp)) return;
-    memcpy(tmp, path, n + 1);
-    for (size_t i = 0; i < n; i++) {
-        if (tmp[i] == '\\') tmp[i] = '/';
+static uint32_t compat_errno_to_win32(int err) {
+    switch (err) {
+        case 0:            return 0U;
+        case EACCES:
+        case EPERM:        return 5U;   /* ERROR_ACCESS_DENIED */
+        case ENOENT:       return 3U;   /* ERROR_PATH_NOT_FOUND */
+        case ENOTDIR:      return 267U; /* ERROR_DIRECTORY */
+        case ENAMETOOLONG: return 206U; /* ERROR_FILENAME_EXCED_RANGE */
+        case ENOSPC:       return 112U; /* ERROR_DISK_FULL */
+        case EEXIST:       return 183U; /* ERROR_ALREADY_EXISTS */
+        default:           return 1U;
     }
+}
+
+static int compat_mkdirs(const char *path) {
+    char tmp[1024];
+    if (!path || !path[0]) { win32_set_last_error(161U); return 161; }
+    win32_path_to_posix(path, tmp, sizeof(tmp));
+    size_t n = strlen(tmp);
+    if (n == 0 || n >= sizeof(tmp)) { win32_set_last_error(161U); return 161; }
+    while (n > 1 && tmp[n - 1] == '/') tmp[--n] = '\0';
     for (size_t i = 1; i < n; i++) {
         if (tmp[i] == '/') {
             tmp[i] = '\0';
-            mkdir(tmp, 0755);
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) {
+                uint32_t we = compat_errno_to_win32(errno);
+                win32_set_last_error(we);
+                return (int)we;
+            }
             tmp[i] = '/';
         }
     }
-    mkdir(tmp, 0755);
+    if (mkdir(tmp, 0755) != 0) {
+        int e = errno;
+        struct stat st;
+        if (e == EEXIST && stat(tmp, &st) == 0 && S_ISDIR(st.st_mode)) {
+            win32_set_last_error(0);
+            return 0;
+        }
+        uint32_t we = compat_errno_to_win32(e);
+        win32_set_last_error(we);
+        return (int)we;
+    }
+    win32_set_last_error(0);
+    return 0;
 }
 
 static void w_SHCreateDirectoryExA(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rdx) compat_mkdirs((const char *)(uintptr_t)c->rdx);
-    c->rax = 0;
+    if (!c->rdx) { win32_set_last_error(161U); c->rax = 161; return; }
+    c->rax = (uint64_t)(uint32_t)compat_mkdirs((const char *)(uintptr_t)c->rdx);
 }
 
 static void w_SHCreateDirectoryExW(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rdx) {
-        char buf[1024];
-        size_t i = 0;
-        const uint16_t *w = (const uint16_t *)(uintptr_t)c->rdx;
-        while (w[i] && i + 1 < sizeof(buf)) { buf[i] = (char)(w[i] & 0x7F); i++; }
-        buf[i] = '\0';
-        compat_mkdirs(buf);
-    }
-    c->rax = 0;
+    if (!c->rdx) { win32_set_last_error(161U); c->rax = 161; return; }
+    char buf[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, buf, sizeof(buf));
+    c->rax = (uint64_t)(uint32_t)compat_mkdirs(buf);
 }
 
 static void w_CheckTokenMembership(CPU64 *c, void *ud) {
@@ -2100,9 +2160,9 @@ static void w_GetPointerInfo(CPU64 *c, void *ud) {
     memset((void *)(uintptr_t)p, 0, 96);
     W32(p + 0, 4U /* PT_MOUSE */);
     W32(p + 4, (uint32_t)c->rcx);
-    W64(p + 16, hwnd);
-    W32(p + 24, (uint32_t)(ox + mx)); W32(p + 28, (uint32_t)(oy + my));
-    W32(p + 40, (uint32_t)(ox + mx)); W32(p + 44, (uint32_t)(oy + my));
+    W64(p + 24, hwnd);
+    W32(p + 32, (uint32_t)(ox + mx)); W32(p + 36, (uint32_t)(oy + my));
+    W32(p + 48, (uint32_t)(ox + mx)); W32(p + 52, (uint32_t)(oy + my));
     c->rax = 1;
 }
 

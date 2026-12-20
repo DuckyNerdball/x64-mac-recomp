@@ -13,6 +13,8 @@
 
 #include <mach/mach.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -21,29 +23,167 @@
 
 extern int rt_has_dispatch(uint64_t addr);
 
+static _Atomic uint64_t       g_dyn_map_epoch = 0;
 static _Thread_local uint64_t tls_dyn_lo = 0;
 static _Thread_local uint64_t tls_dyn_hi = 0;
+static _Thread_local uint64_t tls_dyn_epoch = 0;
+static _Thread_local int      tls_dyn_fetch_ok = 1;
+static pthread_mutex_t        g_dyn_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+
+void dyn_x86_invalidate(void) {
+    atomic_fetch_add_explicit(&g_dyn_map_epoch, 1ULL, memory_order_release);
+}
+
+static int dyn_addr_readable_n(uint64_t addr, uint64_t n) {
+    if (addr < 0x10000ULL || n == 0) return 0;
+    uint64_t ep = atomic_load_explicit(&g_dyn_map_epoch, memory_order_acquire);
+    if (ep != tls_dyn_epoch) {
+        tls_dyn_lo = 0;
+        tls_dyn_hi = 0;
+        tls_dyn_epoch = ep;
+    }
+    if (addr >= tls_dyn_lo && addr < tls_dyn_hi && tls_dyn_hi - addr >= n) return 1;
+    uint64_t cur = addr, rem = n;
+    while (rem > 0) {
+        vm_address_t raddr = (vm_address_t)cur;
+        vm_size_t rsize = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
+                                        VM_REGION_BASIC_INFO_64,
+                                        (vm_region_info_t)&info, &cnt, &obj);
+        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
+        if (kr != KERN_SUCCESS || cur < (uint64_t)raddr || !(info.protection & VM_PROT_READ))
+            return 0;
+        uint64_t rhi = (uint64_t)raddr + (uint64_t)rsize;
+        if (rhi < (uint64_t)raddr || cur >= rhi) return 0;
+        tls_dyn_lo = (uint64_t)raddr;
+        tls_dyn_hi = rhi;
+        uint64_t avail = rhi - cur;
+        if (avail >= rem) return 1;
+        cur = rhi;
+        rem -= avail;
+    }
+    return 1;
+}
 
 static int dyn_addr_readable(uint64_t addr) {
-    if (addr < 0x10000ULL) return 0;
-    if (addr >= tls_dyn_lo && addr + 16ULL <= tls_dyn_hi) return 1;
-    vm_address_t raddr = (vm_address_t)addr;
-    vm_size_t rsize = 0;
-    vm_region_basic_info_data_64_t info;
-    mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-    mach_port_t obj = MACH_PORT_NULL;
-    kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
-                                    VM_REGION_BASIC_INFO_64,
-                                    (vm_region_info_t)&info, &cnt, &obj);
-    if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-    if (kr == KERN_SUCCESS && addr >= (uint64_t)raddr &&
-        addr + 16ULL <= (uint64_t)raddr + (uint64_t)rsize &&
-        (info.protection & VM_PROT_READ)) {
-        tls_dyn_lo = (uint64_t)raddr;
-        tls_dyn_hi = (uint64_t)raddr + (uint64_t)rsize;
-        return 1;
+    return dyn_addr_readable_n(addr, 1);
+}
+
+static inline uint8_t dyn_f8(uint64_t a) {
+    if (!dyn_addr_readable_n(a, 1)) { tls_dyn_fetch_ok = 0; return 0; }
+    return R8(a);
+}
+static inline uint16_t dyn_f16(uint64_t a) {
+    if (!dyn_addr_readable_n(a, 2)) { tls_dyn_fetch_ok = 0; return 0; }
+    return R16(a);
+}
+static inline uint32_t dyn_f32(uint64_t a) {
+    if (!dyn_addr_readable_n(a, 4)) { tls_dyn_fetch_ok = 0; return 0; }
+    return R32(a);
+}
+static inline uint64_t dyn_f64(uint64_t a) {
+    if (!dyn_addr_readable_n(a, 8)) { tls_dyn_fetch_ok = 0; return 0; }
+    return R64(a);
+}
+
+enum { DYN_ATM_XCHG = 0, DYN_ATM_ADD, DYN_ATM_SUB, DYN_ATM_OR, DYN_ATM_AND, DYN_ATM_XOR, DYN_ATM_NEG };
+
+static inline int dyn_ea_aligned(uint64_t ea, int bits) {
+    return ((uintptr_t)ea & (uintptr_t)((bits >> 3) - 1)) == 0;
+}
+
+static inline uint64_t dyn_read_mem(uint64_t ea, int bits);
+static inline void dyn_write_mem(uint64_t ea, uint64_t val, int bits);
+
+static uint64_t dyn_atomic_op_mem(uint64_t ea, int bits, int op, uint64_t arg) {
+    uint64_t mask = (bits == 64) ? ~0ULL : ((1ULL << bits) - 1ULL);
+    arg &= mask;
+    if (!dyn_ea_aligned(ea, bits)) {
+        pthread_mutex_lock(&g_dyn_lock_mu);
+        uint64_t old = dyn_read_mem(ea, bits);
+        uint64_t nv = old;
+        switch (op) {
+            case DYN_ATM_XCHG: nv = arg; break;
+            case DYN_ATM_ADD:  nv = old + arg; break;
+            case DYN_ATM_SUB:  nv = old - arg; break;
+            case DYN_ATM_OR:   nv = old | arg; break;
+            case DYN_ATM_AND:  nv = old & arg; break;
+            case DYN_ATM_XOR:  nv = old ^ arg; break;
+            case DYN_ATM_NEG:  nv = 0ULL - old; break;
+        }
+        dyn_write_mem(ea, nv & mask, bits);
+        pthread_mutex_unlock(&g_dyn_lock_mu);
+        return old;
     }
-    return 0;
+    if (op == DYN_ATM_NEG) {
+        uint64_t old = dyn_read_mem(ea, bits);
+        for (;;) {
+            uint64_t nv = (0ULL - old) & mask;
+            uint64_t cur = old;
+            int ok;
+            if (bits == 8)       { uint8_t e = (uint8_t)cur;   ok = __atomic_compare_exchange_n((uint8_t *)(uintptr_t)ea, &e, (uint8_t)nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); old = e; }
+            else if (bits == 16) { uint16_t e = (uint16_t)cur; ok = __atomic_compare_exchange_n((uint16_t *)(uintptr_t)ea, &e, (uint16_t)nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); old = e; }
+            else if (bits == 32) { uint32_t e = (uint32_t)cur; ok = __atomic_compare_exchange_n((uint32_t *)(uintptr_t)ea, &e, (uint32_t)nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); old = e; }
+            else                 { uint64_t e = cur;           ok = __atomic_compare_exchange_n((uint64_t *)(uintptr_t)ea, &e, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); old = e; }
+            if (ok) return cur;
+        }
+    }
+#define DYN_ATM_DISPATCH(T, p) do { \
+    T *ptr = (T *)(uintptr_t)(p); T v = (T)arg; \
+    switch (op) { \
+        case DYN_ATM_XCHG: return (uint64_t)__atomic_exchange_n(ptr, v, __ATOMIC_SEQ_CST); \
+        case DYN_ATM_ADD:  return (uint64_t)__atomic_fetch_add(ptr, v, __ATOMIC_SEQ_CST); \
+        case DYN_ATM_SUB:  return (uint64_t)__atomic_fetch_sub(ptr, v, __ATOMIC_SEQ_CST); \
+        case DYN_ATM_OR:   return (uint64_t)__atomic_fetch_or(ptr, v, __ATOMIC_SEQ_CST); \
+        case DYN_ATM_AND:  return (uint64_t)__atomic_fetch_and(ptr, v, __ATOMIC_SEQ_CST); \
+        default:           return (uint64_t)__atomic_fetch_xor(ptr, v, __ATOMIC_SEQ_CST); \
+    } \
+} while (0)
+    if (bits == 8)       DYN_ATM_DISPATCH(uint8_t, ea);
+    else if (bits == 16) DYN_ATM_DISPATCH(uint16_t, ea);
+    else if (bits == 32) DYN_ATM_DISPATCH(uint32_t, ea);
+    else                 DYN_ATM_DISPATCH(uint64_t, ea);
+#undef DYN_ATM_DISPATCH
+}
+
+static uint64_t dyn_atomic_cmpxchg_mem(uint64_t ea, int bits, uint64_t expected, uint64_t desired) {
+    uint64_t mask = (bits == 64) ? ~0ULL : ((1ULL << bits) - 1ULL);
+    expected &= mask; desired &= mask;
+    if (!dyn_ea_aligned(ea, bits)) {
+        pthread_mutex_lock(&g_dyn_lock_mu);
+        uint64_t old = dyn_read_mem(ea, bits);
+        if (old == expected) dyn_write_mem(ea, desired, bits);
+        pthread_mutex_unlock(&g_dyn_lock_mu);
+        return old;
+    }
+    if (bits == 8)       { uint8_t e = (uint8_t)expected;   __atomic_compare_exchange_n((uint8_t *)(uintptr_t)ea, &e, (uint8_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return e; }
+    if (bits == 16)      { uint16_t e = (uint16_t)expected; __atomic_compare_exchange_n((uint16_t *)(uintptr_t)ea, &e, (uint16_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return e; }
+    if (bits == 32)      { uint32_t e = (uint32_t)expected; __atomic_compare_exchange_n((uint32_t *)(uintptr_t)ea, &e, (uint32_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return e; }
+    uint64_t e = expected;
+    __atomic_compare_exchange_n((uint64_t *)(uintptr_t)ea, &e, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return e;
+}
+
+static int dyn_atomic_alu(CPU64 *c, int alu_op, uint64_t ea, uint64_t b, int w) {
+    int op;
+    switch (alu_op & 7) {
+        case 0: op = DYN_ATM_ADD; break;
+        case 1: op = DYN_ATM_OR;  break;
+        case 4: op = DYN_ATM_AND; break;
+        case 5: op = DYN_ATM_SUB; break;
+        case 6: op = DYN_ATM_XOR; break;
+        default: return 0;
+    }
+    uint64_t old = dyn_atomic_op_mem(ea, w, op, b);
+    if (op == DYN_ATM_ADD)      f_add(c, old, b, w);
+    else if (op == DYN_ATM_SUB) f_sub(c, old, b, w);
+    else if (op == DYN_ATM_OR)  f_logic(c, old | b, w);
+    else if (op == DYN_ATM_AND) f_logic(c, old & b, w);
+    else                        f_logic(c, old ^ b, w);
+    return 1;
 }
 
 static inline uint64_t *dyn_gpr(CPU64 *c, int idx) {
@@ -130,7 +270,8 @@ static inline int dyn_cc(const CPU64 *c, uint8_t cc) {
 static uint64_t dyn_decode_rm(CPU64 *c, uint64_t pc_modrm, uint8_t rex, int addr32,
                               uint64_t seg_base, int imm_tail,
                               int *out_len, int *out_reg, int *out_is_reg, int *out_rm_reg) {
-    uint8_t modrm = R8(pc_modrm);
+    uint8_t modrm = dyn_f8(pc_modrm);
+    if (!tls_dyn_fetch_ok) { *out_len = 0; *out_reg = 0; *out_is_reg = 1; *out_rm_reg = 0; return 0; }
     uint8_t mod = modrm >> 6;
     int reg = ((modrm >> 3) & 7) | ((rex & 4) ? 8 : 0);
     int rm  = (modrm & 7) | ((rex & 1) ? 8 : 0);
@@ -146,7 +287,8 @@ static uint64_t dyn_decode_rm(CPU64 *c, uint64_t pc_modrm, uint8_t rex, int addr
     *out_rm_reg = 0;
     uint64_t ea = 0;
     if ((modrm & 7) == 4) { /* SIB */
-        uint8_t sib = R8(pc_modrm + (uint64_t)len);
+        uint8_t sib = dyn_f8(pc_modrm + (uint64_t)len);
+        if (!tls_dyn_fetch_ok) { *out_len = 0; return 0; }
         len++;
         int scale = 1 << (sib >> 6);
         int idx = ((sib >> 3) & 7) | ((rex & 2) ? 8 : 0);
@@ -157,7 +299,8 @@ static uint64_t dyn_decode_rm(CPU64 *c, uint64_t pc_modrm, uint8_t rex, int addr
             ea += iv * (uint64_t)scale;
         }
         if (mod == 0 && (sib & 7) == 5) {
-            ea += (uint64_t)(int64_t)(int32_t)R32(pc_modrm + (uint64_t)len);
+            ea += (uint64_t)(int64_t)(int32_t)dyn_f32(pc_modrm + (uint64_t)len);
+            if (!tls_dyn_fetch_ok) { *out_len = 0; return 0; }
             len += 4;
         } else {
             uint64_t bv = *dyn_gpr(c, base);
@@ -165,7 +308,8 @@ static uint64_t dyn_decode_rm(CPU64 *c, uint64_t pc_modrm, uint8_t rex, int addr
             ea += bv;
         }
     } else if (mod == 0 && (modrm & 7) == 5) { /* RIP-relative (or disp32 with addr32) */
-        int32_t disp = (int32_t)R32(pc_modrm + (uint64_t)len);
+        int32_t disp = (int32_t)dyn_f32(pc_modrm + (uint64_t)len);
+        if (!tls_dyn_fetch_ok) { *out_len = 0; return 0; }
         len += 4;
         uint64_t next_rip = pc_modrm + (uint64_t)len + (uint64_t)imm_tail;
         ea = addr32 ? (uint64_t)(uint32_t)((uint32_t)next_rip + (uint32_t)disp)
@@ -178,10 +322,12 @@ static uint64_t dyn_decode_rm(CPU64 *c, uint64_t pc_modrm, uint8_t rex, int addr
         ea = bv;
     }
     if (mod == 1) {
-        ea += (uint64_t)(int64_t)(int8_t)R8(pc_modrm + (uint64_t)len);
+        ea += (uint64_t)(int64_t)(int8_t)dyn_f8(pc_modrm + (uint64_t)len);
+        if (!tls_dyn_fetch_ok) { *out_len = 0; return 0; }
         len += 1;
     } else if (mod == 2) {
-        ea += (uint64_t)(int64_t)(int32_t)R32(pc_modrm + (uint64_t)len);
+        ea += (uint64_t)(int64_t)(int32_t)dyn_f32(pc_modrm + (uint64_t)len);
+        if (!tls_dyn_fetch_ok) { *out_len = 0; return 0; }
         len += 4;
     }
     if (addr32) ea = (uint64_t)(uint32_t)ea;
@@ -295,16 +441,19 @@ static inline int sse_cmp_d(double a, double b, uint8_t pred) {
 }
 
 static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int has_rex,
-                       int pfx66, int pfxF2, int pfxF3, int addr32, uint64_t seg_base, int bits) {
-    uint8_t op2 = R8(p++);
+                       int pfx66, int pfxF2, int pfxF3, int pfxF0, int addr32, uint64_t seg_base, int bits) {
+    uint8_t op2 = dyn_f8(p++);
+    if (!tls_dyn_fetch_ok) return -1;
     int mlen, reg, is_reg, rm_reg;
 
     if (op2 == 0x1F) { /* multi-byte NOP */
         (void)dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         *p_pc = p + (uint64_t)mlen; return 1;
     }
     if (op2 == 0x1E) { /* NOP / ENDBR64 */
         (void)dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         *p_pc = p + (uint64_t)mlen; return 1;
     }
     if (op2 == 0x31) { /* RDTSC */
@@ -323,7 +472,8 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         *p_pc = p; return 1;
     }
     if (op2 >= 0x80 && op2 <= 0x8F) { /* Jcc rel32 */
-        int64_t rel = (int64_t)(int32_t)R32(p);
+        int64_t rel = (int64_t)(int32_t)dyn_f32(p);
+        if (!tls_dyn_fetch_ok) return -1;
         uint64_t next_pc = p + 4ULL;
         if (dyn_cc(c, op2)) {
             uint64_t dest = next_pc + (uint64_t)rel;
@@ -336,6 +486,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 >= 0x40 && op2 <= 0x4F) { /* CMOVcc r, r/m */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         uint64_t src = dyn_read_rm(c, is_reg, rm_reg, ea, bits, has_rex);
         if (dyn_cc(c, op2)) dyn_write_reg(c, reg, src, bits, has_rex);
         else if (bits == 32) SET32(*dyn_gpr(c, reg), *dyn_gpr(c, reg)); /* 32-bit CMOV still zeroes upper 32 */
@@ -343,6 +494,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 >= 0x90 && op2 <= 0x9F) { /* SETcc r/m8 */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         dyn_write_rm(c, is_reg, rm_reg, ea, dyn_cc(c, op2) ? 1ULL : 0ULL, 8, has_rex);
         *p_pc = p + (uint64_t)mlen; return 1;
     }
@@ -350,6 +502,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         int src_bits = (op2 == 0xB6 || op2 == 0xBE) ? 8 : 16;
         int is_sx = (op2 == 0xBE || op2 == 0xBF);
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, src_bits, has_rex);
         if (is_sx) v = dyn_sign_ext(v, src_bits);
         dyn_write_reg(c, reg, v, bits, has_rex);
@@ -357,6 +510,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 == 0xAF) { /* IMUL r, r/m */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         int64_t a = (int64_t)dyn_sign_ext(dyn_read_reg(c, reg, bits, has_rex), bits);
         int64_t b = (int64_t)dyn_sign_ext(dyn_read_rm(c, is_reg, rm_reg, ea, bits, has_rex), bits);
         __int128 prod = (__int128)a * (__int128)b;
@@ -369,22 +523,36 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     if (op2 == 0xB0 || op2 == 0xB1) { /* CMPXCHG r/m, r */
         int w = (op2 == 0xB0) ? 8 : bits;
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         uint64_t acc = dyn_read_reg(c, 0, w, has_rex);
         uint64_t src = dyn_read_reg(c, reg, w, has_rex);
-        uint64_t dst = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
-        f_sub(c, acc, dst, w);
-        if (c->zf) dyn_write_rm(c, is_reg, rm_reg, ea, src, w, has_rex);
-        else       dyn_write_reg(c, 0, dst, w, has_rex);
+        if (pfxF0 && !is_reg) {
+            uint64_t dst = dyn_atomic_cmpxchg_mem(ea, w, acc, src);
+            f_sub(c, acc, dst, w);
+            if (!c->zf) dyn_write_reg(c, 0, dst, w, has_rex);
+        } else {
+            uint64_t dst = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
+            f_sub(c, acc, dst, w);
+            if (c->zf) dyn_write_rm(c, is_reg, rm_reg, ea, src, w, has_rex);
+            else       dyn_write_reg(c, 0, dst, w, has_rex);
+        }
         *p_pc = p + (uint64_t)mlen; return 1;
     }
     if (op2 == 0xC0 || op2 == 0xC1) { /* XADD r/m, r */
         int w = (op2 == 0xC0) ? 8 : bits;
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
-        uint64_t dst = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
+        if (!tls_dyn_fetch_ok) return -1;
         uint64_t src = dyn_read_reg(c, reg, w, has_rex);
-        uint64_t sum = f_add(c, dst, src, w);
-        dyn_write_reg(c, reg, dst, w, has_rex);
-        dyn_write_rm(c, is_reg, rm_reg, ea, sum, w, has_rex);
+        if (pfxF0 && !is_reg) {
+            uint64_t dst = dyn_atomic_op_mem(ea, w, DYN_ATM_ADD, src);
+            f_add(c, dst, src, w);
+            dyn_write_reg(c, reg, dst, w, has_rex);
+        } else {
+            uint64_t dst = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
+            uint64_t sum = f_add(c, dst, src, w);
+            dyn_write_reg(c, reg, dst, w, has_rex);
+            dyn_write_rm(c, is_reg, rm_reg, ea, sum, w, has_rex);
+        }
         *p_pc = p + (uint64_t)mlen; return 1;
     }
     if (op2 >= 0xC8 && op2 <= 0xCF) { /* BSWAP r32/r64 */
@@ -396,9 +564,11 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     if (op2 == 0xA3 || op2 == 0xAB || op2 == 0xB3 || op2 == 0xBB || op2 == 0xBA) { /* BT/BTS/BTR/BTC */
         int imm_sz = (op2 == 0xBA) ? 1 : 0;
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, imm_sz, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         int sub = (op2 == 0xBA) ? (reg & 7) : ((op2 == 0xA3) ? 4 : (op2 == 0xAB) ? 5 : (op2 == 0xB3) ? 6 : 7);
-        int64_t bit = (op2 == 0xBA) ? (int64_t)R8(p + (uint64_t)mlen)
+        int64_t bit = (op2 == 0xBA) ? (int64_t)dyn_f8(p + (uint64_t)mlen)
                                     : (int64_t)dyn_sign_ext(dyn_read_reg(c, reg, bits, has_rex), bits);
+        if (!tls_dyn_fetch_ok) return -1;
         uint64_t ubit;
         if (!is_reg && op2 != 0xBA) {
             int64_t word_off = (bit >= 0) ? (bit / bits) : ((bit - bits + 1) / bits);
@@ -407,16 +577,24 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         } else {
             ubit = (uint64_t)bit & (uint64_t)(bits - 1);
         }
-        uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, bits, has_rex);
         uint64_t m = 1ULL << ubit;
-        c->cf = (v & m) ? 1 : 0;
-        if (sub == 5)      dyn_write_rm(c, is_reg, rm_reg, ea, v | m, bits, has_rex);
-        else if (sub == 6) dyn_write_rm(c, is_reg, rm_reg, ea, v & ~m, bits, has_rex);
-        else if (sub == 7) dyn_write_rm(c, is_reg, rm_reg, ea, v ^ m, bits, has_rex);
+        if (pfxF0 && !is_reg && (sub == 5 || sub == 6 || sub == 7)) {
+            uint64_t v = (sub == 5) ? dyn_atomic_op_mem(ea, bits, DYN_ATM_OR, m)
+                       : (sub == 6) ? dyn_atomic_op_mem(ea, bits, DYN_ATM_AND, ~m)
+                                    : dyn_atomic_op_mem(ea, bits, DYN_ATM_XOR, m);
+            c->cf = (v & m) ? 1 : 0;
+        } else {
+            uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, bits, has_rex);
+            c->cf = (v & m) ? 1 : 0;
+            if (sub == 5)      dyn_write_rm(c, is_reg, rm_reg, ea, v | m, bits, has_rex);
+            else if (sub == 6) dyn_write_rm(c, is_reg, rm_reg, ea, v & ~m, bits, has_rex);
+            else if (sub == 7) dyn_write_rm(c, is_reg, rm_reg, ea, v ^ m, bits, has_rex);
+        }
         *p_pc = p + (uint64_t)mlen + (uint64_t)imm_sz; return 1;
     }
     if (op2 == 0xBC || op2 == 0xBD) { /* BSF/BSR and TZCNT/LZCNT */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, bits, has_rex);
         if (v == 0) {
             c->zf = 1;
@@ -433,6 +611,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 == 0xB8 && pfxF3) { /* POPCNT */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, bits, has_rex);
         uint64_t cnt = (uint64_t)__builtin_popcountll(v);
         c->zf = (v == 0); c->cf = c->of = c->sf = c->af = c->pf = 0;
@@ -442,7 +621,9 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     if (op2 == 0xA4 || op2 == 0xA5 || op2 == 0xAC || op2 == 0xAD) { /* SHLD / SHRD */
         int imm_sz = (op2 == 0xA4 || op2 == 0xAC) ? 1 : 0;
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, imm_sz, &mlen, &reg, &is_reg, &rm_reg);
-        uint64_t cnt = imm_sz ? R8(p + (uint64_t)mlen) : (c->rcx & 0xFFU);
+        if (!tls_dyn_fetch_ok) return -1;
+        uint64_t cnt = imm_sz ? dyn_f8(p + (uint64_t)mlen) : (c->rcx & 0xFFU);
+        if (!tls_dyn_fetch_ok) return -1;
         cnt &= (bits == 64) ? 63U : 31U;
         if (cnt > 0 && cnt < (uint64_t)bits) {
             uint64_t mask = (bits == 64) ? ~0ULL : ((1ULL << bits) - 1ULL);
@@ -466,6 +647,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     if (op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
         op2 == 0x6F || op2 == 0x7F) { /* MOVUPS/UPD/SS/SD, MOVAPS/APD, MOVDQA/DQU */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         int to_rm = (op2 == 0x11 || op2 == 0x29 || op2 == 0x7F);
         if (op2 == 0x10 && pfxF3) { /* MOVSS xmm, xmm/m32 */
             if (is_reg) { c->xmm[reg].d[0] = c->xmm[rm_reg].d[0]; }
@@ -490,6 +672,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 == 0x6E || op2 == 0x7E || op2 == 0xD6) { /* MOVD / MOVQ */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         if (op2 == 0x6E) { /* MOVD/Q xmm, r/m */
             int w = (rex & 8) ? 64 : 32;
             uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
@@ -510,6 +693,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     if (op2 == 0x58 || op2 == 0x5C || op2 == 0x59 || op2 == 0x5E ||
         op2 == 0x51 || op2 == 0x5D || op2 == 0x5F) { /* ADD/SUB/MUL/DIV/SQRT/MIN/MAX */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         if (pfxF3) { /* scalar float */
             float a = c->xmm[reg].f[0];
             float b;
@@ -549,6 +733,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 == 0x2E || op2 == 0x2F) { /* UCOMISS/UCOMISD/COMISS/COMISD */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         if (pfx66) {
             double b;
             if (is_reg) b = c->xmm[rm_reg].df[0];
@@ -565,6 +750,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     if (op2 == 0x54 || op2 == 0x55 || op2 == 0x56 || op2 == 0x57 ||
         op2 == 0xDB || op2 == 0xDF || op2 == 0xEB || op2 == 0xEF) { /* bitwise XMM */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         Xmm128 bv = is_reg ? c->xmm[rm_reg] : R128(ea);
         for (int i = 0; i < 2; i++) {
             if (op2 == 0x54 || op2 == 0xDB)      c->xmm[reg].q[i] &= bv.q[i];
@@ -576,6 +762,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 == 0x2A) { /* CVTSI2SS / CVTSI2SD */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         int w = (rex & 8) ? 64 : 32;
         int64_t iv = (int64_t)dyn_sign_ext(dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex), w);
         if (pfxF3)      c->xmm[reg].f[0] = (float)iv;
@@ -585,6 +772,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 == 0x2C || op2 == 0x2D) { /* CVTTSS2SI / CVTTSD2SI / CVTSS2SI / CVTSD2SI */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         int w = (rex & 8) ? 64 : 32;
         int64_t iv;
         if (pfxF3) {
@@ -603,6 +791,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 == 0x5A) { /* CVTSS2SD / CVTSD2SS */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         if (pfxF3) {
             float f;
             if (is_reg) f = c->xmm[rm_reg].f[0];
@@ -618,7 +807,9 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 == 0xC2) { /* CMPSS/SD/PS/PD */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 1, &mlen, &reg, &is_reg, &rm_reg);
-        uint8_t pred = R8(p + (uint64_t)mlen);
+        if (!tls_dyn_fetch_ok) return -1;
+        uint8_t pred = dyn_f8(p + (uint64_t)mlen);
+        if (!tls_dyn_fetch_ok) return -1;
         if (pfxF3) {
             float b;
             if (is_reg) b = c->xmm[rm_reg].f[0];
@@ -640,6 +831,7 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
     }
     if (op2 == 0x12 || op2 == 0x14 || op2 == 0x15 || op2 == 0x16) { /* MOVHLPS/MOVLPS/UNPCKL/UNPCKH/MOVLHPS */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+        if (!tls_dyn_fetch_ok) return -1;
         Xmm128 a = c->xmm[reg], b = is_reg ? c->xmm[rm_reg] : R128(ea);
         if (op2 == 0x12)      c->xmm[reg].q[0] = is_reg ? b.q[1] : R64(ea);
         else if (op2 == 0x16) c->xmm[reg].q[1] = is_reg ? b.q[0] : R64(ea);
@@ -669,34 +861,39 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
     for (uint64_t step = 0; max_steps == 0 || step < max_steps; step++) {
         if (c->halted) return 1;
         if (!dyn_addr_readable(pc)) {
+unreadable:
             fprintf(stderr, "[dyn-x86_64] unreadable pc=0x%llx (entered at 0x%llx, steps=%llu)\n",
                     (unsigned long long)pc, (unsigned long long)target, (unsigned long long)step);
             return 0;
         }
         c->rip = pc;
+        tls_dyn_fetch_ok = 1;
 
         uint8_t rex = 0;
-        int has_rex = 0, pfx66 = 0, pfx67 = 0, pfxF2 = 0, pfxF3 = 0;
+        int has_rex = 0, pfx66 = 0, pfx67 = 0, pfxF0 = 0, pfxF2 = 0, pfxF3 = 0;
         uint64_t seg_base = 0;
         uint64_t p = pc;
         for (int k = 0; k < 12; k++) {
-            uint8_t b = R8(p);
+            uint8_t b = dyn_f8(p);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             if (b == 0x66) { pfx66 = 1; p++; }
             else if (b == 0x67) { pfx67 = 1; p++; }
+            else if (b == 0xF0) { pfxF0 = 1; p++; }
             else if (b == 0xF2) { pfxF2 = 1; p++; }
             else if (b == 0xF3) { pfxF3 = 1; p++; }
             else if (b == 0x64) { seg_base = c->fs_base; p++; }
             else if (b == 0x65) { seg_base = c->gs_base; p++; }
-            else if (b == 0xF0 || b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36) { p++; }
+            else if (b == 0x2E || b == 0x3E || b == 0x26 || b == 0x36) { p++; }
             else if (b >= 0x40 && b <= 0x4F) { rex = b; has_rex = 1; p++; break; }
             else break;
         }
-        uint8_t op = R8(p++);
+        uint8_t op = dyn_f8(p++);
+        if (!tls_dyn_fetch_ok) goto unreadable;
         int bits = (rex & 8) ? 64 : (pfx66 ? 16 : 32);
 
         if (op == 0x90 && !(rex & 1)) { pc = p; continue; } /* NOP / PAUSE */
         if (op == 0xC3) { c->rip = pop64(c); return 1; } /* RET */
-        if (op == 0xC2) { uint16_t imm = R16(p); c->rip = pop64(c); c->rsp += imm; return 1; }
+        if (op == 0xC2) { uint16_t imm = dyn_f16(p); if (!tls_dyn_fetch_ok) goto unreadable; c->rip = pop64(c); c->rsp += imm; return 1; }
         if (op == 0xC9) { c->rsp = c->rbp; c->rbp = pop64(c); pc = p; continue; } /* LEAVE */
         if (op == 0x9C) { push64(c, dyn_pack_rflags(c)); pc = p; continue; } /* PUSHFQ */
         if (op == 0x9D) { dyn_unpack_rflags(c, pop64(c)); pc = p; continue; } /* POPFQ */
@@ -727,11 +924,12 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             *dyn_gpr(c, r) = pop64(c);
             pc = p; continue;
         }
-        if (op == 0x6A) { push64(c, (uint64_t)(int64_t)(int8_t)R8(p)); pc = p + 1ULL; continue; }
-        if (op == 0x68) { push64(c, (uint64_t)(int64_t)(int32_t)R32(p)); pc = p + 4ULL; continue; }
+        if (op == 0x6A) { int8_t imm = (int8_t)dyn_f8(p); if (!tls_dyn_fetch_ok) goto unreadable; push64(c, (uint64_t)(int64_t)imm); pc = p + 1ULL; continue; }
+        if (op == 0x68) { int32_t imm = (int32_t)dyn_f32(p); if (!tls_dyn_fetch_ok) goto unreadable; push64(c, (uint64_t)(int64_t)imm); pc = p + 4ULL; continue; }
         if (op == 0x8F) { /* POP r/m64 */
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             if ((reg & 7) != 0) goto unimpl;
             uint64_t v = pop64(c);
             dyn_write_rm(c, is_reg, rm_reg, ea, v, 64, has_rex);
@@ -747,24 +945,28 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
         }
         if (op >= 0xB0 && op <= 0xB7) { /* MOV r8, imm8 */
             int r = (op - 0xB0) | ((rex & 1) ? 8 : 0);
-            dyn_write_reg(c, r, R8(p), 8, has_rex);
+            uint8_t imm = dyn_f8(p);
+            if (!tls_dyn_fetch_ok) goto unreadable;
+            dyn_write_reg(c, r, imm, 8, has_rex);
             pc = p + 1ULL; continue;
         }
         if (op >= 0xB8 && op <= 0xBF) { /* MOV r16/32/64, imm */
             int r = (op - 0xB8) | ((rex & 1) ? 8 : 0);
-            if (bits == 64)      { *dyn_gpr(c, r) = R64(p); pc = p + 8ULL; }
-            else if (bits == 16) { SET16(*dyn_gpr(c, r), R16(p)); pc = p + 2ULL; }
-            else                 { SET32(*dyn_gpr(c, r), R32(p)); pc = p + 4ULL; }
+            if (bits == 64)      { uint64_t imm = dyn_f64(p); if (!tls_dyn_fetch_ok) goto unreadable; *dyn_gpr(c, r) = imm; pc = p + 8ULL; }
+            else if (bits == 16) { uint16_t imm = dyn_f16(p); if (!tls_dyn_fetch_ok) goto unreadable; SET16(*dyn_gpr(c, r), imm); pc = p + 2ULL; }
+            else                 { uint32_t imm = dyn_f32(p); if (!tls_dyn_fetch_ok) goto unreadable; SET32(*dyn_gpr(c, r), imm); pc = p + 4ULL; }
             continue;
         }
         if (op == 0xEB || op == 0xE9) { /* JMP rel8 / rel32 */
-            int64_t rel = (op == 0xEB) ? (int64_t)(int8_t)R8(p) : (int64_t)(int32_t)R32(p);
+            int64_t rel = (op == 0xEB) ? (int64_t)(int8_t)dyn_f8(p) : (int64_t)(int32_t)dyn_f32(p);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             uint64_t dest = p + (op == 0xEB ? 1ULL : 4ULL) + (uint64_t)rel;
             if (rt_has_dispatch(dest)) { rt_tailcall(c, dest); return 1; }
             pc = dest; continue;
         }
         if (op == 0xE8) { /* CALL rel32 */
-            int64_t rel = (int64_t)(int32_t)R32(p);
+            int64_t rel = (int64_t)(int32_t)dyn_f32(p);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             uint64_t next_pc = p + 4ULL;
             uint64_t dest = next_pc + (uint64_t)rel;
             push64(c, next_pc);
@@ -772,7 +974,8 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             pc = next_pc; continue;
         }
         if (op >= 0x70 && op <= 0x7F) { /* Jcc rel8 */
-            int64_t rel = (int64_t)(int8_t)R8(p);
+            int64_t rel = (int64_t)(int8_t)dyn_f8(p);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             uint64_t next_pc = p + 1ULL;
             if (dyn_cc(c, op)) {
                 uint64_t dest = next_pc + (uint64_t)rel;
@@ -784,7 +987,8 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             continue;
         }
         if (op >= 0xE0 && op <= 0xE3) { /* LOOPNE / LOOPE / LOOP / JRCXZ */
-            int64_t rel = (int64_t)(int8_t)R8(p);
+            int64_t rel = (int64_t)(int8_t)dyn_f8(p);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             uint64_t next_pc = p + 1ULL;
             int take = 0;
             if (op == 0xE3) {
@@ -798,15 +1002,17 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             continue;
         }
         if (op == 0x0F) {
-            int rc = dyn_exec_0f(c, &pc, p, rex, has_rex, pfx66, pfxF2, pfxF3, pfx67, seg_base, bits);
+            int rc = dyn_exec_0f(c, &pc, p, rex, has_rex, pfx66, pfxF2, pfxF3, pfxF0, pfx67, seg_base, bits);
             if (rc == 2) return 1;
             if (rc == 1) continue;
+            if (rc == -1) goto unreadable;
             goto unimpl;
         }
         if (op == 0x88 || op == 0x89 || op == 0x8A || op == 0x8B || op == 0x8D || op == 0x63) {
             int mlen, reg, is_reg, rm_reg;
             int w = (op == 0x88 || op == 0x8A) ? 8 : bits;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             if (op == 0x88 || op == 0x89) {
                 dyn_write_rm(c, is_reg, rm_reg, ea, dyn_read_reg(c, reg, w, has_rex), w, has_rex);
             } else if (op == 0x8A || op == 0x8B) {
@@ -820,14 +1026,20 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             }
             pc = p + (uint64_t)mlen; continue;
         }
-        if (op == 0x86 || op == 0x87) { /* XCHG r/m, r */
+        if (op == 0x86 || op == 0x87) { /* XCHG r/m, r (implicitly locked on memory) */
             int w = (op == 0x86) ? 8 : bits;
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             uint64_t a = dyn_read_reg(c, reg, w, has_rex);
-            uint64_t b = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
-            dyn_write_reg(c, reg, b, w, has_rex);
-            dyn_write_rm(c, is_reg, rm_reg, ea, a, w, has_rex);
+            if (!is_reg) {
+                uint64_t b = dyn_atomic_op_mem(ea, w, DYN_ATM_XCHG, a);
+                dyn_write_reg(c, reg, b, w, has_rex);
+            } else {
+                uint64_t b = dyn_read_reg(c, rm_reg, w, has_rex);
+                dyn_write_reg(c, reg, b, w, has_rex);
+                dyn_write_reg(c, rm_reg, a, w, has_rex);
+            }
             pc = p + (uint64_t)mlen; continue;
         }
         if (op == 0xC6 || op == 0xC7) { /* MOV r/m, imm */
@@ -835,9 +1047,11 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             int imm_sz = (w == 8) ? 1 : ((w == 16) ? 2 : 4);
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, imm_sz, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             if ((reg & 7) != 0) goto unimpl;
             uint64_t ip = p + (uint64_t)mlen;
-            uint64_t imm = (imm_sz == 1) ? R8(ip) : (imm_sz == 2) ? R16(ip) : (uint64_t)(int64_t)(int32_t)R32(ip);
+            uint64_t imm = (imm_sz == 1) ? dyn_f8(ip) : (imm_sz == 2) ? dyn_f16(ip) : (uint64_t)(int64_t)(int32_t)dyn_f32(ip);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             dyn_write_rm(c, is_reg, rm_reg, ea, imm, w, has_rex);
             pc = ip + (uint64_t)imm_sz; continue;
         }
@@ -846,14 +1060,18 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             int imm_sz = (op == 0x80 || op == 0x82 || op == 0x83) ? 1 : ((w == 16) ? 2 : 4);
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, imm_sz, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             uint64_t ip = p + (uint64_t)mlen;
-            uint64_t imm = (imm_sz == 1) ? (uint64_t)(int64_t)(int8_t)R8(ip)
-                         : (imm_sz == 2) ? (uint64_t)(int64_t)(int16_t)R16(ip)
-                         : (uint64_t)(int64_t)(int32_t)R32(ip);
-            uint64_t a = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
-            int wb = 0;
-            uint64_t r = dyn_alu(c, reg & 7, a, imm, w, &wb);
-            if (wb) dyn_write_rm(c, is_reg, rm_reg, ea, r, w, has_rex);
+            uint64_t imm = (imm_sz == 1) ? (uint64_t)(int64_t)(int8_t)dyn_f8(ip)
+                         : (imm_sz == 2) ? (uint64_t)(int64_t)(int16_t)dyn_f16(ip)
+                         : (uint64_t)(int64_t)(int32_t)dyn_f32(ip);
+            if (!tls_dyn_fetch_ok) goto unreadable;
+            if (!pfxF0 || is_reg || !dyn_atomic_alu(c, reg & 7, ea, imm, w)) {
+                uint64_t a = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
+                int wb = 0;
+                uint64_t r = dyn_alu(c, reg & 7, a, imm, w, &wb);
+                if (wb) dyn_write_rm(c, is_reg, rm_reg, ea, r, w, has_rex);
+            }
             pc = ip + (uint64_t)imm_sz; continue;
         }
         if ((op & 0xC4U) == 0x00U && (op & 7U) <= 5U) { /* 00..3D standard ALU r/m & AL/EAX imm */
@@ -862,7 +1080,8 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             if (sub == 4 || sub == 5) { /* AL/AX/EAX/RAX, imm */
                 int w = (sub == 4) ? 8 : bits;
                 int imm_sz = (w == 8) ? 1 : ((w == 16) ? 2 : 4);
-                uint64_t imm = (imm_sz == 1) ? R8(p) : (imm_sz == 2) ? R16(p) : (uint64_t)(int64_t)(int32_t)R32(p);
+                uint64_t imm = (imm_sz == 1) ? dyn_f8(p) : (imm_sz == 2) ? dyn_f16(p) : (uint64_t)(int64_t)(int32_t)dyn_f32(p);
+                if (!tls_dyn_fetch_ok) goto unreadable;
                 int wb = 0;
                 uint64_t r = dyn_alu(c, alu_op, dyn_read_reg(c, 0, w, has_rex), imm, w, &wb);
                 if (wb) dyn_write_reg(c, 0, r, w, has_rex);
@@ -872,13 +1091,16 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             int to_reg = (sub & 2) != 0;
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             uint64_t rv  = dyn_read_reg(c, reg, w, has_rex);
-            uint64_t rmv = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
-            int wb = 0;
-            uint64_t r = dyn_alu(c, alu_op, to_reg ? rv : rmv, to_reg ? rmv : rv, w, &wb);
-            if (wb) {
-                if (to_reg) dyn_write_reg(c, reg, r, w, has_rex);
-                else        dyn_write_rm(c, is_reg, rm_reg, ea, r, w, has_rex);
+            if (!pfxF0 || to_reg || is_reg || !dyn_atomic_alu(c, alu_op, ea, rv, w)) {
+                uint64_t rmv = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
+                int wb = 0;
+                uint64_t r = dyn_alu(c, alu_op, to_reg ? rv : rmv, to_reg ? rmv : rv, w, &wb);
+                if (wb) {
+                    if (to_reg) dyn_write_reg(c, reg, r, w, has_rex);
+                    else        dyn_write_rm(c, is_reg, rm_reg, ea, r, w, has_rex);
+                }
             }
             pc = p + (uint64_t)mlen; continue;
         }
@@ -886,13 +1108,15 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             int w = (op == 0x84) ? 8 : bits;
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             f_logic(c, dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex) & dyn_read_reg(c, reg, w, has_rex), w);
             pc = p + (uint64_t)mlen; continue;
         }
         if (op == 0xA8 || op == 0xA9) { /* TEST AL/EAX/RAX, imm */
             int w = (op == 0xA8) ? 8 : bits;
             int imm_sz = (w == 8) ? 1 : ((w == 16) ? 2 : 4);
-            uint64_t imm = (imm_sz == 1) ? R8(p) : (imm_sz == 2) ? R16(p) : (uint64_t)(int64_t)(int32_t)R32(p);
+            uint64_t imm = (imm_sz == 1) ? dyn_f8(p) : (imm_sz == 2) ? dyn_f16(p) : (uint64_t)(int64_t)(int32_t)dyn_f32(p);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             f_logic(c, dyn_read_reg(c, 0, w, has_rex) & imm, w);
             pc = p + (uint64_t)imm_sz; continue;
         }
@@ -900,9 +1124,11 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             int imm_sz = (op == 0x6B) ? 1 : ((bits == 16) ? 2 : 4);
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, imm_sz, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             uint64_t ip = p + (uint64_t)mlen;
+            int64_t b = (imm_sz == 1) ? (int64_t)(int8_t)dyn_f8(ip) : (imm_sz == 2) ? (int64_t)(int16_t)dyn_f16(ip) : (int64_t)(int32_t)dyn_f32(ip);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             int64_t a = (int64_t)dyn_sign_ext(dyn_read_rm(c, is_reg, rm_reg, ea, bits, has_rex), bits);
-            int64_t b = (imm_sz == 1) ? (int64_t)(int8_t)R8(ip) : (imm_sz == 2) ? (int64_t)(int16_t)R16(ip) : (int64_t)(int32_t)R32(ip);
             __int128 prod = (__int128)a * (__int128)b;
             uint64_t res = (uint64_t)prod;
             dyn_write_reg(c, reg, res, bits, has_rex);
@@ -914,7 +1140,9 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
             int imm_sz = (op == 0xC0 || op == 0xC1) ? 1 : 0;
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, imm_sz, &mlen, &reg, &is_reg, &rm_reg);
-            uint64_t cnt = imm_sz ? R8(p + (uint64_t)mlen) : ((op == 0xD0 || op == 0xD1) ? 1ULL : (c->rcx & 0xFFU));
+            if (!tls_dyn_fetch_ok) goto unreadable;
+            uint64_t cnt = imm_sz ? dyn_f8(p + (uint64_t)mlen) : ((op == 0xD0 || op == 0xD1) ? 1ULL : (c->rcx & 0xFFU));
+            if (!tls_dyn_fetch_ok) goto unreadable;
             uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
             uint64_t r = dyn_shift(c, reg & 7, v, cnt, w);
             dyn_write_rm(c, is_reg, rm_reg, ea, r, w, has_rex);
@@ -922,17 +1150,33 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
         }
         if (op == 0xF6 || op == 0xF7) { /* TEST/NOT/NEG/MUL/IMUL/DIV/IDIV */
             int w = (op == 0xF6) ? 8 : bits;
-            uint8_t peek_sub = (R8(p) >> 3) & 7;
+            uint8_t peek_sub = (dyn_f8(p) >> 3) & 7;
+            if (!tls_dyn_fetch_ok) goto unreadable;
             int imm_sz = (peek_sub <= 1) ? ((w == 8) ? 1 : ((w == 16) ? 2 : 4)) : 0;
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, imm_sz, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             int sub = reg & 7;
-            uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
             uint64_t ip = p + (uint64_t)mlen;
+            if (sub == 2 && pfxF0 && !is_reg) {
+                (void)dyn_atomic_op_mem(ea, w, DYN_ATM_XOR, ~0ULL);
+                pc = ip; continue;
+            }
+            if (sub == 3 && pfxF0 && !is_reg) {
+                uint64_t old = dyn_atomic_op_mem(ea, w, DYN_ATM_NEG, 0);
+                f_sub(c, 0, old, w);
+                c->cf = (old != 0);
+                pc = ip; continue;
+            }
             if (sub <= 1) {
-                uint64_t imm = (imm_sz == 1) ? R8(ip) : (imm_sz == 2) ? R16(ip) : (uint64_t)(int64_t)(int32_t)R32(ip);
+                uint64_t imm = (imm_sz == 1) ? dyn_f8(ip) : (imm_sz == 2) ? dyn_f16(ip) : (uint64_t)(int64_t)(int32_t)dyn_f32(ip);
+                if (!tls_dyn_fetch_ok) goto unreadable;
+                uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
                 f_logic(c, v & imm, w);
-            } else if (sub == 2) {
+                pc = ip + (uint64_t)imm_sz; continue;
+            }
+            uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
+            if (sub == 2) {
                 dyn_write_rm(c, is_reg, rm_reg, ea, ~v, w, has_rex);
             } else if (sub == 3) {
                 uint64_t r = f_sub(c, 0, v, w);
@@ -968,13 +1212,19 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
         if (op == 0xFE || op == 0xFF) { /* INC/DEC/CALL/JMP/PUSH r/m */
             int mlen, reg, is_reg, rm_reg;
             uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) goto unreadable;
             int sub = reg & 7;
             uint64_t next_pc = p + (uint64_t)mlen;
             if (sub == 0 || sub == 1) {
                 int w = (op == 0xFE) ? 8 : bits;
-                uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
-                uint64_t r = (sub == 0) ? f_inc(c, v, w) : f_dec(c, v, w);
-                dyn_write_rm(c, is_reg, rm_reg, ea, r, w, has_rex);
+                if (pfxF0 && !is_reg) {
+                    if (sub == 0) f_inc(c, dyn_atomic_op_mem(ea, w, DYN_ATM_ADD, 1), w);
+                    else          f_dec(c, dyn_atomic_op_mem(ea, w, DYN_ATM_SUB, 1), w);
+                } else {
+                    uint64_t v = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
+                    uint64_t r = (sub == 0) ? f_inc(c, v, w) : f_dec(c, v, w);
+                    dyn_write_rm(c, is_reg, rm_reg, ea, r, w, has_rex);
+                }
                 pc = next_pc; continue;
             }
             if (op == 0xFF && (sub == 2 || sub == 4 || sub == 6)) {
@@ -1025,7 +1275,11 @@ int rt_dyn_exec64(CPU64 *c, uint64_t target) {
         }
 unimpl:
         fprintf(stderr, "[dyn-x86_64] unimplemented opcode at 0x%llx: %02x %02x %02x %02x (entered at 0x%llx, steps=%llu)\n",
-                (unsigned long long)pc, R8(pc), R8(pc + 1), R8(pc + 2), R8(pc + 3),
+                (unsigned long long)pc,
+                dyn_addr_readable_n(pc, 1) ? R8(pc) : 0,
+                dyn_addr_readable_n(pc + 1, 1) ? R8(pc + 1) : 0,
+                dyn_addr_readable_n(pc + 2, 1) ? R8(pc + 2) : 0,
+                dyn_addr_readable_n(pc + 3, 1) ? R8(pc + 3) : 0,
                 (unsigned long long)target, (unsigned long long)step);
         return 0;
     }

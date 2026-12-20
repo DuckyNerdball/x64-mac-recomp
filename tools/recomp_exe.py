@@ -853,7 +853,7 @@ def stage_game_dir(plan: ExePlan, work_dir: str) -> str:
                 skip.add(os.path.relpath(gdll, plan.game_root))
             except ValueError:
                 pass
-        package_macos_app.clone_tree_deref(plan.game_root, stage, skip)
+        package_macos_app.clone_tree_deref(plan.game_root, stage, skip, allow_external=False)
 
         # Create 0-byte .exe placeholder so GetModuleFileNameW / FileAccess::exists probes succeed.
         open(os.path.join(stage, exe_name), "wb").close()
@@ -889,7 +889,7 @@ def stage_game_dir(plan: ExePlan, work_dir: str) -> str:
         return stage
 
     # General Windows .exe: clone the whole game directory so embedded resources / sibling files stay accessible.
-    package_macos_app.clone_tree_deref(plan.game_root, stage, skip)
+    package_macos_app.clone_tree_deref(plan.game_root, stage, skip, allow_external=False)
     return stage
 
 
@@ -912,16 +912,16 @@ def write_run_script(work_dir: str, out_bin: str, game_dir: str, dotnet_dir: Opt
     lines = [
         "#!/usr/bin/env bash",
         "set -euo pipefail",
-        f'export ELF64_WIN_ROOT="{game_dir}"',
-        f'export ELF64_IMG_DIR="{os.path.join(work_dir, "prep")}"',
+        f"export ELF64_WIN_ROOT={shlex.quote(game_dir)}",
+        f"export ELF64_IMG_DIR={shlex.quote(os.path.join(work_dir, 'prep'))}",
     ]
     if dotnet_dir:
-        lines.append(f'export ELF64_DOTNET_DIR="{dotnet_dir}"')
-        lines.append(f'export DYLD_FALLBACK_LIBRARY_PATH="{dotnet_dir}:/opt/homebrew/lib"')
+        lines.append(f"export ELF64_DOTNET_DIR={shlex.quote(dotnet_dir)}")
+        lines.append(f"export DYLD_FALLBACK_LIBRARY_PATH={shlex.quote(f'{dotnet_dir}:/opt/homebrew/lib')}")
     if dotnet_root:
-        lines.append(f'export DOTNET_ROOT="{dotnet_root}"')
-    lines.append(f'cd "{game_dir}"')
-    lines.append(f'exec "{out_bin}" "$@"')
+        lines.append(f"export DOTNET_ROOT={shlex.quote(dotnet_root)}")
+    lines.append(f"cd {shlex.quote(game_dir)}")
+    lines.append(f'exec {shlex.quote(out_bin)} "$@"')
     with open(sh_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     os.chmod(sh_path, 0o755)

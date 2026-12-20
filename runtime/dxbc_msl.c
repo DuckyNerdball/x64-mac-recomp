@@ -52,7 +52,8 @@ static void parse_sig(const uint8_t *payload, uint32_t sz, DxbcSigElem *arr, int
         arr[i].reg = rd32(payload + off + base + 16);
         arr[i].mask = payload[off + base + 20];
         if (name_off < sz) {
-            snprintf(arr[i].semantic, sizeof(arr[i].semantic), "%s", (const char *)(payload + name_off));
+            size_t nlen = strnlen((const char *)(payload + name_off), (size_t)(sz - name_off));
+            snprintf(arr[i].semantic, sizeof(arr[i].semantic), "%.*s", (int)nlen, (const char *)(payload + name_off));
         } else {
             arr[i].semantic[0] = '\0';
         }
@@ -271,12 +272,12 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
     const uint8_t *dxil = NULL;
     uint32_t dxil_sz = 0;
 
+    if (size < 32 || (size_t)nchunks > (size - 32) / 4) return -1;
     for (uint32_t i = 0; i < nchunks; i++) {
-        if (32 + (i + 1) * 4 > size) return -1;
         uint32_t coff = rd32(b + 32 + i * 4);
-        if (coff + 8 > size) return -1;
+        if ((size_t)coff > size || size - (size_t)coff < 8) return -1;
         uint32_t csz = rd32(b + coff + 4);
-        if (coff + 8 + csz > size) return -1;
+        if ((size_t)csz > size - (size_t)coff - 8) return -1;
         const uint8_t *payload = b + coff + 8;
         if (memcmp(b + coff, "ISGN", 4) == 0) {
             parse_sig(payload, csz, out->inputs, &out->num_inputs, 0);

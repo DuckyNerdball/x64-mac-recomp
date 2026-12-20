@@ -292,7 +292,6 @@ typedef struct {
     int           closed;
 } D12CommandListObj;
 
-#define D12_MAX_BUFS 512
 #define D12_MAX_RTAS 64
 struct D12DeviceObj {
     D12ComBase               base;
@@ -301,8 +300,9 @@ struct D12DeviceObj {
     id<MTLSamplerState>      default_sampler;
     id<MTLDepthStencilState> default_dss;
     pthread_mutex_t          buf_mu;
-    D12ResourceObj          *bufs[D12_MAX_BUFS];
+    D12ResourceObj         **bufs;
     size_t                   nbufs;
+    size_t                   bufs_cap;
     D12RtasEntry             rtas[D12_MAX_RTAS];
     size_t                   nrtas;
 };
@@ -457,7 +457,19 @@ static void d12_Release(CPU64 *c, void *ud) {
     (void)ud;
     D12ComBase *obj = (D12ComBase *)(uintptr_t)c->rcx;
     if (!obj) { c->rax = 0; return; }
-    if (obj->refcount > 0) obj->refcount--;
+    if (obj->refcount > 0 && --obj->refcount == 0 && obj->kind == D12_COM_RESOURCE) {
+        D12ResourceObj *r = (D12ResourceObj *)obj;
+        if (r->dev) {
+            pthread_mutex_lock(&r->dev->buf_mu);
+            for (size_t i = 0; i < r->dev->nbufs; i++) {
+                if (r->dev->bufs[i] == r) {
+                    r->dev->bufs[i] = r->dev->bufs[--r->dev->nbufs];
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&r->dev->buf_mu);
+        }
+    }
     c->rax = (uint64_t)obj->refcount;
 }
 static void d12_stub_ok(CPU64 *c, void *ud)   { (void)ud; c->rax = D12_S_OK; }
@@ -946,14 +958,14 @@ static void cl_BuildRaytracingAccelerationStructure(CPU64 *c, void *ud) {
     uint64_t desc_va = c->rdx;
     if (!cl || !desc_va) return;
     /* D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC:
-       +0 DestASData (8B), +8 Inputs (32B: +8 Type, +12 Flags, +16 NumDescs, +20 DescsLayout, +24 pGeomDescs/InstanceDescs),
-       +40 SourceASData (8B), +48 ScratchASData (8B) */
+       +0 DestASData (8B), +8 Inputs (24B: +8 Type, +12 Flags, +16 NumDescs, +20 DescsLayout, +24 pGeomDescs/InstanceDescs),
+       +32 SourceASData (8B), +40 ScratchASData (8B) */
     D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
     cmd.type = CMD_BUILD_RTAS;
     cmd.u.build_rtas.dst_va = R64(desc_va + 0);
     cmd.u.build_rtas.inputs_type = R32(desc_va + 8);
     cmd.u.build_rtas.num_descs = R32(desc_va + 16);
-    cmd.u.build_rtas.scratch_va = R64(desc_va + 48);
+    cmd.u.build_rtas.scratch_va = R64(desc_va + 40);
     uint64_t p_descs = R64(desc_va + 24);
     uint32_t layout = R32(desc_va + 20);
     if (cmd.u.build_rtas.inputs_type == 1 /* BOTTOM_LEVEL */ && cmd.u.build_rtas.num_descs > 0 && p_descs) {
@@ -1623,6 +1635,15 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
                             rpd.colorAttachments[k].texture = slot->res->mtl_tex;
                             rpd.colorAttachments[k].loadAction = MTLLoadActionLoad;
                             rpd.colorAttachments[k].storeAction = MTLStoreActionStore;
+                            has_target = 1;
+                        }
+                    }
+                    if (st.pso->dsv_fmt != MTLPixelFormatInvalid && st.dsv) {
+                        D12DescSlot *dslot = (D12DescSlot *)(uintptr_t)st.dsv;
+                        if (dslot && dslot->res && dslot->res->mtl_tex) {
+                            rpd.depthAttachment.texture = dslot->res->mtl_tex;
+                            rpd.depthAttachment.loadAction = MTLLoadActionLoad;
+                            rpd.depthAttachment.storeAction = MTLStoreActionStore;
                             has_target = 1;
                         }
                     }
@@ -2472,7 +2493,12 @@ static D12ResourceObj *d12_create_res_internal(D12DeviceObj *dev, uint32_t heap_
         if (r->mtl_buf) {
             r->gpu_va = (uint64_t)(uintptr_t)[r->mtl_buf contents];
             pthread_mutex_lock(&dev->buf_mu);
-            if (dev->nbufs < D12_MAX_BUFS) dev->bufs[dev->nbufs++] = r;
+            if (dev->nbufs == dev->bufs_cap) {
+                size_t ncap = dev->bufs_cap ? dev->bufs_cap * 2 : 64;
+                D12ResourceObj **nb = (D12ResourceObj **)realloc(dev->bufs, ncap * sizeof(*nb));
+                if (nb) { dev->bufs = nb; dev->bufs_cap = ncap; }
+            }
+            if (dev->nbufs < dev->bufs_cap) dev->bufs[dev->nbufs++] = r;
             pthread_mutex_unlock(&dev->buf_mu);
         }
     } else {
@@ -2839,6 +2865,41 @@ static void dev12_GetRTASPrebuildInfo(CPU64 *c, void *ud) {
 }
 
 /* ---- D3D12 IDXGISwapChain3 ---- */
+static id<MTLRenderPipelineState> g_d12_blit_pso = nil;
+static id<MTLSamplerState>        g_d12_blit_smp = nil;
+static MTLPixelFormat             g_d12_blit_fmt = MTLPixelFormatInvalid;
+
+static id<MTLRenderPipelineState> d12_get_present_blit_pso(id<MTLDevice> dev, MTLPixelFormat dst_fmt) {
+    if (g_d12_blit_pso && g_d12_blit_fmt == dst_fmt) return g_d12_blit_pso;
+    static NSString *const src =
+        @"#include <metal_stdlib>\n"
+         "using namespace metal;\n"
+         "struct POut { float4 pos [[position]]; float2 uv; };\n"
+         "vertex POut p_vs(uint vid [[vertex_id]]) {\n"
+         "    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);\n"
+         "    POut o; o.pos = float4(p, 0.0, 1.0); o.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5); return o;\n"
+         "}\n"
+         "fragment float4 p_ps(POut in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+         "    return t.sample(s, in.uv);\n"
+         "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) return nil;
+    MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+    d.vertexFunction = [lib newFunctionWithName:@"p_vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@"p_ps"];
+    d.colorAttachments[0].pixelFormat = dst_fmt;
+    g_d12_blit_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    g_d12_blit_fmt = dst_fmt;
+    if (!g_d12_blit_smp) {
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        g_d12_blit_smp = [dev newSamplerStateWithDescriptor:sd];
+    }
+    return g_d12_blit_pso;
+}
+
 static void d12_sc_Present(CPU64 *c, void *ud) {
     (void)ud;
     D12SwapChainObj *sc = (D12SwapChainObj *)(uintptr_t)c->rcx;
@@ -2849,14 +2910,31 @@ static void d12_sc_Present(CPU64 *c, void *ud) {
             id<CAMetalDrawable> drw = [sc->metal_layer nextDrawable];
             if (drw) {
                 id<MTLCommandBuffer> cb = [sc->queue->mtl_queue commandBuffer];
-                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-                NSUInteger w = (bb->mtl_tex.width < drw.texture.width) ? bb->mtl_tex.width : drw.texture.width;
-                NSUInteger h = (bb->mtl_tex.height < drw.texture.height) ? bb->mtl_tex.height : drw.texture.height;
-                [blit copyFromTexture:bb->mtl_tex sourceSlice:0 sourceLevel:0
-                         sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                            toTexture:drw.texture destinationSlice:0 destinationLevel:0
-                    destinationOrigin:MTLOriginMake(0, 0, 0)];
-                [blit endEncoding];
+                if (bb->mtl_tex.pixelFormat == drw.texture.pixelFormat &&
+                    bb->mtl_tex.width == drw.texture.width &&
+                    bb->mtl_tex.height == drw.texture.height) {
+                    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+                    [blit copyFromTexture:bb->mtl_tex sourceSlice:0 sourceLevel:0
+                             sourceOrigin:MTLOriginMake(0, 0, 0)
+                               sourceSize:MTLSizeMake(bb->mtl_tex.width, bb->mtl_tex.height, 1)
+                                toTexture:drw.texture destinationSlice:0 destinationLevel:0
+                        destinationOrigin:MTLOriginMake(0, 0, 0)];
+                    [blit endEncoding];
+                } else {
+                    id<MTLRenderPipelineState> bpso = d12_get_present_blit_pso(sc->queue->dev->mtl_dev, drw.texture.pixelFormat);
+                    if (bpso) {
+                        MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rpd.colorAttachments[0].texture = drw.texture;
+                        rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:rpd];
+                        [renc setRenderPipelineState:bpso];
+                        [renc setFragmentTexture:bb->mtl_tex atIndex:0];
+                        [renc setFragmentSamplerState:g_d12_blit_smp atIndex:0];
+                        [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+                        [renc endEncoding];
+                    }
+                }
                 [cb presentDrawable:drw];
                 [cb commit];
             }

@@ -334,6 +334,7 @@ static void w_VirtualFree(CPU64 *c, void *ud) {
         size_t tracked = vm_track_remove(addr);
         if (tracked) munmap((void *)(uintptr_t)addr, tracked);
         else if (sz) munmap((void *)(uintptr_t)addr, sz);
+        dyn_x86_invalidate();
     }
     c->rax = 1;
 }
@@ -564,8 +565,15 @@ static void w_GetTickCount(CPU64 *c, void *ud) { w_GetTickCount64(c, ud); SET32(
 extern void win32_poll_audio_callbacks(CPU64 *c);
 static void w_Sleep(CPU64 *c, void *ud) {
     (void)ud;
+    uint32_t ms = (uint32_t)c->rcx;
     win32_poll_audio_callbacks(c);
-    usleep((useconds_t)c->rcx * 1000U);
+    if (ms == 0xFFFFFFFFU) {
+        struct timespec ts = { 60, 0 };
+        for (;;) { nanosleep(&ts, NULL); win32_poll_audio_callbacks(c); }
+    } else if (ms > 0) {
+        struct timespec ts = { (time_t)(ms / 1000U), (long)((ms % 1000U) * 1000000U) };
+        nanosleep(&ts, NULL);
+    }
     win32_poll_audio_callbacks(c);
 }
 __thread uint32_t g_win32_tid_override = 0;
@@ -926,12 +934,17 @@ static void w_GetStdHandle(CPU64 *c, void *ud) {
 }
 static void w_WriteFile(CPU64 *c, void *ud) {
     (void)ud;
-    int fd = -1;
+    int fd = -1, close_fd = 0;
     if (c->rcx == 2) fd = STDOUT_FILENO;
     else if (c->rcx == 3) fd = STDERR_FILENO;
     else if ((fd = win32_handle_to_fd(c->rcx)) < 0) {
+        pthread_mutex_lock(&g_wh_mu);
         WinHandleObj *ho = wh_get(c->rcx);
-        if (ho && ho->kind == WH_FILE) fd = ho->fd;
+        if (ho && ho->kind == WH_FILE && ho->fd >= 0) {
+            fd = dup(ho->fd);
+            if (fd >= 0) close_fd = 1;
+        }
+        pthread_mutex_unlock(&g_wh_mu);
     }
     if (fd < 0) { c->rax = 0; return; }
     uint64_t ov = win64_arg_i(c, 4);
@@ -943,6 +956,7 @@ static void w_WriteFile(CPU64 *c, void *ud) {
     } else {
         n = write(fd, (const void *)(uintptr_t)c->rdx, (size_t)(uint32_t)c->r8);
     }
+    if (close_fd) close(fd);
     if (c->r9) W32(c->r9, n >= 0 ? (uint32_t)n : 0);
     c->rax = (n >= 0) ? 1 : 0;
 }

@@ -4,7 +4,6 @@
 
 import argparse
 import json
-import os
 
 
 def c_ret_type(t: dict) -> str:
@@ -84,9 +83,6 @@ def generate(abi_json: str, out_path: str) -> None:
     out.append("    uint64_t args[1] = { postinit };\n")
     out.append("    return (void *)(uintptr_t)gd_invoke_win64(c, g_gd_ctor_guest[idx], args, NULL, 0, 1, NULL);\n")
     out.append("}\n")
-    out.append("#define GD_CTOR_TRAMP(N) static void *gd_ctor_##N(uint8_t p) { return gd_call_ctor_slot(N, p); }\n")
-    out.append("#define GD_CTOR_8(B) GD_CTOR_TRAMP(B##0) GD_CTOR_TRAMP(B##1) GD_CTOR_TRAMP(B##2) GD_CTOR_TRAMP(B##3) "
-               "GD_CTOR_TRAMP(B##4) GD_CTOR_TRAMP(B##5) GD_CTOR_TRAMP(B##6) GD_CTOR_TRAMP(B##7)\n")
     for idx in range(2048):
         out.append(f"static void *gd_ctor_{idx}(uint8_t p) {{ return gd_call_ctor_slot({idx}, p); }}\n")
     out.append("static void *(*const g_gd_ctor_arm64[GD_MAX_CTORS])(uint8_t) = {\n")

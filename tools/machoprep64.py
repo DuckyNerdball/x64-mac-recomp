@@ -17,7 +17,6 @@ from typing import Dict, List, Optional, Tuple
 
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
-FAT_CIGAM = 0xBEBAFECA
 CPU_TYPE_X86_64 = 0x01000007
 
 LC_SYMTAB = 0x2

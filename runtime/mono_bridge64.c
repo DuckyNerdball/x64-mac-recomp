@@ -73,15 +73,19 @@ static char g_mono_bcl_dir[512] = "";
 static char g_mono_etc_dir[512] = "";
 static char g_mono_lib_dir[512] = "";
 
-static void *mono_load_lib(void) {
-    if (g_mono_tried) return g_mono_dl;
-    g_mono_tried = 1;
+static void mono_sanitize_gc_params(void) {
     /* Unity sets MONO_GC_PARAMS=incremental=3 for BDWGC; override for SGen so
      * nursery collections do not move raw MonoObject* pointers held by Unity C++. */
     const char *gcp = getenv("MONO_GC_PARAMS");
     if (!gcp || strstr(gcp, "incremental") != NULL) {
         setenv("MONO_GC_PARAMS", "nursery-size=256m,evacuation-threshold=0,no-dynamic-nursery", 1);
     }
+}
+
+static void *mono_load_lib(void) {
+    if (g_mono_tried) return g_mono_dl;
+    g_mono_tried = 1;
+    mono_sanitize_gc_params();
     const char *env = getenv("ELF64_MONO_DYLIB");
     const char *cands[] = {
         env,
@@ -262,6 +266,7 @@ typedef struct {
     uint64_t target;
     char    *name;
     int      sig_checked;
+    int      has_this;
     int      nparams;
     MonoIcallType result;
     MonoIcallType args[MONO_MAX_ICALL_ARGS];
@@ -400,7 +405,10 @@ static void mono_icall_resolve_sig(MonoIcallSlot *sl) {
     if (!sig) return;
     sl->result = mono_classify_type(get_ret ? get_ret(sig) : NULL);
     int idx = 0;
-    if (has_this && has_this(sig)) sl->args[idx++] = mono_classify_type(NULL);
+    if (has_this && has_this(sig)) {
+        sl->has_this = 1;
+        sl->args[idx++] = mono_classify_type(NULL);
+    }
     void *iter = NULL;
     void *pt = NULL;
     while (idx < MONO_MAX_ICALL_ARGS && (pt = get_params(sig, &iter)) != NULL) {
@@ -465,23 +473,29 @@ void mono_icall_bridge_call(uint64_t slot, const uint64_t *gprs, const Xmm128 *f
     uint64_t scratch_va = frame_rsp + arg_area;
 
     int win_slot = 0;
+    int gi = 0, fi = 0, start_k = 0;
     uint64_t sret_va = 0;
     uint8_t rk = sl->result.kind;
     if (rk == IC_HFA3_F32 || rk == IC_HFA4_F32 || rk == IC_STRUCT16) {
         sret_va = scratch_va;
         scratch_va += 16ULL;
         memset((void *)(uintptr_t)sret_va, 0, 16);
-        w64_put_slot(c, frame_rsp, win_slot++, sret_va, 0, (Xmm128){0});
     } else if (rk == IC_STRUCTBG) {
         /* ARM64 passes >16B sret pointer in x8 (gprs[8]). */
         sret_va = gprs[8];
+    }
+    if (sret_va) {
+        if (sl->has_this) {
+            /* Win64 instance methods place `this` in rcx and hidden sret in rdx. */
+            w64_put_slot(c, frame_rsp, win_slot++, gprs[gi++], 0, (Xmm128){0});
+            start_k = 1;
+        }
         w64_put_slot(c, frame_rsp, win_slot++, sret_va, 0, (Xmm128){0});
     }
 
-    if (sl->nparams > 0) {
-        int gi = 0, fi = 0;
+    if (sl->nparams > start_k) {
         size_t stack_offset = 0;
-        for (int k = 0; k < sl->nparams; k++) {
+        for (int k = start_k; k < sl->nparams; k++) {
             MonoIcallType arg = sl->args[k];
             uint8_t ak = arg.kind;
             if (ak == IC_F32 || ak == IC_F64) {
@@ -657,13 +671,14 @@ static void m_jit_init_version(CPU64 *c, void *ud) {
     typedef uint64_t (*Fn)(const char *, const char *);
     Fn fn = (Fn)mono_sym((const char *)ud);
     if (!fn) { c->rax = 0; return; }
-    const char *gcp = getenv("MONO_GC_PARAMS");
-    if (!gcp || strstr(gcp, "incremental") != NULL) {
-        setenv("MONO_GC_PARAMS", "nursery-size=256m,evacuation-threshold=0,no-dynamic-nursery", 1);
-    }
+    mono_sanitize_gc_params();
     g_mono_tls_cpu = c;
     c->rax = fn((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx);
     mono_register_compat_icalls();
+}
+static void m_init_sanitize(CPU64 *c, void *ud) {
+    mono_sanitize_gc_params();
+    m_fwd_dyn(c, mono_sym((const char *)ud));
 }
 
 /* ---- Path-translating Mono entry points (Windows '\' -> POSIX '/') ---- */
@@ -1293,8 +1308,12 @@ void rt_register_mono_bridge64(void) {
     #define ALIAS(nm, target) rt_register_shim(nm, m_alias, (void *)(target))
 
     /* Path-translating core entry points */
+    REG("mono_init", m_init_sanitize, "mono_init");
+    REG("mono_init_from_assembly", m_init_sanitize, "mono_init_from_assembly");
+    REG("mono_init_version", m_init_sanitize, "mono_init_version");
     REG("mono_jit_init", m_jit_init_version, "mono_jit_init");
     REG("mono_jit_init_version", m_jit_init_version, "mono_jit_init_version");
+    REG("mono_jit_init_version_for_test_only", m_jit_init_version, "mono_jit_init_version_for_test_only");
     REG("mono_set_dirs", m_set_dirs, NULL);
     REG("mono_set_assemblies_path", m_set_assemblies_path, NULL);
     REG("mono_set_assemblies_path_null_separated", m_set_assemblies_path_null_sep, NULL);

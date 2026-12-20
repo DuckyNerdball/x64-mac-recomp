@@ -23,7 +23,6 @@ IMAGE_SCN_MEM_EXECUTE = 0x20000000
 MH_MAGIC = 0xFEEDFACE
 MH_MAGIC_64 = 0xFEEDFACF
 FAT_MAGIC = 0xCAFEBABE
-FAT_CIGAM = 0xBEBAFECA
 CPU_TYPE_I386 = 7
 CPU_TYPE_X86_64 = 0x01000007
 LC_SEGMENT = 0x1
@@ -207,10 +206,14 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
         if exp_rva and exp_sz and exp_rva + 40 <= len(mem):
             nfuncs, nnames, fn_rva, nm_rva, ord_rva = struct.unpack_from("<IIIII", mem, exp_rva + 20)
             for i in range(nnames):
+                if nm_rva + (i + 1) * 4 > len(mem) or ord_rva + (i + 1) * 2 > len(mem):
+                    break
                 nrva = struct.unpack_from("<I", mem, nm_rva + i * 4)[0]
                 oi = struct.unpack_from("<H", mem, ord_rva + i * 2)[0]
-                if oi < nfuncs:
+                if oi < nfuncs and fn_rva + (oi + 1) * 4 <= len(mem):
                     frva = struct.unpack_from("<I", mem, fn_rva + oi * 4)[0]
+                    if exp_rva <= frva < exp_rva + exp_sz:
+                        continue
                     ename = read_cstr(mem, nrva)
                     exports[ename] = base + frva
                     if "@" in ename and not ename.startswith("?"):

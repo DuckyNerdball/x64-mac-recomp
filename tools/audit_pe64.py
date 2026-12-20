@@ -166,14 +166,15 @@ def _inspect_pe_headers(path: str) -> Dict[str, object]:
         secs.append({"name": sname, "va": va, "vsize": vsize, "rsize": rsize, "chars": schars, "entropy": round(ent, 2)})
     info["sections"] = secs
     info["exports_vst2"] = (b"VSTPluginMain" in raw)
-    info["has_denuvo_str"] = (b"denuvo" in raw.lower() or b".denuvo" in raw)
+    info["has_denuvo_str"] = (b".denuvo" in raw)
     return info
 
 
 def preflight_scan(target: str) -> dict:
     """Static pre-flight compatibility audit: DRM, kernel anti-cheat, packers, drivers, and engine."""
     target = os.path.abspath(target)
-    root_dir = target if os.path.isdir(target) else os.path.dirname(target)
+    is_dir = os.path.isdir(target)
+    root_dir = target if is_dir else os.path.dirname(target)
     main_file = target if os.path.isfile(target) else None
 
     blockers: List[dict] = []
@@ -181,9 +182,10 @@ def preflight_scan(target: str) -> dict:
     engines: List[str] = []
     kind = "unknown"
 
-    # Scan directory entries (up to depth 2) for anti-cheat, engine, and runtime markers
+    # Scan directory entries (up to depth 2) for anti-cheat, engine, and runtime markers;
+    # for a single file, avoid walking the parent dir for unrelated sibling anti-cheat files.
     found_files: List[str] = []
-    if os.path.isdir(root_dir):
+    if is_dir:
         for dirpath, dirnames, filenames in os.walk(root_dir):
             rel = os.path.relpath(dirpath, root_dir)
             depth = 0 if rel == "." else rel.count(os.sep) + 1
@@ -194,6 +196,15 @@ def preflight_scan(target: str) -> dict:
                 found_files.append(os.path.join(dirpath, fn))
 
     low_names = {os.path.basename(p).lower(): p for p in found_files}
+    engine_names = (
+        set(low_names)
+        if is_dir
+        else (
+            {fn.lower() for fn in os.listdir(root_dir) if os.path.isfile(os.path.join(root_dir, fn))}
+            if os.path.isdir(root_dir)
+            else set()
+        )
+    )
     if main_file is None:
         try:
             pes = collect_pe_files(root_dir)
@@ -300,26 +311,26 @@ def preflight_scan(target: str) -> dict:
         engines.append("Epic Online Services (Native ARM64 EOS + Anti-Cheat bridge)")
 
     # Engine detection
-    if "gameassembly.dll" in low_names:
+    if "gameassembly.dll" in engine_names:
         engines.append("Unity (IL2CPP)")
-    if "mono-2.0-bdwgc.dll" in low_names or "mono.dll" in low_names or "assembly-csharp.dll" in low_names:
+    if "mono-2.0-bdwgc.dll" in engine_names or "mono.dll" in engine_names or "assembly-csharp.dll" in engine_names:
         engines.append("Unity (Mono via ARM64 Mono bridge)")
-    if "tier0.dll" in low_names or "shaderapidx9.dll" in low_names:
+    if "tier0.dll" in engine_names or "shaderapidx9.dll" in engine_names:
         engines.append("Valve Source Engine (D3D9 -> Metal)")
-    if any(nm.endswith(".pck") for nm in low_names):
+    if any(nm.endswith(".pck") for nm in engine_names):
         engines.append("Godot Engine")
     if (
-        any("ue4" in nm or "unreal" in nm or nm.endswith("-win64-shipping.exe") for nm in low_names)
-        or os.path.isdir(os.path.join(root_dir, "Engine", "Binaries"))
+        any("ue4" in nm or "unreal" in nm or nm.endswith("-win64-shipping.exe") for nm in engine_names)
+        or (is_dir and os.path.isdir(os.path.join(root_dir, "Engine", "Binaries")))
     ):
         engines.append("Unreal Engine")
-    if "data.win" in low_names or "game.unx" in low_names:
+    if "data.win" in engine_names or "game.unx" in engine_names:
         engines.append("GameMaker")
-    if "nw.dll" in low_names or os.path.isfile(os.path.join(root_dir, "www", "js", "rpg_core.js")) or os.path.isfile(os.path.join(root_dir, "js", "rmmz_core.js")):
+    if "nw.dll" in engine_names or (is_dir and (os.path.isfile(os.path.join(root_dir, "www", "js", "rpg_core.js")) or os.path.isfile(os.path.join(root_dir, "js", "rmmz_core.js")))):
         engines.append("RPG Maker / NW.js")
-    if "love.dll" in low_names:
+    if "love.dll" in engine_names:
         engines.append("Love2D")
-    if os.path.isdir(os.path.join(root_dir, "renpy")):
+    if is_dir and os.path.isdir(os.path.join(root_dir, "renpy")):
         engines.append("Ren'Py")
 
     # Deduplicate blockers by code

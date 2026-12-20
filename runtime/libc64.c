@@ -109,7 +109,10 @@ static int sysv_vsnprintf(char *out, size_t cap, const char *fmt, SysVVarArgs *v
             else n = snprintf(tmp, sizeof(tmp), spec, s);
         } else if (conv == 'p') {
             void *ptr = (void *)(uintptr_t)sysv_va_gp(va);
-            n = snprintf(tmp, sizeof(tmp), spec, ptr);
+            if (has_w_star && has_p_star) n = snprintf(tmp, sizeof(tmp), spec, w_val, p_val, ptr);
+            else if (has_w_star) n = snprintf(tmp, sizeof(tmp), spec, w_val, ptr);
+            else if (has_p_star) n = snprintf(tmp, sizeof(tmp), spec, p_val, ptr);
+            else n = snprintf(tmp, sizeof(tmp), spec, ptr);
         } else if (conv == 'n') {
             int *np = (int *)(uintptr_t)sysv_va_gp(va);
             if (np) *np = (int)pos;
@@ -129,6 +132,7 @@ static int sysv_vsnprintf(char *out, size_t cap, const char *fmt, SysVVarArgs *v
             }
         }
         if (n > 0) {
+            if (n > (int)sizeof(tmp) - 1) n = (int)sizeof(tmp) - 1;
             for (int i = 0; i < n; i++) {
                 if (pos + 1 < cap) out[pos] = tmp[i];
                 pos++;
@@ -315,8 +319,22 @@ static void sh_mmap(CPU64 *c, void *ud) {
     void *p = mmap((void *)(uintptr_t)c->rdi, (size_t)c->rsi, prot, mf, (int)c->r8, (off_t)c->r9);
     c->rax = (uint64_t)(uintptr_t)p;
 }
-static void sh_munmap(CPU64 *c, void *ud)   { (void)ud; c->rax = (uint64_t)(int64_t)munmap((void *)(uintptr_t)c->rdi, (size_t)c->rsi); }
-static void sh_mprotect(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)mprotect((void *)(uintptr_t)c->rdi, (size_t)c->rsi, (int)c->rdx & ~PROT_EXEC); }
+static void sh_munmap(CPU64 *c, void *ud) {
+    (void)ud;
+    int r = munmap((void *)(uintptr_t)c->rdi, (size_t)c->rsi);
+#ifndef ELF64_ARCH32
+    if (r == 0) dyn_x86_invalidate();
+#endif
+    c->rax = (uint64_t)(int64_t)r;
+}
+static void sh_mprotect(CPU64 *c, void *ud) {
+    (void)ud;
+    int r = mprotect((void *)(uintptr_t)c->rdi, (size_t)c->rsi, (int)c->rdx & ~PROT_EXEC);
+#ifndef ELF64_ARCH32
+    if (r == 0) dyn_x86_invalidate();
+#endif
+    c->rax = (uint64_t)(int64_t)r;
+}
 
 /* ---- Time ---- */
 static void sh_clock_gettime(CPU64 *c, void *ud) {

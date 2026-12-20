@@ -555,6 +555,84 @@ class TestLift64(unittest.TestCase):
         self.assertIn("W32(rt_mono_list_size_address(_r_rax), GET32(_r_rcx))", code)
         self.assertEqual(code.count("rt_mono_list_size_address"), 2)
 
+    def test_audit_fix_lifter_semantics(self):
+        def _lift(txt: str, is_arch32: bool = False) -> str:
+            pfx, mnem, ops = lift64.parse_insn_text(txt)
+            unimpl = []
+            code = lift64.lift_insn(lift64.Insn(0x1000, 4, txt, pfx, mnem, ops), {0x1000}, False, unimpl, is_arch32=is_arch32)
+            self.assertEqual(unimpl, [], f"failed on {txt}")
+            return code
+
+        # 1. shld/shrd preserve CF across f_logic
+        shld = _lift("shld eax, ebx, 1")
+        shrd = _lift("shrd eax, ebx, 1")
+        for s in (shld, shrd):
+            self.assertIn("uint8_t _cf =", s)
+            self.assertIn("c->cf = _cf;", s)
+            self.assertLess(s.index("f_logic("), s.index("c->cf = _cf;"))
+
+        # 2. AVX-512 signed vs unsigned vpcmpgt
+        self.assertIn("int64_t _a = (int64_t)_a0.sd[_i]", _lift("vpcmpgtd k1, zmm0, zmm1"))
+        self.assertIn("uint64_t _a = (uint64_t)_a0.d[_i]", _lift("vpcmpgtud k1, zmm0, zmm1"))
+
+        # 3. lock bts/btr/btc use atomic fetch ops and overflow-safe floor division
+        lbts = _lift("lock bts dword ptr [rdi], ecx")
+        lbtr = _lift("lock btr qword ptr [rdi], rcx")
+        lbtc_imm = _lift("lock btc dword ptr [rdi], 5")
+        self.assertIn("__atomic_fetch_or((uint8_t *)RT_PTR(_ea), _mk, __ATOMIC_SEQ_CST)", lbts)
+        self.assertIn("(((_bo + 1) / 8) - 1)", lbts)
+        self.assertIn("__atomic_fetch_and((uint8_t *)RT_PTR(_ea), (uint8_t)(~_mk), __ATOMIC_SEQ_CST)", lbtr)
+        self.assertIn("__atomic_fetch_xor((uint8_t *)RT_PTR(_ea), _mk, __ATOMIC_SEQ_CST)", lbtc_imm)
+
+        # 4. pop [rsp+disp] pops into temp before EA computation
+        pop64 = _lift("pop qword ptr [rsp + 8]")
+        pop32 = _lift("pop dword ptr [esp + 4]", is_arch32=True)
+        self.assertTrue(pop64.startswith("{ uint64_t _pv = pop64(c);"))
+        self.assertIn("_pv", pop64.split(";", 1)[1])
+        self.assertTrue(pop32.startswith("{ uint32_t _pv = pop32(c);"))
+
+        # 5. SSE packed shift counts stay 64-bit
+        self.assertIn("uint64_t _sh =", _lift("psllq xmm0, xmm1"))
+        self.assertIn("uint64_t _sh =", _lift("psrad xmm0, xmm1"))
+
+        # Runtime sanity check for shld/shrd CF, signed vpcmpgtd, lock bts negative bit, and pop [rsp+8]
+        rt_dir = os.path.join(REPO_ROOT, "runtime")
+        c_src = (
+            '#include "cpu64.h"\n#include <assert.h>\n#include <stdlib.h>\n'
+            'int main(void) {\n'
+            '  CPU64 cpu = {0}; CPU64 *c = &cpu;\n'
+            '  uint8_t *mem = (uint8_t *)calloc(1, 0x2000);\n'
+            '  c->rax = 0x80000000ULL; c->rbx = 0;\n'
+            f'  {shld}\n'
+            '  assert(c->rax == 0 && c->cf == 1);\n'
+            '  c->rax = 1; c->rbx = 0;\n'
+            f'  {shrd}\n'
+            '  assert(c->rax == 0 && c->cf == 1);\n'
+            '  c->xmm[0].sd[0] = -1; c->xmm[1].sd[0] = 1;\n'
+            '  c->xmm[0].sd[1] = 2;  c->xmm[1].sd[1] = -3;\n'
+            f'  {_lift("vpcmpgtd k1, zmm0, zmm1")}\n'
+            '  assert((c->kreg[1] & 3ULL) == 2ULL);\n'
+            '  c->rdi = (uint64_t)(uintptr_t)(mem + 0x100); c->rcx = (uint64_t)-1;\n'
+            f'  {lbts}\n'
+            '  assert(c->cf == 0 && mem[0x0ff] == 0x80);\n'
+            '  c->rsp = (uint64_t)(uintptr_t)(mem + 0x200);\n'
+            '  W64(c->rsp, 0x12345678ULL); W64(c->rsp + 0x10, 0);\n'
+            f'  {pop64}\n'
+            '  assert(c->rsp == (uint64_t)(uintptr_t)(mem + 0x208) && R64((uint64_t)(uintptr_t)(mem + 0x210)) == 0x12345678ULL);\n'
+            '  free(mem);\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            c_path = os.path.join(d, "audit_check.c")
+            bin_path = os.path.join(d, "audit_check")
+            with open(c_path, "w") as f:
+                f.write(c_src)
+            r = subprocess.run(["clang", "-O1", f"-I{rt_dir}", c_path, "-lm", "-o", bin_path], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"clang failed:\n{r.stderr}")
+            r2 = subprocess.run([bin_path], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, f"audit_check failed:\n{r2.stderr}")
+
 
 class TestGenVulkan64(unittest.TestCase):
     def test_vk_xml_parses_core_commands(self):
@@ -652,6 +730,29 @@ class TestPackageMacOSApp(unittest.TestCase):
             with open(out_f, "rb") as rf:
                 self.assertEqual(rf.read(), b"DATA")
             self.assertFalse(os.path.exists(os.path.join(dst, "cfg", "video.txt")))
+
+    def test_clone_tree_deref_cycle_and_escape_guard(self):
+        import package_macos_app
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "src")
+            ext = os.path.join(d, "ext")
+            dst = os.path.join(d, "dst")
+            os.makedirs(src)
+            os.makedirs(os.path.join(ext, "sub"))
+            with open(os.path.join(src, "ok.bin"), "wb") as f:
+                f.write(b"OK")
+            with open(os.path.join(ext, "secret.bin"), "wb") as f:
+                f.write(b"NO")
+            with open(os.path.join(ext, "sub", "nested.bin"), "wb") as f:
+                f.write(b"NO")
+            os.symlink(src, os.path.join(src, "loop"))
+            os.symlink(os.path.join(ext, "secret.bin"), os.path.join(src, "esc.bin"))
+            os.symlink(os.path.join(ext, "sub"), os.path.join(src, "esc_dir"))
+            n = package_macos_app.clone_tree_deref(src, dst, set(), allow_external=False)
+            self.assertEqual(n, 1)
+            self.assertTrue(os.path.isfile(os.path.join(dst, "ok.bin")))
+            self.assertFalse(os.path.exists(os.path.join(dst, "esc.bin")))
+            self.assertFalse(os.path.exists(os.path.join(dst, "esc_dir")))
 
 
 class TestGenOpenGL64(unittest.TestCase):
@@ -844,6 +945,19 @@ class TestRecompExe(unittest.TestCase):
             pf_gm = audit_pe64.preflight_scan(gm_exe)
             self.assertIn("GameMaker", pf_gm["engines"])
 
+    def test_write_run_script_quotes_special_chars(self):
+        with tempfile.TemporaryDirectory() as d:
+            game_dir = os.path.join(d, 'Game "1" $(id)')
+            out_bin = os.path.join(d, "bin 'x'")
+            os.makedirs(game_dir)
+            sh_path = recomp_exe.write_run_script(d, out_bin, game_dir, None, None)
+            with open(sh_path, encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn(f"export ELF64_WIN_ROOT='{game_dir}'", txt)
+            self.assertIn(f"cd '{game_dir}'", txt)
+            self.assertIn("exec ", txt)
+            self.assertNotIn(f'"{game_dir}"', txt)
+
 
 class TestCli(unittest.TestCase):
     def test_parse_path_and_discover_filters(self):
@@ -938,6 +1052,22 @@ class TestPreflightScan(unittest.TestCase):
             self.assertEqual(r6["status"], "warning")
             self.assertTrue(any(w["code"] == "ANTICHEAT_EOS_MAC" for w in r6["warnings"]))
             self.assertTrue(any("Epic Online Services" in e for e in r6["engines"]))
+
+            # 7) Single clean exe in a dirty parent dir is not blocked by sibling anti-cheat,
+            #    and plain "denuvo" text does not false-positive while ".denuvo" does.
+            dirty = os.path.join(d, "dirty_parent")
+            os.makedirs(os.path.join(dirty, "other"))
+            solo = os.path.join(dirty, "solo.exe")
+            _w(solo, self._make_pe64_with_section(b".text") + b"no denuvo here")
+            _w(os.path.join(dirty, "EasyAntiCheat_x64.dll"), b"MZ")
+            _w(os.path.join(dirty, "other", "BEClient_x64.dll"), b"MZ")
+            r7 = audit_pe64.preflight_scan(solo)
+            self.assertEqual(r7["status"], "ready")
+            p_den = os.path.join(d, "den.exe")
+            _w(p_den, self._make_pe64_with_section(b".text") + b".denuvo")
+            r8 = audit_pe64.preflight_scan(p_den)
+            self.assertEqual(r8["status"], "blocked")
+            self.assertTrue(any(b["code"] == "DRM_DENUVO" for b in r8["blockers"]))
 
 
 if __name__ == "__main__":

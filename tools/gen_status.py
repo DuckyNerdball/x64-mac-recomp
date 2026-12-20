@@ -25,7 +25,6 @@ import math
 import os
 import re
 import sys
-import tempfile
 from typing import Dict, List, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -35,7 +34,6 @@ DOCS_DIR = os.path.join(REPO_ROOT, "docs")
 
 sys.path.insert(0, TOOLS_DIR)
 import audit_pe64  # noqa: E402
-import peprep64  # noqa: E402
 
 # Core Portal: Revolution Win64 module graph (excluding Qt editor tools).
 REVOLUTION_CORE_DLLS = [
