@@ -7,6 +7,7 @@ Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple
 - [Overview](#overview)
 - [Demos](#demos)
   - [Unreal Engine 4/5](#unreal-engine-45)
+  - [Unity 6 (R.E.P.O.)](#unity-6-repo)
   - [Team Fortress 2](#team-fortress-2)
   - [Portal: Revolution](#portal-revolution)
   - [Godot Games (Any Windows .exe)](#godot-games-any-windows-exe)
@@ -40,6 +41,16 @@ Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple
 ![One-armed cook (Unreal Engine 4 Windows .exe) 3D character, lighting, and interactive Slate/UMG inventory running natively on Apple Silicon Metal](docs/ue4_oac_demo.jpg)
 
 <sub>Statically recompiles the official Windows 64-bit **One-armed cook** Unreal Engine 4 build (`OAC-Win64-Shipping.exe`, 78 MB, plus 13 ThirdParty DLLs including PhysX3, APEX, NvCloth, Ogg, Vorbis, and TBB) directly to native ARM64 macOS. Runs UE4's full D3D11 SM5 deferred renderer on Apple Metal (GBuffer MRTs, typed `texture_buffer` skeletal bone skinning, `GPUScene` compute shaders, TemporalAA compute with threadgroup shared memory, 3D `32x32x32` ACES filmic tonemapping LUTs, and RGB10A2/RGBA8 swapchain presentation), interactive Slate/UMG UI via Win32 GDI HRGN hit-testing and screen-space input, and live native macOS Steamworks (`libsteam_api.dylib`) matchmaking and P2P networking. Also includes UE4/UE5 project layout staging and a dynamic native ARM64 Epic Online Services (EOS) and Anti-Cheat bridge (`runtime/win32_eos.c`).</sub>
+
+### Unity 6 (R.E.P.O.)
+
+*MacBook Pro M4 Pro, native ARM64 Direct3D 11 SM5, Mono C#, and PhysX 4.1.2 on Apple Metal*
+
+![R.E.P.O. (Unity 6 Windows .exe) main menu, UI text, icons, and 3D scene running natively on Apple Silicon Metal](docs/unity_repo_menu.jpg)
+
+![R.E.P.O. in-game singleplayer truck interior with flashlight lighting, TAXMAN CRT screen, color emojis, textures, and HUD running natively on Apple Silicon Metal](docs/unity_repo_gameplay.jpg)
+
+<sub>Statically recompiles the Windows 64-bit **R.E.P.O.** Unity 6000.3.28f1 build (`REPO.exe` and `UnityPlayer.dll`) directly to native ARM64 macOS via the `Mono` bridge (`runtime/mono_bridge64.c`) and D3D11 SM5-to-Metal renderer (`runtime/d3d11_metal.m`). Runs the main menu, tutorial, and singleplayer levels in 1920x1080 with full 3D textures, deferred rendering, TextMeshPro UI, PhysX 4.1.2 collisions, and native `libsteam_api.dylib` integration.</sub>
 
 ### Team Fortress 2
 
@@ -204,4 +215,4 @@ CFLAGS="-fsanitize=undefined -fno-sanitize-recover=all" LDFLAGS="-fsanitize=unde
 - **Clean-room interoperability tool**: `x64-mac-recomp` is an independent, MIT-licensed static recompiler and runtime bridge. It contains **no copyrighted game assets, binaries, source code, shaders, or proprietary SDK files** from Valve Corporation, Second Face Software, Mike Klubnika, Microsoft, or any third party.
 - **Legally owned copies only**: End users must supply their own legally obtained copy of any game they recompile. The Steamworks bridge delegates authentication and initialization (`SteamAPI_InitSafe`) to the user's locally installed native macOS Steam client and does not bypass DRM or ownership checks.
 - **Third-party licenses**: The generated Vulkan bridge (`tools/gen_vulkan64.py`) parses Khronos `vk.xml` (Apache-2.0) at build time. When packaging a local `.app` or `.dmg` with `tools/package_macos_app.py`, third-party libraries (SDL2/SDL3 under zlib, Cairo/Pango/GLib/FriBidi under LGPL-2.1, FreeType under FTL/GPL-2.0, and HarfBuzz/Pixman/Fontconfig/libpng under MIT/BSD/zlib) are dynamically linked as separate `.dylib` files inside `Contents/Frameworks/`. Do not redistribute bundles containing third-party copyrighted game files.
-- **Trademarks**: *Team Fortress 2*, *Portal*, *Portal 2*, *Steam*, and *Source* are trademarks of Valve Corporation. *Portal: Revolution* and *Strata Source* are trademarks of their respective owners (Second Face Software / Strata Source team). *Unreal Engine* is a trademark of Epic Games, Inc. *One-armed cook* is a trademark of Duhndal. *Buckshot Roulette* is a trademark of Mike Klubnika / CRITICAL REFLEX. *DirectX* and *Windows* are trademarks of Microsoft Corporation. *macOS*, *Apple Silicon*, and *Metal* are trademarks of Apple Inc. This project is unofficial and not affiliated with or endorsed by any of these entities.
+- **Trademarks**: *Team Fortress 2*, *Portal*, *Portal 2*, *Steam*, and *Source* are trademarks of Valve Corporation. *Portal: Revolution* and *Strata Source* are trademarks of their respective owners (Second Face Software / Strata Source team). *Unreal Engine* is a trademark of Epic Games, Inc. *One-armed cook* is a trademark of Duhndal. *R.E.P.O.* is a trademark of semiwork. *Buckshot Roulette* is a trademark of Mike Klubnika / CRITICAL REFLEX. *DirectX* and *Windows* are trademarks of Microsoft Corporation. *macOS*, *Apple Silicon*, and *Metal* are trademarks of Apple Inc. This project is unofficial and not affiliated with or endorsed by any of these entities.
