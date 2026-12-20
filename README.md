@@ -2,14 +2,23 @@
 
 Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple Silicon. Turns Windows (PE32+ x64 and PE32 x86 `.exe`/`.dll`), Linux (ELF64/PIE/`.so`), macOS Intel (`x86_64` and legacy `i386`), and VST2 audio plugins into native ARM64 `.app`, `.dmg`, and `.component` bundles with **no Rosetta, no Wine, no JIT, and no virtualization**.
 
-## Overview
+## How to install
 
-**x64-mac-recomp** lifts x86 and x86-64 binaries to portable C, compiles them with Clang `-O2` to native ARM64 macOS code, and maps OS and GPU calls directly to Apple frameworks.
+Requires macOS on Apple Silicon (M1–M4).
 
-- **Graphics** D3D9 (DXVK or built-in SM1–3 to Metal), D3D11/D3D12 (DXBC/DXIL to Metal, compute, DXR, mesh shaders), OpenGL 4.1, and Vulkan via MoltenVK.
-- **OS & Engines** Win32, GDI (CoreText), audio (XAudio2, WASAPI, WinMM to CoreAudio), controllers (XInput/DirectInput to SDL2), Steamworks, Unity (Mono/IL2CPP), Godot 3/4, Unreal Engine 4/5, V8 (JavaScriptCore), and VST2 to Audio Unit (`.component`).
-- **Targets** 64-bit Windows PE32+, Linux ELF64, macOS Intel `x86_64`, plus 32-bit Windows PE32 and legacy macOS `i386`.
-- **App & Lifter** Standalone drag-and-drop macOS `.app`/`.dmg` with DRM/anti-cheat pre-flight scanning and a Capstone-based lifter (x87, MMX, SSE through AVX2, FMA3, AES/SHA, BMI, atomics).
+1. **Standalone app (easiest, no Homebrew needed)** Download `x64-mac-recomp-v0.4.1-arm64.dmg` (or `.pkg`/`.zip`) from the [latest release](https://github.com/Zertrox123/x64-mac-recomp/releases/latest) and drag `x64-mac-recomp.app` into `/Applications`.
+2. **First launch** Because the app is ad-hoc signed, if Gatekeeper blocks it, run `xattr -cr /Applications/x64-mac-recomp.app` or right-click and choose **Open**.
+3. **Homebrew (CLI)**
+   ```sh
+   brew install --HEAD https://raw.githubusercontent.com/Zertrox123/x64-mac-recomp/main/Formula/x64-mac-recomp.rb
+   ```
+4. **From source** Install Xcode Command Line Tools (`xcode-select --install`) and dependencies, then clone and build.
+   ```sh
+   brew install capstone sdl2 cairo pango molten-vk vulkan-headers lld mono innoextract p7zip
+   git clone https://github.com/Zertrox123/x64-mac-recomp.git
+   cd x64-mac-recomp
+   make
+   ```
 
 ## Demos
 
@@ -50,16 +59,6 @@ Native macOS Steam integration with Cloud sync, playtime, and achievements via `
 ![Level Up Game Shop running natively on Apple Silicon macOS](docs/godot_levelup_demo.jpg)
 
 Works with 64-bit Windows Godot 3/4 `.exe` builds (including **Buckshot Roulette** at 120 FPS), plus 32-bit PE32 **Portal 1** and **Portal 2** via built-in D3D9 SM1–3 to Metal. DRM-encrypted binaries (SteamStub, Denuvo, kernel anti-cheat) are flagged by pre-flight scanning and never bypassed.
-
-## Requirements
-
-macOS on Apple Silicon (M1–M4) with Xcode Command Line Tools and Homebrew.
-
-```sh
-brew install capstone sdl2 cairo pango molten-vk vulkan-headers lld mono innoextract p7zip
-# Or install via Homebrew
-brew install --HEAD https://raw.githubusercontent.com/Zertrox123/x64-mac-recomp/main/Formula/x64-mac-recomp.rb
-```
 
 ## Quick Start
 
