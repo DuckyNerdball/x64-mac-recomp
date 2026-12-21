@@ -10,16 +10,56 @@ Public tracker of games, engines, and binary formats tested with **x64-mac-recom
 
 | Title | Target / AppID | Engine & Graphics API | Hardware Tested | Status | Measured FPS | Known Issues | Proof |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Buckshot Roulette** | Win64 PE32+ | Godot 3/4 | M4 Pro (macOS) | Playable | 120 FPS (reported in README) | — | [README](../README.md#godot-34--32-bit-source-engine) |
+| **Buckshot Roulette** | Win64 PE32+ | Godot 3/4 | M4 Pro (macOS) | Playable | 120 FPS | — | [Visual demos](#visual-demos) |
 | **Level Up Game Shop** | Win64 PE32+ | Godot 3/4 | M4 Pro (macOS) | In-game | — | — | [Screenshot](godot_levelup_demo.jpg) |
 | **One-armed cook** | Win64 PE32+ (78 MB + 13 DLLs) | UE4/5 · D3D11 SM5 deferred · EOS + Steamworks | M4 Pro (macOS) | In-game | — | — | [Screenshot](ue4_oac_demo.jpg) |
 | **R.E.P.O.** | Win64 PE32+ | Unity 6 (`6000.3.28f1`) · Mono · D3D11 SM5 → Metal · PhysX 4.1.2 | M4 Pro (macOS) | In-game | — | — | [Menu](unity_repo_menu.jpg) · [Gameplay](unity_repo_gameplay.jpg) |
 | **Portal: Revolution** | Win64 PE32+ · Steam `601360` | Source · `libsteam_api.dylib` (Cloud, playtime, achievements) | M4 Pro (macOS) | Playable | — | Requires own Steam depots (`601361`, `601363`) | [GIF](portal_revolution_demo.gif) · [Steam](portal_revolution_steam_macos.jpg) · [Recipe](../scripts/build_portal_revolution.sh) |
 | **Team Fortress 2** | Win64 PE32+ (`tf_win64.exe` + 31 DLLs) · Steam `440` | Source · DXVK/MoltenVK · XAudio2 · CoreText GDI | M4 Pro (macOS) | In-game (alpha) | — | **`-insecure` only (no VAC)**; requires depots `441`, `232251` | [GIF](tf2_demo.gif) · [Steam](tf2_steam_macos.jpg) · [Recipe](../scripts/build_tf2.sh) |
-| **Portal** | Win32 PE32 | Source · D3D9 SM1–3 → Metal | M4 Pro (macOS) | In-game | — | — | [README](../README.md#godot-34--32-bit-source-engine) |
-| **Portal 2** | Win32 PE32 | Source · D3D9 SM1–3 → Metal | M4 Pro (macOS) | In-game | — | — | [README](../README.md#godot-34--32-bit-source-engine) |
+| **Portal** | Win32 PE32 | Source · D3D9 SM1–3 → Metal | M4 Pro (macOS) | In-game | — | — | [Visual demos](#visual-demos) |
+| **Portal 2** | Win32 PE32 | Source · D3D9 SM1–3 → Metal | M4 Pro (macOS) | In-game | — | — | [Visual demos](#visual-demos) |
 
 > **Need reproducible numbers?** See the benchmark protocol in [DEEP_DIVE.md](DEEP_DIVE.md#benchmark-protocol-reproducible) to contribute FPS, 1% lows, RAM/CPU, and compile-time comparisons against Rosetta 2, CrossOver, and Parallels.
+
+## Visual Demos
+
+All captures below were recorded on a MacBook Pro M4 Pro running native ARM64 Metal.
+
+### Unreal Engine 4/5 — One-armed cook
+
+![One-armed cook running natively on Apple Silicon Metal](ue4_oac_demo.jpg)
+
+78 MB Win64 build plus 13 DLLs, D3D11 SM5 deferred rendering, Slate/UMG UI, EOS bridge, and live Steamworks.
+
+### Unity 6 — R.E.P.O.
+
+| Main menu | In-game |
+| --- | --- |
+| ![R.E.P.O. main menu on Apple Silicon Metal](unity_repo_menu.jpg) | ![R.E.P.O. gameplay on Apple Silicon Metal](unity_repo_gameplay.jpg) |
+
+Unity 6000.3.28f1 via native ARM64 `Mono`, D3D11 SM5 to Metal, PhysX 4.1.2, and `libsteam_api.dylib`.
+
+### Source (Win64) — Team Fortress 2
+
+| Gameplay | Steam on macOS |
+| --- | --- |
+| ![Team Fortress 2 running natively on Apple Silicon](tf2_demo.gif) | ![Steam showing live playtime for TF2](tf2_steam_macos.jpg) |
+
+64-bit Windows build (`tf_win64.exe` + 31 DLLs), DXVK/MoltenVK, CoreText GDI, XAudio2 (`-insecure` mode only, no VAC).
+
+### Source (Win64) — Portal: Revolution
+
+| Gameplay | Steam on macOS |
+| --- | --- |
+| ![Portal Revolution running natively on Apple Silicon Metal](portal_revolution_demo.gif) | ![Steam Cloud and achievements via libsteam_api.dylib](portal_revolution_steam_macos.jpg) |
+
+Native macOS Steam integration with Cloud sync, playtime, and achievements via `libsteam_api.dylib`.
+
+### Godot 3/4 & 32-bit Source Engine
+
+![Level Up Game Shop running natively on Apple Silicon macOS](godot_levelup_demo.jpg)
+
+Works with 64-bit Windows Godot 3/4 `.exe` builds (including **Buckshot Roulette** at 120 FPS), plus 32-bit PE32 **Portal 1** and **Portal 2** via built-in D3D9 SM1–3 to Metal. DRM-encrypted binaries (SteamStub, Denuvo, kernel anti-cheat) are flagged by pre-flight scanning and never bypassed.
 
 ## Automated CI Format & API Coverage
 
