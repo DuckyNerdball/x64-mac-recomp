@@ -13,7 +13,7 @@ Requires macOS on Apple Silicon (M1–M4). Choose one method:
 1. **Homebrew (CLI)**
 
    ```sh
-   brew install --HEAD https://raw.githubusercontent.com/Zertrox123/x64-mac-recomp/main/Formula/x64-mac-recomp.rb
+   brew install Zertrox123/tap/x64-mac-recomp
    ```
 
 2. **Standalone app (no Homebrew needed)**
