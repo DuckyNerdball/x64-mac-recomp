@@ -322,6 +322,31 @@ def disassemble_module(
                 return hi
         return hi_code
 
+    pic_jt_by_lea: Dict[int, int] = {}
+    for _i, insn in enumerate(all_insns):
+        if insn.mnemonic == "lea" and len(insn.ops) == 2 and "[rip" in insn.ops[1]:
+            m_rip = re.search(r"\[rip\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\]", insn.ops[1])
+            if not m_rip:
+                continue
+            disp = int(m_rip.group(2), 0)
+            if m_rip.group(1) == "-":
+                disp = -disp
+            t = insn.next_addr + disp
+            if not _in_exec(t):
+                continue
+            reg = insn.ops[0].strip().lower()
+            for nxt in all_insns[_i + 1 : _i + 5]:
+                if (
+                    nxt.mnemonic in ("movsxd", "mov", "movzx")
+                    and len(nxt.ops) == 2
+                    and "[" in nxt.ops[1]
+                    and "*" in nxt.ops[1]
+                    and re.search(rf"{re.escape(reg)}", nxt.ops[1].lower())
+                ):
+                    pic_jt_by_lea[insn.addr] = t
+                    break
+    pic_jt_vals = set(pic_jt_by_lea.values())
+
     want_roots = {r for r in code_roots if _in_exec(r)}
     for insn in all_insns:
         if insn.mnemonic == "call" and len(insn.ops) == 1:
@@ -339,7 +364,7 @@ def disassemble_module(
                 if m_rip.group(1) == "-":
                     disp = -disp
                 t = insn.next_addr + disp
-                if _in_exec(t) and (t & 0xF) == 0:
+                if _in_exec(t) and (t & 0xF) == 0 and t not in pic_jt_vals:
                     want_roots.add(t)
     # Exclude jump-table base addresses referenced inside `[...]` ONLY when they fall
     # inside an existing valid `jmp`/`call` instruction (e.g. MSVC memmove's negative-index
@@ -482,6 +507,10 @@ def disassemble_module(
                     break
                 if insns and ins.addr > insns[-1].next_addr + 0x100:
                     break
+                if ins.addr in pic_jt_by_lea:
+                    jt_va = pic_jt_by_lea[ins.addr]
+                    if ins.next_addr <= jt_va < jt_cutoff:
+                        jt_cutoff = jt_va
                 if is_pe and ins.mnemonic in ("mov", "movsxd", "movzx") and len(ins.ops) == 2 and "rip" not in ins.ops[1]:
                     m_jt = re.search(r"\[[^\]]*\+[^\]]*\+\s*(0x[0-9a-fA-F]+)\s*\]", ins.ops[1])
                     if m_jt:
@@ -508,7 +537,7 @@ def disassemble_module(
                 if m_rip.group(1) == "-":
                     disp = -disp
                 t = insn.next_addr + disp
-                if t in addr_to_idx:
+                if t in addr_to_idx and t not in pic_jt_vals:
                     prev_idx = addr_to_idx[t] - 1
                     if (
                         prev_idx < 0
