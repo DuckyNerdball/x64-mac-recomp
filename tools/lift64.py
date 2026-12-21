@@ -341,7 +341,7 @@ def disassemble_module(
                     and len(nxt.ops) == 2
                     and "[" in nxt.ops[1]
                     and "*" in nxt.ops[1]
-                    and re.search(rf"{re.escape(reg)}", nxt.ops[1].lower())
+                    and re.search(rf"\b{re.escape(reg)}\b", nxt.ops[1].lower())
                 ):
                     pic_jt_by_lea[insn.addr] = t
                     break
