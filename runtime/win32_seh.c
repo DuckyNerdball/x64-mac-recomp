@@ -539,7 +539,7 @@ static void w_RaiseException(CPU64 *c, void *ud) {
         memcpy(walk_ctx, next_ctx, sizeof(walk_ctx));
     }
     g_seh_raise_depth = saved_depth;
-    fprintf(stderr, "elf64-recomp: unhandled guest RaiseException code=0x%x flags=0x%x\n", code, flags);
+    fprintf(stderr, "x64-mac-recomp: unhandled guest RaiseException code=0x%x flags=0x%x\n", code, flags);
 }
 
 static void w___C_specific_handler(CPU64 *c, void *ud) {

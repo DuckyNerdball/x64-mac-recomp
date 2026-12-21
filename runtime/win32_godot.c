@@ -741,7 +741,7 @@ static void w_SHGetKnownFolderPath(CPU64 *c, void *ud) {
     if (!out_va) { c->rax = 0x80070057ULL; return; }
     const char *home = getenv("HOME");
     char dir[1024], win[1024];
-    snprintf(dir, sizeof(dir), "%s/Library/Application Support/elf64-recomp", home ? home : "/tmp");
+    rt_app_support_dir(home ? home : "/tmp", dir, sizeof(dir));
     for (char *p = dir + 1; *p; p++) {
         if (*p == '/') { *p = '\0'; mkdir(dir, 0755); *p = '/'; }
     }

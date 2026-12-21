@@ -73,7 +73,7 @@ int main(int argc, char **argv) {
         return 4;
     }
 
-    if (stack_canary_check("hello-elf64-recomp") != 18) {
+    if (stack_canary_check("hello-x64-mac-recomp") != 20) {
         printf("FAIL: canary\n");
         return 5;
     }

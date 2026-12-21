@@ -477,7 +477,7 @@ static const char *win32_getenv_or_synth(const char *name, char *buf, size_t cap
     if (!home) home = "/tmp";
     if (strcasecmp(name, "APPDATA") == 0 || strcasecmp(name, "LOCALAPPDATA") == 0) {
         char px[1024];
-        snprintf(px, sizeof(px), "%s/Library/Application Support/elf64-recomp", home);
+        rt_app_support_dir(home, px, sizeof(px));
         crt_mkdirs(px);
         posix_to_win_path(px, buf, cap);
         return buf;
@@ -1942,7 +1942,7 @@ static void w_SHGetSpecialFolderPathA(CPU64 *c, void *ud) {
     else if (csidl == 0x00 || csidl == 0x10 /* CSIDL_DESKTOP */)
         snprintf(px, sizeof(px), "%s/Desktop", home);
     else
-        snprintf(px, sizeof(px), "%s/Library/Application Support/elf64-recomp", home);
+        rt_app_support_dir(home, px, sizeof(px));
     crt_mkdirs(px);
     posix_to_win_path(px, (char *)(uintptr_t)c->rdx, 260);
     c->rax = 1;

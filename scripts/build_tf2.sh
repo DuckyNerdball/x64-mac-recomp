@@ -163,7 +163,7 @@ python3 "$REPO_ROOT/tools/package_macos_app.py" \
     --prep-dir "$WORK_DIR/prep" \
     --game-root "$TF2_ROOT" \
     --name "Team Fortress 2" \
-    --bundle-id "com.elf64recomp.tf2" \
+    --bundle-id "com.x64macrecomp.tf2" \
     --skip tf/console.log \
     --skip tf_win64_d3d9.log \
     --arg=-game --arg=tf --arg=-steam --arg=-insecure --arg=-sw --arg=-w --arg=1280 --arg=-h --arg=720 --arg=-dxlevel --arg=95 --arg=-novid \

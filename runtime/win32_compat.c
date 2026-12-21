@@ -994,7 +994,7 @@ static void w_msvcp_Syserror_map(CPU64 *c, void *ud) {
 }
 static void w_msvcp_throw_fatal(CPU64 *c, void *ud) {
     const char *tag = (const char *)ud;
-    fprintf(stderr, "elf64-recomp: msvcp140 %s(%s)\n", tag ? tag : "throw",
+    fprintf(stderr, "x64-mac-recomp: msvcp140 %s(%s)\n", tag ? tag : "throw",
             c->rcx > 0x10000ULL ? (const char *)(uintptr_t)c->rcx : "");
     c->halted = 1;
     c->exit_code = 1;
@@ -1107,7 +1107,7 @@ static void w_SHGetSpecialFolderPathW(CPU64 *c, void *ud) {
     else if (csidl == 0x00 || csidl == 0x10 /* CSIDL_DESKTOP */)
         snprintf(px, sizeof(px), "%s/Desktop", home);
     else
-        snprintf(px, sizeof(px), "%s/Library/Application Support/elf64-recomp", home);
+        rt_app_support_dir(home, px, sizeof(px));
     compat_mkdirs(px);
     snprintf(win, sizeof(win), "%s%s", px[0] == '/' ? "C:" : "", px);
     for (char *p = win; *p; p++) if (*p == '/') *p = '\\';

@@ -3072,7 +3072,7 @@ def lift_insn(
     if m == "xgetbv":
         return "SET32(c->rax, 0x3U); SET32(c->rdx, 0U);"
     if m == "int":
-        return f'fprintf(stderr, "elf64-recomp: guest int {ops[0] if ops else 0} (__fastfail rcx=%llu) at 0x{insn.addr:x}\\n", (unsigned long long)c->rcx); abort();'
+        return f'fprintf(stderr, "x64-mac-recomp: guest int {ops[0] if ops else 0} (__fastfail rcx=%llu) at 0x{insn.addr:x}\\n", (unsigned long long)c->rcx); abort();'
     if m == "cld":
         return "c->df = 0;"
     if m == "std":
@@ -3084,7 +3084,7 @@ def lift_insn(
     if m == "cmc":
         return "c->cf ^= 1;"
     if m in ("ud2", "int3", "hlt"):
-        return f'fprintf(stderr, "elf64-recomp: trap {m} at 0x{insn.addr:x}\\n"); abort();'
+        return f'fprintf(stderr, "x64-mac-recomp: trap {m} at 0x{insn.addr:x}\\n"); abort();'
 
     # Stack
     if m == "push":
@@ -3741,7 +3741,7 @@ def lift_insn(
 
     unimpl.append(f"0x{insn.addr:x}: {insn.text}")
     _safe = insn.text.replace("\\", "\\\\").replace('"', "'")
-    return f'fputs("elf64-recomp: UNIMPLEMENTED x86_64 insn at 0x{insn.addr:x}: {_safe}\\n", stderr); abort();'
+    return f'fputs("x64-mac-recomp: UNIMPLEMENTED x86_64 insn at 0x{insn.addr:x}: {_safe}\\n", stderr); abort();'
 
 
 def _is_msvc_setjmp(func: LiftedFunc) -> bool:
@@ -3936,7 +3936,7 @@ def emit_function_c(
         except (KeyError, ValueError, TypeError, IndexError):
             unimpl.append(f"0x{ins.addr:x}: {ins.text}")
             _safe = ins.text.replace("\\", "\\\\").replace('"', "'")
-            stmt = f'fputs("elf64-recomp: UNIMPLEMENTED x86_64 insn at 0x{ins.addr:x}: {_safe}\\n", stderr); abort();'
+            stmt = f'fputs("x64-mac-recomp: UNIMPLEMENTED x86_64 insn at 0x{ins.addr:x}: {_safe}\\n", stderr); abort();'
         body_lines.append(f"    {stmt}")
 
     # Fall-through out of function (e.g. tail block aligned into next function).

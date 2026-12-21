@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package a recompiled elf64-recomp ARM64 binary into a standalone macOS .app bundle.
+"""Package a recompiled x64-mac-recomp ARM64 binary into a standalone macOS .app bundle.
 
 Bundles the native ARM64 Mach-O executable, module memory images (*.img), game data
 directory (dereferencing symlinks via APFS copy-on-write cloning when available),
@@ -117,7 +117,7 @@ FONTS_CONF = """<?xml version="1.0"?>
   <dir>/Library/Fonts</dir>
   <dir prefix="xdg">fonts</dir>
   <dir>~/Library/Fonts</dir>
-  <cachedir>/tmp/elf64_recomp_fc_cache</cachedir>
+  <cachedir>/tmp/x64_mac_recomp_fc_cache</cachedir>
 </fontconfig>
 """
 
@@ -449,13 +449,13 @@ def package_app(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Package a recompiled elf64-recomp game into a standalone macOS .app.")
+    ap = argparse.ArgumentParser(description="Package a recompiled x64-mac-recomp game into a standalone macOS .app.")
     ap.add_argument("--app", required=True, help="Output .app path")
     ap.add_argument("--binary", required=True, help="Recompiled ARM64 Mach-O binary")
     ap.add_argument("--prep-dir", required=True, help="Directory containing *.img memory images")
     ap.add_argument("--game-root", required=True, help="Game root directory to bundle")
     ap.add_argument("--name", required=True, help="Display name (e.g. 'Portal: Revolution')")
-    ap.add_argument("--bundle-id", default="com.elf64recomp.game", help="CFBundleIdentifier")
+    ap.add_argument("--bundle-id", default="com.x64macrecomp.game", help="CFBundleIdentifier")
     ap.add_argument("--icon", default=None, help="Optional .icns file path")
     ap.add_argument("--default-cfg-rel", default="", help="Relative video config path (adds -windowed 1280x720 if absent)")
     ap.add_argument("--skip", action="append", default=[], help="Relative paths inside game-root to omit")

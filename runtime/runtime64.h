@@ -97,6 +97,7 @@ int      rt_seh_resume(CPU64 *c, uint64_t fn_addr, uint64_t target_frame, uint64
 uint64_t rt_lookup_export(const char *name);
 uint64_t rt_lookup_export_in_module(uint64_t mod_base, const char *name);
 uint64_t rt_find_module_base(const char *name);
+void     rt_app_support_dir(const char *home, char *buf, size_t cap);
 #ifndef ELF64_ARCH32
 void     dyn_x86_invalidate(void);
 #endif

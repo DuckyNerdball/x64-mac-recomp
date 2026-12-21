@@ -1,0 +1,514 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>x64-mac-recomp — Static x86/x86-64 to ARM64 Recompiler for macOS Apple Silicon</title>
+  <meta name="description" content="Ahead-of-time static x86 and x86-64 to ARM64 macOS recompiler for Apple Silicon (M1–M4). Run Windows PE32+/PE32, Linux ELF64, legacy 32-bit/Intel Mac apps, and VST2 plugins natively on Metal without Wine, Rosetta 2, or JIT.">
+  <link rel="canonical" href="https://zertrox123.github.io/x64-mac-recomp/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="x64-mac-recomp — Static x86/x86-64 to ARM64 Recompiler for macOS">
+  <meta property="og:description" content="Turn Windows, Linux, Intel/32-bit macOS binaries, and VST2 plugins into native Apple Silicon ARM64 bundles with no Wine, no Rosetta 2, and no JIT.">
+  <meta property="og:url" content="https://zertrox123.github.io/x64-mac-recomp/">
+  <meta property="og:image" content="https://zertrox123.github.io/x64-mac-recomp/ue4_oac_demo.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="x64-mac-recomp — Static x86/x86-64 to ARM64 Recompiler for macOS">
+  <meta name="twitter:description" content="Native Apple Silicon ARM64 recompilation for Windows, Linux, Intel/32-bit Mac apps, and VST2 plugins. MIT-licensed.">
+  <meta name="twitter:image" content="https://zertrox123.github.io/x64-mac-recomp/ue4_oac_demo.jpg">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "x64-mac-recomp",
+    "operatingSystem": "macOS (Apple Silicon ARM64)",
+    "applicationCategory": "DeveloperApplication",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://zertrox123.github.io/x64-mac-recomp/",
+    "codeRepository": "https://github.com/Zertrox123/x64-mac-recomp",
+    "description": "Ahead-of-time static x86 and x86-64 to C to ARM64 macOS recompiler for Windows PE32+/PE32, Linux ELF64, macOS Intel/i386, and VST2 plugins."
+  }
+  </script>
+  <style>
+    :root {
+      --bg-light: #ffffff;
+      --bg-dark: #0d1117;
+      --surface-light: #f6f8fa;
+      --surface-dark: #161b22;
+      --text-light: #1f2328;
+      --text-dark: #e6edf3;
+      --muted-light: #57606a;
+      --muted-dark: #9198a1;
+      --border-light: #d0d7de;
+      --border-dark: #30363d;
+      --accent-light: #0969da;
+      --accent-dark: #58a6ff;
+      --accent-fg-light: #ffffff;
+      --accent-fg-dark: #0d1117;
+      --scroll-track-light: #eef1f4;
+      --scroll-track-dark: #1c2128;
+      --scroll-thumb-light: #6e7781;
+      --scroll-thumb-dark: #7d8590;
+
+      --bg: var(--bg-light);
+      --surface: var(--surface-light);
+      --text: var(--text-light);
+      --muted: var(--muted-light);
+      --border: var(--border-light);
+      --accent: var(--accent-light);
+      --accent-fg: var(--accent-fg-light);
+      --scroll-track: var(--scroll-track-light);
+      --scroll-thumb: var(--scroll-thumb-light);
+
+      color-scheme: light dark;
+      accent-color: var(--accent);
+      scrollbar-color: var(--scroll-thumb) var(--scroll-track);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: var(--bg-dark);
+        --surface: var(--surface-dark);
+        --text: var(--text-dark);
+        --muted: var(--muted-dark);
+        --border: var(--border-dark);
+        --accent: var(--accent-dark);
+        --accent-fg: var(--accent-fg-dark);
+        --scroll-track: var(--scroll-track-dark);
+        --scroll-thumb: var(--scroll-thumb-dark);
+      }
+    }
+
+    @supports (color: light-dark(white, black)) {
+      :root {
+        --bg: light-dark(var(--bg-light), var(--bg-dark));
+        --surface: light-dark(var(--surface-light), var(--surface-dark));
+        --text: light-dark(var(--text-light), var(--text-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --border: light-dark(var(--border-light), var(--border-dark));
+        --accent: light-dark(var(--accent-light), var(--accent-dark));
+        --accent-fg: light-dark(var(--accent-fg-light), var(--accent-fg-dark));
+        --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
+        --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+
+    a { color: var(--accent); text-underline-offset: 0.2em; }
+    a:hover { text-decoration-thickness: 2px; }
+
+    .container {
+      max-inline-size: 64rem;
+      margin-inline: auto;
+      padding-inline: 1.25rem;
+    }
+
+    header {
+      border-block-end: 1px solid var(--border);
+      background: var(--surface);
+    }
+
+    .nav {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding-block: 0.9rem;
+    }
+
+    .brand {
+      font-weight: 700;
+      font-size: 1.05rem;
+      text-decoration: none;
+      color: var(--text);
+    }
+
+    nav ul {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 1.1rem;
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      font-size: 0.95rem;
+    }
+
+    nav a { text-decoration: none; color: var(--muted); }
+    nav a:hover { color: var(--text); }
+
+    main { padding-block: 2.5rem 3.5rem; }
+
+    .hero { margin-block-end: 2.5rem; }
+    h1 {
+      font-size: clamp(1.8rem, 4vw, 2.75rem);
+      line-height: 1.15;
+      margin: 0 0 0.9rem;
+      letter-spacing: -0.02em;
+    }
+    h2 {
+      font-size: 1.45rem;
+      margin: 2.75rem 0 0.9rem;
+      padding-block-end: 0.35rem;
+      border-block-end: 1px solid var(--border);
+    }
+    h3 { font-size: 1.1rem; margin: 1.25rem 0 0.4rem; }
+
+    .lead {
+      font-size: 1.12rem;
+      color: var(--muted);
+      max-inline-size: 46rem;
+      margin: 0 0 1.4rem;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-block-end: 1.75rem;
+    }
+
+    .btn {
+      display: inline-block;
+      padding: 0.6rem 1.1rem;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.95rem;
+    }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-fg);
+    }
+
+    .hero figure { margin: 0; }
+    .hero img, .gallery img {
+      display: block;
+      inline-size: 100%;
+      block-size: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    figcaption {
+      font-size: 0.88rem;
+      color: var(--muted);
+      margin-block-start: 0.45rem;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+      gap: 1rem;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 1rem 1.1rem;
+    }
+    .card h3 { margin-block-start: 0; }
+    .card p { margin-block-end: 0; color: var(--muted); font-size: 0.95rem; }
+
+    .gallery {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
+      gap: 1rem;
+      margin-block-start: 1rem;
+    }
+    .gallery figure { margin: 0; }
+
+    pre {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.95rem 1.1rem;
+      overflow-x: auto;
+      font-size: 0.88rem;
+      line-height: 1.5;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.9em;
+    }
+
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(560px, 80vh);
+      container-type: inline-size;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    table {
+      inline-size: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 0.92rem;
+    }
+    caption {
+      text-align: start;
+      font-weight: 600;
+      padding: 0.75rem 0.9rem;
+      background: var(--surface);
+      border-block-end: 1px solid var(--border);
+    }
+    th, td {
+      text-align: start;
+      padding: 0.65rem 0.85rem;
+      border-block-end: 1px solid var(--border);
+      vertical-align: top;
+    }
+    thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 1;
+      background: var(--surface);
+    }
+    tbody th {
+      position: sticky;
+      inset-inline-start: 0;
+      background: var(--bg);
+      font-weight: 600;
+    }
+    tbody tr:last-child th,
+    tbody tr:last-child td { border-block-end: 0; }
+
+    @container (width < 600px) {
+      table, thead, tbody, tr, th, td { display: block; }
+      thead { display: none; }
+      tr {
+        margin: 0.75rem;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        overflow: hidden;
+      }
+      tbody th {
+        position: sticky;
+        inset-block-start: 0;
+        z-index: 2;
+        background: var(--surface);
+      }
+      td { border-block-end: 1px solid var(--border); }
+      td:last-child { border-block-end: 0; }
+      table {
+        --label-2: "Target";
+        --label-3: "Engine / API";
+        --label-4: "Status";
+        --label-5: "Notes";
+      }
+      td:nth-child(2)::before { content: var(--label-2) ": "; font-weight: 600; }
+      td:nth-child(3)::before { content: var(--label-3) ": "; font-weight: 600; }
+      td:nth-child(4)::before { content: var(--label-4) ": "; font-weight: 600; }
+      td:nth-child(5)::before { content: var(--label-5) ": "; font-weight: 600; }
+    }
+
+    details {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.8rem 1rem;
+      margin-block-end: 0.75rem;
+    }
+    summary { cursor: pointer; font-weight: 600; }
+    details p { margin: 0.65rem 0 0; color: var(--muted); }
+
+    footer {
+      border-block-start: 1px solid var(--border);
+      padding-block: 1.5rem;
+      font-size: 0.88rem;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="container nav">
+      <a class="brand" href="https://github.com/Zertrox123/x64-mac-recomp">x64-mac-recomp</a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a href="#compatibility">Compatibility</a></li>
+          <li><a href="#architecture">Architecture</a></li>
+          <li><a href="#guides">Guides</a></li>
+          <li><a href="#faq">FAQ</a></li>
+          <li><a href="https://github.com/Zertrox123/x64-mac-recomp">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Static x86/x86-64 to ARM64 Recompiler for macOS</h1>
+      <p class="lead">
+        Compile Windows (<code>PE32+</code> / <code>PE32</code>), Linux (<code>ELF64</code>), macOS Intel (<code>x86_64</code> / legacy <code>i386</code>), and VST2 audio plugins ahead of time into native Apple Silicon <code>.app</code>, <code>.dmg</code>, and <code>.component</code> bundles — <strong>no Wine, no Rosetta 2, no JIT, and no virtualization</strong>.
+      </p>
+      <div class="actions">
+        <a class="btn primary" href="https://github.com/Zertrox123/x64-mac-recomp/releases/latest">Download latest release</a>
+        <a class="btn" href="https://github.com/Zertrox123/x64-mac-recomp/blob/main/docs/COMPATIBILITY.md">Full compatibility matrix</a>
+        <a class="btn" href="https://github.com/Zertrox123/x64-mac-recomp/blob/main/docs/DEEP_DIVE.md">Technical deep dive</a>
+      </div>
+      <figure>
+        <img src="ue4_oac_demo.jpg" alt="One-armed cook (Unreal Engine D3D11) running natively on Apple Silicon Metal via x64-mac-recomp" width="2560" height="1504" fetchpriority="high">
+        <figcaption>One-armed cook (78 MB Win64 build + 13 DLLs, D3D11 SM5 deferred rendering) running natively on Apple Silicon Metal (M4 Pro).</figcaption>
+      </figure>
+    </section>
+
+    <section aria-labelledby="why-heading">
+      <h2 id="why-heading">Built for the Post-Rosetta 2 Era on Apple Silicon</h2>
+      <div class="grid">
+        <article class="card">
+          <h3>Legacy 32-bit &amp; Intel Mac Apps</h3>
+          <p>Recompile Intel <code>x86_64</code> and legacy 32-bit <code>i386</code> Mach-O binaries into native ARM64 ahead of Rosetta 2's planned retirement in macOS 28.</p>
+        </article>
+        <article class="card">
+          <h3>Windows &amp; Linux Games on Metal</h3>
+          <p>Direct D3D9/D3D11/D3D12-to-Metal, Vulkan via MoltenVK, native ARM64 Mono, JavaScriptCore for V8, and native Steamworks integration.</p>
+        </article>
+        <article class="card">
+          <h3>No JIT, Exact-VA Mapping</h3>
+          <p>Guest x86-64 modules are mapped above macOS's GPU carveout (<code>0x7000000000+</code>) so guest pointers equal native pointers, compiled once with Apple <code>clang</code>.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="compatibility" aria-labelledby="compat-heading">
+      <h2 id="compat-heading">Compatibility Highlights</h2>
+      <p>Only verified captures, recipes, and CI-tested formats are listed. Submit your own result using the <a href="https://github.com/Zertrox123/x64-mac-recomp/issues/new?template=compatibility.yml">compatibility report template</a>.</p>
+      <div tabindex="0" role="region" aria-labelledby="compat-caption" class="table-wrapper">
+        <table>
+          <caption id="compat-caption">Selected titles tested on MacBook Pro M4 Pro (native ARM64)</caption>
+          <thead>
+            <tr>
+              <th>Title</th>
+              <th>Target</th>
+              <th>Engine / API</th>
+              <th>Status</th>
+              <th>Notes</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th>Buckshot Roulette</th>
+              <td>Win64 PE32+</td>
+              <td>Godot 3/4</td>
+              <td>Playable</td>
+              <td>120 FPS reported in README</td>
+            </tr>
+            <tr>
+              <th>Portal: Revolution</th>
+              <td>Win64 PE32+ (AppID 601360)</td>
+              <td>Source · native Steamworks</td>
+              <td>Playable</td>
+              <td>Cloud sync, playtime &amp; achievements</td>
+            </tr>
+            <tr>
+              <th>Team Fortress 2</th>
+              <td>Win64 PE32+ (AppID 440)</td>
+              <td>Source · DXVK/MoltenVK · XAudio2</td>
+              <td>In-game (alpha)</td>
+              <td><code>-insecure</code> only (no VAC)</td>
+            </tr>
+            <tr>
+              <th>R.E.P.O.</th>
+              <td>Win64 PE32+</td>
+              <td>Unity 6 · Mono · D3D11 SM5</td>
+              <td>In-game</td>
+              <td>PhysX 4.1.2 + <code>libsteam_api.dylib</code></td>
+            </tr>
+            <tr>
+              <th>One-armed cook</th>
+              <td>Win64 PE32+</td>
+              <td>UE4/5 · D3D11 SM5 deferred</td>
+              <td>In-game</td>
+              <td>78 MB exe + 13 DLLs + EOS bridge</td>
+            </tr>
+            <tr>
+              <th>Portal / Portal 2</th>
+              <td>Win32 PE32</td>
+              <td>Source · D3D9 SM1–3 → Metal</td>
+              <td>In-game</td>
+              <td>4 GiB contiguous 32-bit arena</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="gallery">
+        <figure>
+          <img src="unity_repo_gameplay.jpg" alt="R.E.P.O. (Unity 6) gameplay running on Apple Silicon Metal" width="1920" height="1080" loading="lazy">
+          <figcaption>R.E.P.O. — Unity 6 via native ARM64 Mono &amp; D3D11 → Metal.</figcaption>
+        </figure>
+        <figure>
+          <img src="godot_levelup_demo.jpg" alt="Level Up Game Shop (Godot) running natively on Apple Silicon macOS" width="1600" height="1107" loading="lazy">
+          <figcaption>Level Up Game Shop — Godot 3/4 Win64 recompiled to native ARM64.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="architecture" aria-labelledby="arch-heading">
+      <h2 id="arch-heading">How It Works</h2>
+      <p>
+        <code>x64-mac-recomp</code> disassembles binaries with Capstone (<code>tools/x86dec.c</code>), lifts x86/x86-64 instructions into sharded C (<code>tools/lift64.py</code>), preserves x86-64 TSO semantics on ARM64 with acquire/release atomics (<code>LDAPR</code>/<code>STLR</code>) on shared accesses and barrier-free stack slots, and compiles shards in parallel with SHA-256 caching.
+      </p>
+      <p>
+        Read the full <a href="https://github.com/Zertrox123/x64-mac-recomp/blob/main/docs/DEEP_DIVE.md">technical deep dive</a> for an honest look at runtime shims, graphics tradeoffs, and the reproducible benchmark protocol against Rosetta 2, CrossOver, and Parallels.
+      </p>
+    </section>
+
+    <section id="guides" aria-labelledby="guides-heading">
+      <h2 id="guides-heading">Quick Start</h2>
+      <pre role="region" aria-label="Quick start commands" tabindex="0"><code># Windows x64 or 32-bit .exe -> native ARM64 .app + .dmg
+python3 tools/recomp_exe.py "/path/to/Game.exe" --name "My Game"
+
+# Linux ELF64 or macOS Intel x86_64 / legacy i386 Mach-O
+python3 tools/build64.py -w build/app -o build/app/app_arm64 "/path/to/binary"
+
+# x86_64 VST2 plugin -> native ARM64 Audio Unit (.component)
+python3 tools/recomp_vst2.py "/path/to/Plugin.vst" -w build/vst -o "Plugin.component"</code></pre>
+      <p>See <a href="https://github.com/Zertrox123/x64-mac-recomp/blob/main/docs/GUIDES.md">docs/GUIDES.md</a> for prerequisites, Homebrew vs MacPorts status, Steam depot recipes, and current limitations.</p>
+    </section>
+
+    <section id="faq" aria-labelledby="faq-heading">
+      <h2 id="faq-heading">FAQ</h2>
+      <section aria-label="Frequently asked questions">
+        <details name="faq">
+          <summary>How is this different from Wine, CrossOver, or Rosetta 2?</summary>
+          <p>There is no x86 Wine prefix, no <code>wineserver</code>, and no dynamic binary translation at runtime. Guest machine code is lifted once ahead of time into C, compiled to native ARM64 with Apple <code>clang</code>, and linked directly against native macOS frameworks (Metal, CoreText, CoreAudio, JavaScriptCore, ARM64 Mono, and MoltenVK).</p>
+        </details>
+        <details name="faq">
+          <summary>Does it bypass DRM or anti-cheat?</summary>
+          <p>No. Pre-flight scanning detects SteamStub, Denuvo, and kernel anti-cheat (EAC, BattlEye) and never bypasses them. Team Fortress 2 runs in <code>-insecure</code> mode only (no VAC). Supply your own legally obtained copies.</p>
+        </details>
+        <details name="faq">
+          <summary>Is this the same project as elf64-recomp?</summary>
+          <p>Yes. <code>elf64-recomp</code> was the original name when the project only targeted Linux ELF64. The canonical repository is now <a href="https://github.com/Zertrox123/x64-mac-recomp">Zertrox123/x64-mac-recomp</a>.</p>
+        </details>
+        <details name="faq">
+          <summary>Does building from source work with MacPorts?</summary>
+          <p>The source Makefile currently hardcodes Homebrew paths (<code>/opt/homebrew</code>). MacPorts users can use the standalone release <code>.dmg</code> without Homebrew; see <code>docs/GUIDES.md</code> for details.</p>
+        </details>
+      </section>
+    </section>
+  </main>
+
+  <footer>
+    <div class="container">
+      MIT-licensed clean-room interoperability tool — no copyrighted game files, binaries, or proprietary SDKs are included. Canonical source: <a href="https://github.com/Zertrox123/x64-mac-recomp">github.com/Zertrox123/x64-mac-recomp</a>.
+    </div>
+  </footer>
+</body>
+</html>

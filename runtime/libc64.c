@@ -539,7 +539,7 @@ static void sh_dlerror(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
 static void sh_errno_location(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)&errno; }
 static void sh_stack_chk_fail(CPU64 *c, void *ud) {
     (void)ud;
-    fprintf(stderr, "elf64-recomp: *** stack smashing detected *** (rip=0x%llx)\n", (unsigned long long)c->rip);
+    fprintf(stderr, "x64-mac-recomp: *** stack smashing detected *** (rip=0x%llx)\n", (unsigned long long)c->rip);
     abort();
 }
 static void sh_cxa_atexit(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }

@@ -1,5 +1,9 @@
 # x64-mac-recomp
 
+[![CI](https://github.com/Zertrox123/x64-mac-recomp/actions/workflows/ci.yml/badge.svg)](https://github.com/Zertrox123/x64-mac-recomp/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Compatibility Matrix](https://img.shields.io/badge/compatibility-matrix-green.svg)](docs/COMPATIBILITY.md)
+
 Ahead-of-time static **x86 and x86-64 to C to ARM64 macOS** recompiler for Apple Silicon. Turns Windows (PE32+ x64 and PE32 x86 `.exe`/`.dll`), Linux (ELF64/PIE/`.so`), macOS Intel (`x86_64` and legacy `i386`), and VST2 audio plugins into native ARM64 `.app`, `.dmg`, and `.component` bundles with **no Rosetta, no Wine, no JIT, and no virtualization**.
 
 ## How to install
@@ -72,7 +76,7 @@ make dmg EXE="/path/to/Game.exe"
 make check        # 32 unit tests + 12 E2E suites
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for Steam `download_depot` recipes, CLI menu details, full module architecture, and test suite breakdown.
+See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the public game/API matrix, [docs/GUIDES.md](docs/GUIDES.md) for per-format recipes (Windows x64/x86, Linux ELF64, macOS Intel/`i386`, VST2, MacPorts), [docs/DEEP_DIVE.md](docs/DEEP_DIVE.md) for architecture tradeoffs and the benchmark protocol, and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for Steam `download_depot` recipes, CLI menu details, module layout, and test suite breakdown.
 
 ## Legal
 

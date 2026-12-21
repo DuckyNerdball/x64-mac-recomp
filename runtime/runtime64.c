@@ -25,6 +25,20 @@ uint8_t *g_mem32_base = NULL;
 #define RT_RETURN_SENTINEL 0xDEADBEEFCAFEBABEULL
 #define RT_STACK_CANARY    0x00A1B2C3D4E5F600ULL /* low byte 0 like glibc canary */
 
+/* Canonical Application Support directory, falling back to legacy elf64-recomp if present. */
+void rt_app_support_dir(const char *home, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    if (!home || !*home) home = "/tmp";
+    snprintf(buf, cap, "%s/Library/Application Support/x64-mac-recomp", home);
+    struct stat st;
+    if (stat(buf, &st) == 0 && S_ISDIR(st.st_mode)) return;
+    char legacy[1024];
+    int n = snprintf(legacy, sizeof(legacy), "%s/Library/Application Support/elf64-recomp", home);
+    if (n > 0 && (size_t)n < sizeof(legacy) && stat(legacy, &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(buf, cap, "%s", legacy);
+    }
+}
+
 _Thread_local CPU64 *g_tls_cpu = NULL;
 int    g_rt_argc = 0;
 char **g_rt_argv = NULL;
@@ -94,7 +108,7 @@ static void disp_init(size_t min_entries) {
     while (cap < min_entries * 2) cap <<= 1;
     g_disp_table = (DispatchSlot *)calloc(cap, sizeof(DispatchSlot));
     if (!g_disp_table) {
-        fprintf(stderr, "elf64-recomp: OOM allocating dispatch table (%zu)\n", cap);
+        fprintf(stderr, "x64-mac-recomp: OOM allocating dispatch table (%zu)\n", cap);
         abort();
     }
     g_disp_mask = cap - 1;
@@ -118,7 +132,7 @@ static void disp_insert(uint64_t addr, SlotKind kind, RTLiftedFn lifted,
             return;
         }
     }
-    fprintf(stderr, "elf64-recomp: dispatch table full!\n");
+    fprintf(stderr, "x64-mac-recomp: dispatch table full!\n");
     abort();
 }
 
@@ -229,7 +243,7 @@ uint64_t rt_alloc_dynamic_thunk(const char *name, RTShimFn fn, void *userdata) {
     }
     if (!g_disp_table || g_disp_used >= g_disp_mask || g_next_dyn_thunk > RT_DYN_THUNK_END - 8ULL) {
         pthread_mutex_unlock(&g_rt_mu);
-        fprintf(stderr, "elf64-recomp: dynamic thunk pool exhausted\n");
+        fprintf(stderr, "x64-mac-recomp: dynamic thunk pool exhausted\n");
         return 0;
     }
     uint64_t addr = g_next_dyn_thunk;
@@ -387,11 +401,11 @@ static void *map_exact_rw(uint64_t addr, size_t size, const char *label) {
     uint32_t page_a32 = a32 & ~0x3FFFU;
     size_t map_len = ((a32 - page_a32) + aligned + 0x3FFFU) & ~0x3FFFULL;
     if (!g_mem32_base) {
-        fprintf(stderr, "elf64-recomp: 32-bit arena not initialized\n");
+        fprintf(stderr, "x64-mac-recomp: 32-bit arena not initialized\n");
         abort();
     }
     if (mprotect(g_mem32_base + page_a32, map_len, PROT_READ | PROT_WRITE) != 0) {
-        fprintf(stderr, "elf64-recomp: mprotect32(%s @ 0x%x, 0x%zx) failed: %s\n",
+        fprintf(stderr, "x64-mac-recomp: mprotect32(%s @ 0x%x, 0x%zx) failed: %s\n",
                 label, page_a32, map_len, strerror(errno));
         abort();
     }
@@ -401,12 +415,12 @@ static void *map_exact_rw(uint64_t addr, size_t size, const char *label) {
                    PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) {
-        fprintf(stderr, "elf64-recomp: mmap(%s @ 0x%llx, 0x%zx) failed: %s\n",
+        fprintf(stderr, "x64-mac-recomp: mmap(%s @ 0x%llx, 0x%zx) failed: %s\n",
                 label, (unsigned long long)addr, aligned, strerror(errno));
         abort();
     }
     if ((uint64_t)(uintptr_t)p != addr) {
-        fprintf(stderr, "elf64-recomp: mmap(%s) wanted 0x%llx, got 0x%llx\n",
+        fprintf(stderr, "x64-mac-recomp: mmap(%s) wanted 0x%llx, got 0x%llx\n",
                 label, (unsigned long long)addr, (unsigned long long)(uintptr_t)p);
         abort();
     }
@@ -441,7 +455,7 @@ static void load_module_images(void) {
             }
         }
         if (fd < 0) {
-            fprintf(stderr, "elf64-recomp: cannot open %s: %s\n",
+            fprintf(stderr, "x64-mac-recomp: cannot open %s: %s\n",
                     open_path, strerror(errno));
             abort();
         }
@@ -450,7 +464,7 @@ static void load_module_images(void) {
         while (remaining > 0) {
             ssize_t n = read(fd, dst, remaining);
             if (n <= 0) {
-                fprintf(stderr, "elf64-recomp: short read on %s\n", m->image_path);
+                fprintf(stderr, "x64-mac-recomp: short read on %s\n", m->image_path);
                 abort();
             }
             dst += n;
@@ -641,7 +655,7 @@ static int g_trace = 0;
 
 static void rt_crash_handler(int sig, siginfo_t *info, void *uctx) {
     (void)uctx;
-    fprintf(stderr, "\n=== elf64-recomp CRASH sig=%d fault_addr=%p ===\n",
+    fprintf(stderr, "\n=== x64-mac-recomp CRASH sig=%d fault_addr=%p ===\n",
             sig, info ? info->si_addr : NULL);
     CPU64 *c = g_tls_cpu;
     if (c) {
@@ -678,7 +692,7 @@ void rt_init(int argc, char **argv, char **envp) {
     g_mem32_base = (uint8_t *)mmap(NULL, 0x100000000ULL, PROT_NONE,
                                    MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g_mem32_base == MAP_FAILED) {
-        fprintf(stderr, "elf64-recomp: failed to reserve 4 GiB 32-bit virtual arena\n");
+        fprintf(stderr, "x64-mac-recomp: failed to reserve 4 GiB 32-bit virtual arena\n");
         abort();
     }
     rt_register_x86_32();
@@ -801,7 +815,7 @@ void rt_call(CPU64 *c, uint64_t target) {
     if (!s) {
         if (rt_try_ind_span(c, target)) return;
         if (rt_dyn_exec64(c, target)) return;
-        fprintf(stderr, "elf64-recomp: FATAL unmapped call target 0x%llx (rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rdi=0x%llx)\n",
+        fprintf(stderr, "x64-mac-recomp: FATAL unmapped call target 0x%llx (rip=0x%llx rsp=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx rdi=0x%llx)\n",
                 (unsigned long long)target, (unsigned long long)c->rip, (unsigned long long)c->rsp,
                 (unsigned long long)c->rax, (unsigned long long)c->rcx, (unsigned long long)c->rdx, (unsigned long long)c->rdi);
 #ifndef ELF64_ARCH32
@@ -842,12 +856,12 @@ void rt_call(CPU64 *c, uint64_t target) {
         }
     } else {
 #ifdef ELF64_ARCH32
-        fprintf(stderr, "elf64-recomp: FATAL missing 32-bit host shim '%s' (addr=0x%llx)\n",
+        fprintf(stderr, "x64-mac-recomp: FATAL missing 32-bit host shim '%s' (addr=0x%llx)\n",
                 s->name ? s->name : "?", (unsigned long long)target);
         abort();
 #else
         if (getenv("ELF64_STRICT_SHIMS")) {
-            fprintf(stderr, "elf64-recomp: FATAL missing host shim '%s' (addr=0x%llx)\n",
+            fprintf(stderr, "x64-mac-recomp: FATAL missing host shim '%s' (addr=0x%llx)\n",
                     s->name ? s->name : "?", (unsigned long long)target);
             abort();
         }
@@ -863,7 +877,7 @@ void rt_call(CPU64 *c, uint64_t target) {
         if (!seen && s_warned_n < 256) s_warned[s_warned_n++] = target;
         pthread_mutex_unlock(&g_rt_mu);
         if (!seen) {
-            fprintf(stderr, "elf64-recomp: [warn] unimplemented 64-bit host shim '%s' -> returning 0\n",
+            fprintf(stderr, "x64-mac-recomp: [warn] unimplemented 64-bit host shim '%s' -> returning 0\n",
                     s->name ? s->name : "?");
         }
         c->rax = 0;

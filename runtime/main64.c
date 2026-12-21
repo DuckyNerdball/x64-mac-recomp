@@ -47,7 +47,7 @@ int main(int argc, char **argv, char **envp) {
     }
     uint32_t target32 = (uint32_t)(g_rt_main_addr ? g_rt_main_addr : g_rt_entry_addr);
     if (!target32) {
-        fprintf(stderr, "elf64-recomp: no 32-bit x86 entry point found\n");
+        fprintf(stderr, "x64-mac-recomp: no 32-bit x86 entry point found\n");
         return 1;
     }
     uint32_t main_args[2] = { (uint32_t)argc, argv32 };
@@ -69,7 +69,7 @@ int main(int argc, char **argv, char **envp) {
         }
         uint64_t target = g_rt_main_addr ? g_rt_main_addr : g_rt_entry_addr;
         if (!target) {
-            fprintf(stderr, "elf64-recomp: no PE64 entry point found\n");
+            fprintf(stderr, "x64-mac-recomp: no PE64 entry point found\n");
             return 1;
         }
         uint64_t ret = rt_invoke_win64(&cpu, target,
@@ -111,7 +111,7 @@ int main(int argc, char **argv, char **envp) {
         return cpu.halted ? cpu.exit_code : (int)(int32_t)cpu.rax;
     }
 
-    fprintf(stderr, "elf64-recomp: no main symbol or entry point found\n");
+    fprintf(stderr, "x64-mac-recomp: no main symbol or entry point found\n");
     return 1;
 #endif
 }

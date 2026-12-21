@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate System V AMD64 -> Darwin ARM64 MoltenVK trampolines from vk.xml.
 
-Because both Linux x86_64 and macOS ARM64 are LP64 little-endian and elf64-recomp
+Because both Linux x86_64 and macOS ARM64 are LP64 little-endian and x64-mac-recomp
 uses a unified 64-bit address space, all Vulkan structs and pointers pass
 directly without marshalling. Only register/stack calling-convention adaptation
 (distinguishing 64-bit ptr/handle/u64, 32-bit u32/enum/flags, float, double)

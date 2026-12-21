@@ -153,7 +153,7 @@ python3 "$REPO_ROOT/tools/package_macos_app.py" \
     --prep-dir "$WORK_DIR/prep" \
     --game-root "$REV_ROOT" \
     --name "Portal: Revolution" \
-    --bundle-id "com.elf64recomp.portal-revolution" \
+    --bundle-id "com.x64macrecomp.portal-revolution" \
     --default-cfg-rel "revolution/cfg/video.txt" \
     --skip users \
     --skip revolution/SAVE \

@@ -1319,7 +1319,7 @@ SDL_Window *win32_ensure_gl_window(uint64_t hwnd, int major, int minor, int core
     if (o->sdl && (SDL_GetWindowFlags(o->sdl) & SDL_WINDOW_OPENGL)) {
         return o->sdl;
     }
-    char title[256] = "elf64-recomp";
+    char title[256] = "x64-mac-recomp";
     int x = SDL_WINDOWPOS_CENTERED, y = SDL_WINDOWPOS_CENTERED;
     int w = o->w > 1 ? o->w : 64;
     int h = o->h > 1 ? o->h : 64;
@@ -1813,7 +1813,7 @@ static void create_window_common(CPU64 *c, const char *cls_name, const char *tit
         if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_Init(SDL_INIT_VIDEO);
         uint32_t flags = SDL_WINDOW_METAL | ((style & 0x10000000U) ? 0 : SDL_WINDOW_HIDDEN)
                        | (borderless ? SDL_WINDOW_BORDERLESS : 0);
-        win = SDL_CreateWindow((title && *title) ? title : "elf64-recomp",
+        win = SDL_CreateWindow((title && *title) ? title : "x64-mac-recomp",
                                SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                w, h, flags);
         if (!win) { c->rax = 0; return; }

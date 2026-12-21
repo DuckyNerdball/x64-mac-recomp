@@ -57,7 +57,7 @@ static int ensure_moltenvk(void) {
         g_mvk_handle = dlopen(paths[i], RTLD_LAZY | RTLD_LOCAL);
     }
     if (!g_mvk_handle) {
-        fprintf(stderr, "elf64-recomp: failed to dlopen libMoltenVK.dylib: %s\n", dlerror());
+        fprintf(stderr, "x64-mac-recomp: failed to dlopen libMoltenVK.dylib: %s\n", dlerror());
         return 0;
     }
     g_mvk_gipa = (PFN_vkGetInstanceProcAddr)dlsym(g_mvk_handle, "vkGetInstanceProcAddr");
@@ -864,7 +864,7 @@ static uint64_t wrap_vk_proc(const char *name, PFN_vkVoidFunction pfn) {
 
     RTShimFn tramp = find_vk_tramp(name);
     if (!tramp) {
-        fprintf(stderr, "elf64-recomp: WARNING no Vulkan trampoline for '%s'\n", name);
+        fprintf(stderr, "x64-mac-recomp: WARNING no Vulkan trampoline for '%s'\n", name);
         return 0;
     }
     return rt_alloc_dynamic_thunk(strdup(name), tramp, (void *)pfn);

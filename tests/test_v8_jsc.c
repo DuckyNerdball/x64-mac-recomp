@@ -342,7 +342,7 @@ int main(void) {
     rt_invoke_win64(&g_cpu, R64(R64(imm_ctx) + 89 * 8), imm_ctx, 1, (uint64_t)(uintptr_t)&got_rtv, 0, 0, 0);
     assert(got_rtv == rtv);
 
-    const char *tmpf = "/tmp/elf64_recomp_writefile_test.txt";
+    const char *tmpf = "/tmp/x64_mac_recomp_writefile_test.txt";
     unlink(tmpf);
     void *cf_ud = NULL;
     RTShimFn cf_fn = rt_find_shim("CreateFileA", &cf_ud);
@@ -781,7 +781,7 @@ int main(void) {
         win32_path_to_posix("\\\\?\\UNC\\srv\\share\\f.bin", pbuf, sizeof(pbuf));
         assert(strcmp(pbuf, "//srv/share/f.bin") == 0);
 
-        const char *mapf = "/tmp/elf64_recomp_mmap_test.bin";
+        const char *mapf = "/tmp/x64_mac_recomp_mmap_test.bin";
         FILE *mfp = fopen(mapf, "wb");
         assert(mfp != NULL);
         fwrite("MAP_OK_12345678", 1, 15, mfp);
@@ -857,7 +857,7 @@ int main(void) {
         assert(g_cpu.rax == 0);
 
         /* Persistent native macOS .plist Registry + 64-bit Menu & Headless MessageBox */
-        const char *reg_plist = "/tmp/elf64_recomp_reg_test.plist";
+        const char *reg_plist = "/tmp/x64_mac_recomp_reg_test.plist";
         unlink(reg_plist);
         setenv("ELF64_REG_PLIST", reg_plist, 1);
         setenv("ELF64_HEADLESS", "1", 1);
@@ -924,7 +924,7 @@ int main(void) {
         assert(g_cpu.rax == 1);
 
         /* Dual-mode Native SteamAPI: CCallbackBase bridge, Cloud saves, persistent Stats/Achievements, ManualDispatch, Flat C API */
-        const char *st_dir = "/tmp/elf64_recomp_steam_test";
+        const char *st_dir = "/tmp/x64_mac_recomp_steam_test";
         setenv("ELF64_STEAM_OFFLINE", "1", 1);
         setenv("ELF64_STEAM_DIR", st_dir, 1);
         setenv("SteamAppId", "730", 1);
@@ -990,7 +990,7 @@ int main(void) {
         assert(g_cpu.rax == 76561198000000001ULL);
         call_shim("SteamAPI_UnregisterCallback", (uint64_t)(uintptr_t)&guest_cb, 0, 0, 0, 0);
         call_shim("SteamAPI_Shutdown", 0, 0, 0, 0, 0);
-        unlink("/tmp/elf64_recomp_steam_test/730/stats.tsv");
+        unlink("/tmp/x64_mac_recomp_steam_test/730/stats.tsv");
         unsetenv("ELF64_STEAM_OFFLINE");
         unsetenv("ELF64_STEAM_DIR");
         unsetenv("SteamAppId");

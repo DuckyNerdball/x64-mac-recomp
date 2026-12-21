@@ -662,7 +662,7 @@ def main() -> int:
     if which not in valid:
         print(f"Unknown E2E target: {which!r} (expected one of: {', '.join(valid)})", file=sys.stderr)
         return 2
-    with tempfile.TemporaryDirectory(prefix="elf64_recomp_e2e_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="x64_mac_recomp_e2e_") as tmp:
         if which in ("all", "smoke64"):
             test_smoke64(tmp)
         if which in ("all", "vulkan"):

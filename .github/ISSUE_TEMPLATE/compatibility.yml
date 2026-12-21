@@ -1,0 +1,91 @@
+name: Compatibility Report
+description: Report test results for a game, app, or plugin recompiled with x64-mac-recomp
+title: "[Compat] <Title> (<Status>)"
+labels: ["compatibility"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for contributing to the [compatibility matrix](https://github.com/Zertrox123/x64-mac-recomp/blob/main/docs/COMPATIBILITY.md).
+        Please only test legally obtained copies and do **not** upload copyrighted game binaries or assets.
+
+  - type: input
+    id: title
+    attributes:
+      label: Title & Version / Steam BuildID
+      description: Name of the game, app, or plugin, plus version and/or Steam AppID & BuildID.
+      placeholder: "e.g. Portal: Revolution (AppID 601360, BuildID 12345678)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: format
+    attributes:
+      label: Binary Format
+      options:
+        - Windows PE32+ (x86_64)
+        - Windows PE32 (x86 32-bit)
+        - Linux ELF64 (x86_64)
+        - macOS Intel Mach-O (x86_64)
+        - macOS Legacy Mach-O (i386 32-bit)
+        - VST2 Plugin (.vst / .dll -> .component)
+    validations:
+      required: true
+
+  - type: input
+    id: engine_api
+    attributes:
+      label: Engine & Graphics / Audio API
+      placeholder: "e.g. Godot 4.3 (Vulkan), UE5 (D3D11 SM5), Source (D3D9), Unity 6 (Mono, D3D11)"
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac Model, RAM & macOS Version
+      placeholder: "e.g. MacBook Pro M4 Pro 24 GB, macOS 15.x / 26.x"
+    validations:
+      required: true
+
+  - type: input
+    id: recomp_version
+    attributes:
+      label: x64-mac-recomp Version / Commit
+      placeholder: "e.g. v0.4.1 or git rev-parse --short HEAD"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: status
+    attributes:
+      label: Status
+      options:
+        - Completed
+        - Playable
+        - In-game
+        - Boots
+        - Broken
+    validations:
+      required: true
+
+  - type: input
+    id: perf
+    attributes:
+      label: Measured Performance (optional)
+      description: Include resolution, Metal Performance HUD numbers, average FPS, 1% low, or build time.
+      placeholder: "e.g. 1280x720 windowed, ~60 FPS avg, 42 FPS 1% low, 3m10s build"
+
+  - type: textarea
+    id: issues
+    attributes:
+      label: Known Bugs / Logs
+      description: Graphical glitches, audio issues, crashes, or stderr lines (e.g. missing host shim or unimplemented instruction).
+      placeholder: "Paste relevant log lines or describe reproducible issues."
+
+  - type: input
+    id: proof
+    attributes:
+      label: Screenshot / Video Proof Link (optional)
+      description: Link to screenshot, short clip (ideally with Metal Performance HUD), or gist.
+      placeholder: "https://..."

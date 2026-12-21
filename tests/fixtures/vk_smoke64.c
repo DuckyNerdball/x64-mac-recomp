@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
     VkApplicationInfo app;
     memset(&app, 0, sizeof(app));
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    app.pApplicationName = "elf64-recomp-vk-smoke";
+    app.pApplicationName = "x64-mac-recomp-vk-smoke";
     app.apiVersion = VK_MAKE_API_VERSION(0, 1, 2, 0);
 
     VkInstanceCreateInfo ici;

@@ -3232,7 +3232,7 @@ static void sc_attach_window(DXGISwapChainObj *sc) {
     SDL_Window *win = win32_hwnd_to_sdl(sc->hwnd);
     if (!win && !getenv("ELF64_HEADLESS")) {
         if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_Init(SDL_INIT_VIDEO);
-        win = SDL_CreateWindow("elf64-recomp (Metal)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        win = SDL_CreateWindow("x64-mac-recomp (Metal)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                (int)w, (int)h, SDL_WINDOW_METAL | SDL_WINDOW_SHOWN);
     }
     if (win) {
@@ -3609,7 +3609,7 @@ static void w_D3D11CreateDeviceAndSwapChain(CPU64 *c, void *ud) {
     SDL_Window *win = win32_hwnd_to_sdl(hwnd);
     if (!win && !getenv("ELF64_HEADLESS")) {
         if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_Init(SDL_INIT_VIDEO);
-        win = SDL_CreateWindow("elf64-recomp (Metal)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        win = SDL_CreateWindow("x64-mac-recomp (Metal)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                (int)w, (int)h, SDL_WINDOW_METAL | SDL_WINDOW_SHOWN);
     }
     if (win) {

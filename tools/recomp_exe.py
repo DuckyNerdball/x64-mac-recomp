@@ -1219,7 +1219,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
             if args.dmg
             else (os.path.abspath(f"{safe_app_name}.dmg") if want_dmg else None)
         )
-        bundle_id = args.bundle_id or f"com.elf64recomp.{re.sub(r'[^a-z0-9]', '', plan.slug) or 'app'}"
+        bundle_id = args.bundle_id or f"com.x64macrecomp.{re.sub(r'[^a-z0-9]', '', plan.slug) or 'app'}"
         default_launch_args = list(args.arg or [])
         if plan.is_unreal and not default_launch_args:
             default_launch_args = ["-windowed", "-ResX=1280", "-ResY=720"]
