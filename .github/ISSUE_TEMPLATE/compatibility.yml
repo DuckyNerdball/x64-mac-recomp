@@ -52,7 +52,7 @@ body:
     id: recomp_version
     attributes:
       label: x64-mac-recomp Version / Commit
-      placeholder: "e.g. v0.4.1 or git rev-parse --short HEAD"
+      placeholder: "e.g. v0.5.0 or git rev-parse --short HEAD"
     validations:
       required: true
 
