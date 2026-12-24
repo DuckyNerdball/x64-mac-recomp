@@ -18,7 +18,7 @@ Requires macOS on Apple Silicon (M1–M4). Choose one method:
 
 2. **Standalone app (no Homebrew needed)**
 
-   Download `x64-mac-recomp-v0.5.0-arm64.dmg` (or `.pkg`/`.zip`) from the [latest release](https://github.com/Zertrox123/x64-mac-recomp/releases/latest) and drag `x64-mac-recomp.app` into `/Applications`.
+   Download `x64-mac-recomp-v1.0.0-arm64.dmg` (or `.pkg`/`.zip`) from the [latest release](https://github.com/Zertrox123/x64-mac-recomp/releases/latest) and drag `x64-mac-recomp.app` into `/Applications`.
 
    Because the app is ad-hoc signed, if Gatekeeper blocks the first launch, run `xattr -cr /Applications/x64-mac-recomp.app` or right-click and choose **Open**.
 
@@ -37,7 +37,7 @@ Requires macOS on Apple Silicon (M1–M4). Choose one method:
 
 See **[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)** for the full list of tested games, engines, CI-verified binary formats, screenshots/GIF demos, and known limitations.
 
-### New in v0.5.0
+### New in v1.0.0
 
 Three Unity games now go from the main menu to a real match, including private online rooms.
 
