@@ -1,5 +1,7 @@
 #include "runtime64.h"
 #include "win64_abi.h"
+#include "win32_common.h"
+
 
 #include <SDL2/SDL.h>
 #include <ctype.h>
@@ -463,8 +465,19 @@ static void w_bsearch(CPU64 *c, void *ud) {
 }
 
 /* ---- Kernel32 / Synch (WaitOnAddress, SRWLockShared, Paths, Time, Locale) ---- */
-static pthread_mutex_t g_woa_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_woa_cv = PTHREAD_COND_INITIALIZER;
+/* Waiters queue per address, so a wake reaches only the threads parked on that address. Job systems wake
+ * workers thousands of times per second: one shared condition would stampede every parked thread each time. */
+typedef struct WoaWaiter { struct WoaWaiter *next; uint64_t addr; pthread_cond_t cv; int woken; } WoaWaiter;
+#define WOA_BUCKETS 256
+static struct { pthread_mutex_t mu; WoaWaiter *head, *tail; } g_woa[WOA_BUCKETS];
+static pthread_once_t g_woa_once = PTHREAD_ONCE_INIT;
+static void woa_init(void) {
+    for (int i = 0; i < WOA_BUCKETS; i++) pthread_mutex_init(&g_woa[i].mu, NULL);
+}
+static unsigned woa_bucket(uint64_t addr) {
+    pthread_once(&g_woa_once, woa_init);
+    return (unsigned)(((addr >> 2) * 0x9E3779B97F4A7C15ULL) >> 56);
+}
 
 static int mem_eq_sz(uint64_t a, uint64_t b, size_t sz) {
     if (sz == 1) return R8(a) == R8(b);
@@ -478,28 +491,52 @@ static void w_WaitOnAddress(CPU64 *c, void *ud) {
     uint64_t addr = c->rcx, cmp = c->rdx;
     size_t sz = (size_t)c->r8;
     uint32_t ms = (uint32_t)c->r9;
-    pthread_mutex_lock(&g_woa_mu);
-    if (mem_eq_sz(addr, cmp, sz)) {
-        if (ms == 0xFFFFFFFFU) {
-            pthread_cond_wait(&g_woa_cv, &g_woa_mu);
-        } else if (ms > 0) {
-            struct timeval tv; gettimeofday(&tv, NULL);
-            struct timespec ts;
-            uint64_t ns = (uint64_t)tv.tv_usec * 1000ULL + (uint64_t)ms * 1000000ULL;
-            ts.tv_sec = tv.tv_sec + (time_t)(ns / 1000000000ULL);
-            ts.tv_nsec = (long)(ns % 1000000000ULL);
-            pthread_cond_timedwait(&g_woa_cv, &g_woa_mu, &ts);
-        }
-    }
-    pthread_mutex_unlock(&g_woa_mu);
+    unsigned b = woa_bucket(addr);
+    WoaWaiter me = { NULL, addr, PTHREAD_COND_INITIALIZER, 0 };
     c->rax = 1;
+    pthread_mutex_lock(&g_woa[b].mu);
+    if (!mem_eq_sz(addr, cmp, sz)) { pthread_mutex_unlock(&g_woa[b].mu); return; }
+    if (g_woa[b].tail) g_woa[b].tail->next = &me; else g_woa[b].head = &me;
+    g_woa[b].tail = &me;
+    struct timespec ts;
+    if (ms != 0xFFFFFFFFU) {
+        struct timeval tv; gettimeofday(&tv, NULL);
+        uint64_t ns = (uint64_t)tv.tv_usec * 1000ULL + (uint64_t)ms * 1000000ULL;
+        ts.tv_sec = tv.tv_sec + (time_t)(ns / 1000000000ULL);
+        ts.tv_nsec = (long)(ns % 1000000000ULL);
+    }
+    int rc = 0;
+    while (!me.woken && rc != ETIMEDOUT)
+        rc = ms == 0xFFFFFFFFU ? pthread_cond_wait(&me.cv, &g_woa[b].mu) : pthread_cond_timedwait(&me.cv, &g_woa[b].mu, &ts);
+    if (!me.woken) { /* timed out: still queued */
+        WoaWaiter *prev = NULL, *w = g_woa[b].head;
+        while (w && w != &me) { prev = w; w = w->next; }
+        if (prev) prev->next = me.next; else g_woa[b].head = me.next;
+        if (g_woa[b].tail == &me) g_woa[b].tail = prev;
+        win32_set_last_error(1460); /* ERROR_TIMEOUT */
+        c->rax = 0;
+    }
+    pthread_mutex_unlock(&g_woa[b].mu);
+    pthread_cond_destroy(&me.cv);
 }
-static void w_WakeByAddress(CPU64 *c, void *ud) {
-    (void)ud;
-    pthread_mutex_lock(&g_woa_mu);
-    pthread_cond_broadcast(&g_woa_cv);
-    pthread_mutex_unlock(&g_woa_mu);
+static void woa_wake(uint64_t addr, int all) {
+    unsigned b = woa_bucket(addr);
+    pthread_mutex_lock(&g_woa[b].mu);
+    WoaWaiter *prev = NULL, *w = g_woa[b].head;
+    while (w) {
+        WoaWaiter *next = w->next;
+        if (w->addr != addr) { prev = w; w = next; continue; }
+        if (prev) prev->next = next; else g_woa[b].head = next;
+        if (g_woa[b].tail == w) g_woa[b].tail = prev;
+        w->woken = 1;
+        pthread_cond_signal(&w->cv); /* under the lock: the waiter lives on the sleeping thread's stack */
+        if (!all) break;
+        w = next;
+    }
+    pthread_mutex_unlock(&g_woa[b].mu);
 }
+static void w_WakeByAddressSingle(CPU64 *c, void *ud) { (void)ud; woa_wake(c->rcx, 0); }
+static void w_WakeByAddressAll(CPU64 *c, void *ud)    { (void)ud; woa_wake(c->rcx, 1); }
 
 static void w_lstrlenW(CPU64 *c, void *ud) {
     (void)ud;
@@ -760,15 +797,15 @@ static void w_timeGetDevCaps(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 
-extern void win32_clip_cursor(int clipped, int locked);
+extern void win32_clip_cursor(const int *rect, int locked);
 static void w_ClipCursor(CPU64 *c, void *ud) {
     (void)ud;
-    int locked = 0;
+    int locked = 0, rect[4] = {0};
     if (c->rcx) {
-        int l = (int)R32(c->rcx), t = (int)R32(c->rcx + 4), r = (int)R32(c->rcx + 8), b = (int)R32(c->rcx + 12);
-        locked = (r - l <= 4 && b - t <= 4);
+        for (int i = 0; i < 4; i++) rect[i] = (int)R32(c->rcx + (uint64_t)i * 4);
+        locked = (rect[2] - rect[0] <= 4 && rect[3] - rect[1] <= 4);
     }
-    win32_clip_cursor(c->rcx != 0, locked);
+    win32_clip_cursor(c->rcx ? rect : NULL, locked);
     if (getenv("ELF64_IO_LOG")) {
         if (c->rcx)
             fprintf(stderr, "[io] ClipCursor(%d,%d,%d,%d) lock=%d\n",
@@ -1228,8 +1265,8 @@ void rt_register_win32_godot(void) {
     REG("_time64", w_time64); REG("_tzset", w_tzset); REG("bsearch", w_bsearch);
 
     /* Kernel32 / Synch / Ntdll */
-    REG("WaitOnAddress", w_WaitOnAddress); REG("WakeByAddressSingle", w_WakeByAddress);
-    REG("WakeByAddressAll", w_WakeByAddress);
+    REG("WaitOnAddress", w_WaitOnAddress); REG("WakeByAddressSingle", w_WakeByAddressSingle);
+    REG("WakeByAddressAll", w_WakeByAddressAll);
     REG("lstrlenW", w_lstrlenW); REG("CompareFileTime", w_CompareFileTime);
     REG("CompareStringOrdinal", w_CompareStringOrdinal); REG("GetLogicalDrives", w_GetLogicalDrives);
     REG("GetLongPathNameW", w_GetLongPathNameW); REG("GetFinalPathNameByHandleW", w_GetFinalPathNameByHandleW);
@@ -1300,8 +1337,8 @@ void rt_register_win32_godot(void) {
     REG("UiaReturnRawElementProvider", w_gd_ret0);
     REG("HidD_FreePreparsedData", w_gd_ret1); REG("HidD_GetPreparsedData", w_gd_ret0);
     REG("HidD_GetProductString", w_gd_ret0); REG("HidP_GetCaps", w_gd_ret0);
-    REG("CertCloseStore", w_gd_ret1); REG("CertEnumCertificatesInStore", w_gd_ret0);
-    REG("CertGetCertificateContextProperty", w_gd_ret0); REG("CertOpenSystemStoreA", w_gd_ret0);
+    REG("CertEnumCertificatesInStore", w_gd_ret0);
+    REG("CertGetCertificateContextProperty", w_gd_ret0);
     REG("CryptBinaryToStringA", w_gd_ret0);
     REG("GetCurrentHwProfileA", w_gd_ret0);
     REG("LookupPrivilegeValueW", w_gd_ret0); REG("GetSidSubAuthority", w_gd_ret0);

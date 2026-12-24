@@ -14,6 +14,7 @@ import concurrent.futures
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -466,11 +467,22 @@ def disassemble_module(
                 resynced_insns.extend(span_insns)
                 resynced_ranges.append((span_lo, span_hi))
         if resynced_insns:
-            # Drop stale desynchronized instructions overlapped by resynced spans
-            # (including an instruction starting before `lo` that swallowed `lo`).
+            # Merge resynced intervals and drop overlapped stale instructions in O(N log M).
+            import bisect as _bisect
+            merged_ranges: List[Tuple[int, int]] = []
+            for lo, hi in sorted(resynced_ranges):
+                if merged_ranges and lo <= merged_ranges[-1][1]:
+                    if hi > merged_ranges[-1][1]:
+                        merged_ranges[-1] = (merged_ranges[-1][0], hi)
+                else:
+                    merged_ranges.append((lo, hi))
+            r_los = [r[0] for r in merged_ranges]
+            def _overlaps_resync(a: int, b: int) -> bool:
+                idx = _bisect.bisect_left(r_los, b) - 1
+                return idx >= 0 and merged_ranges[idx][1] > a
             all_insns = [
                 ins for ins in all_insns
-                if not any(ins.addr < hi and ins.next_addr > lo for lo, hi in resynced_ranges)
+                if not _overlaps_resync(ins.addr, ins.next_addr)
             ] + resynced_insns
             all_insns.sort(key=lambda ins: ins.addr)
             # Enforce strict non-overlapping instruction stream.
@@ -3078,7 +3090,7 @@ def lift_insn(
 
     if m in ("nop", "endbr64", "endbr32", "rdsspq", "rdsspd", "incsspq", "incsspd",
              "pause", "clflush", "clflushopt", "clwb",
-             "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "prefetchw",
+             "prefetch", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "prefetchw", "prefetchwt1",
              "prefetchit0", "prefetchit1", "<unknown>",
              "fldcw", "fnclex", "fclex", "fninit", "finit", "fwait", "wait", "emms", "femms"):
         return "/* nop */"
@@ -3782,6 +3794,28 @@ def _is_msvc_setjmp(func: LiftedFunc) -> bool:
             "[rcx + 0x18]" in t2 and "rbp" in t2)
 
 
+_MSVC_SETJMP_SIG = bytes.fromhex("4889114889590848896918")  # mov [rcx],rdx; mov [rcx+8],rbx; mov [rcx+18h],rbp
+
+
+def _scan_msvc_setjmps(img: bytes, map_addr: int, exec_ranges, roots) -> Set[int]:
+    """Statically linked MSVC _setjmp (and `jmp` thunks to it) over a whole module.
+
+    A chunk only disassembles its own code, so its calls to a _setjmp in another chunk have to be known up front."""
+    out: Set[int] = set()
+    for lo, hi in exec_ranges:
+        pos = img.find(_MSVC_SETJMP_SIG, int(lo) - map_addr, int(hi) - map_addr)
+        while pos >= 0:
+            out.add(map_addr + pos)
+            pos = img.find(_MSVC_SETJMP_SIG, pos + 1, int(hi) - map_addr)
+    if out:
+        for root in roots:
+            off = int(root) - map_addr
+            if 0 <= off <= len(img) - 5 and img[off] == 0xE9:
+                if int(root) + 5 + int.from_bytes(img[off + 1:off + 5], "little", signed=True) in out:
+                    out.add(int(root))
+    return out
+
+
 _FULL_FLAG_KILLERS = frozenset({
     "add", "sub", "and", "or", "xor", "cmp", "test", "neg",
     "comiss", "comisd", "ucomiss", "ucomisd",
@@ -3795,7 +3829,7 @@ _FLAG_PRESERVING = frozenset({
     "cbw", "cbtw", "cwde", "cdqe", "cltq", "cwd", "cdq", "cqo", "cqto",
     "push", "pop", "leave", "not", "nop", "endbr64", "endbr32", "pause",
     "mfence", "lfence", "sfence", "cld", "std", "crc32", "rdtsc", "rdtscp",
-    "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "prefetchw",
+    "prefetch", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "prefetchw", "prefetchwt1",
     "movss", "movsd", "movaps", "movups", "movapd", "movupd", "movdqa", "movdqu",
     "movntdq", "movntps", "movntpd", "movd", "movq", "movlps", "movhps", "movlpd", "movhpd",
     "movlhps", "movhlps", "movsldup", "movshdup", "movddup", "movmskps", "movmskpd", "pmovmskb",
@@ -3856,14 +3890,15 @@ def _func_has_ind_jmp(func: LiftedFunc, is_arch32: bool = False) -> bool:
     )
 
 
-# Unity 6's Windows Mono serializer loads and stores List<T>._size at +0x18.
-# Identify both instructions by their surrounding code. The intervening bytes
-# include RIP-relative displacements that vary between builds.
+# Unity (2022 and 6) Windows Mono serializer loads and stores List<T>._size at +0x18.
+# Stack-frame displacements and RIP-relative targets vary across builds.
 _UNITY_LIST_SIZE_PATTERN = re.compile(
-    bytes.fromhex("48 8b 45 bf") + b"(" + bytes.fromhex("8b 48 18") + b")"
-    + bytes.fromhex("89 4d 8f 48 8d 55 97 33 c9 ff 15") + rb".{115}"
-    + bytes.fromhex("83 7d df 01 75 3d 48 8b 45 bf 8b 4d 9f")
-    + b"(" + bytes.fromhex("89 48 18") + b")" + bytes.fromhex("48 8b 05"),
+    bytes.fromhex("48 8b 45") + rb"." + b"(" + bytes.fromhex("8b 48 18") + b")"
+    + bytes.fromhex("89 4d") + rb"." + bytes.fromhex("48 8d 55") + rb"."
+    + bytes.fromhex("33 c9 ff 15") + rb".{115,140}"
+    + bytes.fromhex("83 7d") + rb"." + bytes.fromhex("01 75 3d 48 8b 45") + rb"."
+    + bytes.fromhex("8b 4d") + rb"." + b"(" + bytes.fromhex("89 48 18") + b")"
+    + bytes.fromhex("48 8b 05"),
     re.DOTALL,
 )
 
@@ -3876,6 +3911,97 @@ def _unity_list_size_sites(image: bytes, base: int) -> Set[int]:
     }
 
 
+_UNITY_LIST_UNPACK_PATTERN = re.compile(
+    rb"[\x48\x4c]\x8b([\x40\x43\x48\x4b\x50\x53\x58\x5b])\x10"
+    rb"(?:\x48\x83\xc2\x20)?"
+    rb"((?:[\x40\x44])?\x8b[\x40\x43\x48\x4b\x50\x53\x58\x5b]\x18)"
+    rb"[\x48\x49]\x83[\xc0-\xc7]\x20"
+)
+_UNITY_LIST_RESIZE_PATTERN = re.compile(
+    b"(" + re.escape(bytes.fromhex("41 8b 46 08")) + b")"
+    + re.escape(bytes.fromhex("3b ce 7d")) + rb"."
+    + rb".{60,120}"
+    + b"(" + re.escape(bytes.fromhex("41 89 76 08")) + b")"
+    + rb".{20,60}"
+    + b"(" + re.escape(bytes.fromhex("41 89 76 08")) + b")",
+    re.DOTALL,
+)
+_UNITY_LIST_VER_INC_PATTERN = re.compile(
+    re.escape(bytes.fromhex("48 83 c6 08 48 8d 0c c8 48 3b f1 75 c4"))
+    + b"(" + re.escape(bytes.fromhex("ff 43 1c")) + b")"
+    + re.escape(bytes.fromhex("49 89 1c 24"))
+)
+_MODRM_REG_BASE = ("rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi")
+
+
+def _unity_class_userdata_overrides(image: bytes, base: int) -> Dict[int, str]:
+    """Route Unity's direct `*(klass + userdata_offset)` reads to the runtime's class -> type map.
+
+    Upstream MonoClass has no userdata field, so mono_class_get_userdata_offset() returns 0. Follow
+    that API from its name to the global holding the offset, then to every read through it: register
+    allocation differs between Unity versions, and one missed read breaks GetComponent<T>()."""
+    regs = _MODRM_REG_BASE + ("r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
+
+    def target(pos: int) -> int:
+        return pos + 4 + struct.unpack_from("<i", image, pos)[0]
+
+    name = image.find(b"mono_class_get_userdata_offset\0")
+    if name < 0:
+        return {}
+    fn_ptrs: Set[int] = set()
+    for m in re.finditer(rb"\x48\x8d\x15(?=....)", image, re.DOTALL):
+        if target(m.end()) == name:
+            st = image.find(b"\x48\x89\x05", m.end(), m.end() + 0x40)
+            if st >= 0:
+                fn_ptrs.add(target(st + 3))
+    offsets: Set[int] = set()
+    for m in re.finditer(rb"\xff\x15(?=....)", image, re.DOTALL):
+        if target(m.end()) in fn_ptrs:
+            st = image.find(b"\x89\x05", m.end() + 4, m.end() + 0x60)
+            if st >= 0:
+                offsets.add(target(st + 2))
+    ov: Dict[int, str] = {}
+    for m in re.finditer(rb"[\x48\x4c]\x63[\x05\x0d\x15\x1d\x25\x2d\x35\x3d](?=....)", image, re.DOTALL):
+        if target(m.end()) not in offsets:
+            continue
+        off_reg = ((image[m.end() - 1] >> 3) & 7) | (8 if image[m.start()] & 4 else 0)
+        # mov r64, [base + index] with one of the two holding the offset
+        for ld in re.finditer(rb"[\x48-\x4f]\x8b[\x04\x0c\x14\x1c\x24\x2c\x34\x3c][\x00-\x3f]", image[m.end() + 4:m.end() + 36]):
+            rex, _, modrm, sib = ld.group()
+            idx = ((sib >> 3) & 7) | (8 if rex & 2 else 0)
+            bas = (sib & 7) | (8 if rex & 1 else 0)
+            if off_reg not in (idx, bas) or idx == 4 or (sib & 7) == 5:
+                continue
+            dst = ((modrm >> 3) & 7) | (8 if rex & 4 else 0)
+            klass = bas if off_reg == idx else idx
+            ov[base + m.end() + 4 + ld.start()] = f"SET64(c->{regs[dst]}, rt_mono_class_get_userdata(c->{regs[klass]}));"
+            break
+        else:
+            raise ValueError(f"Unity class userdata read at 0x{base + m.start():x} has an unknown shape")
+    return ov
+
+
+def _unity_mono_overrides(image: bytes, base: int) -> Dict[int, str]:
+    """Rewrite Unity Windows Mono ABI assumptions for upstream ARM64 Mono 6.14."""
+    ov: Dict[int, str] = {}
+    ov.update(_unity_class_userdata_overrides(image, base))
+    for m in _UNITY_LIST_UNPACK_PATTERN.finditer(image):
+        cnt_ins = m.group(2)
+        rex = cnt_ins[0] if len(cnt_ins) == 4 else 0
+        modrm = cnt_ins[-2]
+        dst_idx = ((modrm >> 3) & 7) | (8 if (rex & 4) else 0)
+        base_idx = (modrm & 7) | (8 if (rex & 1) else 0)
+        regs = _MODRM_REG_BASE + ("r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15")
+        ov[base + m.start(2)] = f"SET32(c->{regs[dst_idx]}, R32(rt_mono_list_size_address(c->{regs[base_idx]})));"
+    for m in _UNITY_LIST_RESIZE_PATTERN.finditer(image):
+        ov[base + m.start(1)] = "SET32(c->rax, R32(rt_mono_list_size_address(c->r14 - 0x10ULL)));"
+        ov[base + m.start(2)] = "W32(rt_mono_list_size_address(c->r14 - 0x10ULL), GET32(c->rsi));"
+        ov[base + m.start(3)] = "W32(rt_mono_list_size_address(c->r14 - 0x10ULL), GET32(c->rsi));"
+    for m in _UNITY_LIST_VER_INC_PATTERN.finditer(image):
+        ov[base + m.start(1)] = "{ uint64_t _va = rt_mono_list_version_address(c->rbx); uint64_t _r = f_inc(c, R32(_va), 32); W32(_va, _r); }"
+    return ov
+
+
 def emit_function_c(
     func: LiftedFunc,
     unimpl: List[str],
@@ -3884,6 +4010,7 @@ def emit_function_c(
     is_arch32: bool = False,
     eh_funcs: Optional[Set[int]] = None,
     unity_list_size_sites: Optional[Set[int]] = None,
+    unity_mono_overrides: Optional[Dict[int, str]] = None,
 ) -> str:
     local_addrs = {ins.addr for ins in func.insns}
     is_eh = bool(eh_funcs and func.addr in eh_funcs and not is_arch32)
@@ -3960,6 +4087,9 @@ def emit_function_c(
             else:
                 body_lines.append(f"    W32({addr}, GET32(c->rcx));")
             continue
+        if unity_mono_overrides and ins.addr in unity_mono_overrides:
+            body_lines.append(f"    {unity_mono_overrides[ins.addr]}")
+            continue
         try:
             stmt = lift_insn(ins, local_addrs, has_ind_jmp, unimpl, flags_dead=dead_flags[i], direct_addrs=direct_addrs, is_arch32=is_arch32)
         except (KeyError, ValueError, TypeError, IndexError):
@@ -4022,17 +4152,212 @@ def emit_function_c(
     return "\n".join(header_lines + body_lines + ["}"])
 
 
-def _emit_shard_worker(task: Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool, Set[int], Set[int]]) -> Tuple[str, List[str]]:
-    cpath, header, bucket, mod_setjmps, mod_direct, is_arch32, mod_eh, unity_list_size_sites = task
+_FN_REF_RE = re.compile(r"\bfn_([0-9a-f]+)\(c\)")
+_EXT_CALL_RE = re.compile(r"\brt_(?:tail)?call\(c, 0x([0-9a-f]+)ULL\)")
+
+
+def _emit_shard_worker(task: Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool, Set[int], Set[int], Dict[int, str]]) -> Tuple[str, List[str]]:
+    cpath, header, bucket, mod_setjmps, mod_direct, is_arch32, mod_eh, unity_list_size_sites, unity_mono_ov = task
     local_unimpl: List[str] = []
     chunks = [header]
     for fn in bucket:
         chunks.append(emit_function_c(fn, local_unimpl, mod_setjmps, direct_addrs=mod_direct, is_arch32=is_arch32,
-                                      eh_funcs=mod_eh, unity_list_size_sites=unity_list_size_sites))
+                                      eh_funcs=mod_eh, unity_list_size_sites=unity_list_size_sites,
+                                      unity_mono_overrides=unity_mono_ov))
         chunks.append("\n\n")
     with open(cpath, "w") as f:
         f.write("".join(chunks))
     return os.path.abspath(cpath), local_unimpl
+
+
+_LEA_RIP_RE = re.compile(r"\[rip\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\]")
+
+
+def _lea_rip_targets(insns: List[Insn]) -> Set[int]:
+    """Addresses taken with `lea reg, [rip +/- disp]`: possible function pointers."""
+    out: Set[int] = set()
+    for ins in insns:
+        if ins.mnemonic == "lea" and len(ins.ops) == 2:
+            m = _LEA_RIP_RE.search(ins.ops[1])
+            if m:
+                disp = int(m.group(2), 0)
+                out.add(ins.next_addr + (disp if m.group(1) == "+" else -disp))
+    return out
+
+
+def _lift_pe_chunk_worker(
+    task: Tuple[str, str, str, int, List[int], List[List[int]], List[int], bool, Set[int], Set[int], Set[int], Dict[int, str], int, bool, Set[int]]
+) -> Tuple[str, List[Tuple[int, int]], Set[int], Set[int], List[str]]:
+    """Disassemble and emit one bounded exec-range chunk so huge PE64 DLLs stay within RAM."""
+    (cpath, header, elf_path, base, croots, cexec, mod_eh_list, is_arch32,
+     mod_direct, unity_list_size_sites, unity_mono_ov, image_path, map_addr, is_pe, module_setjmps) = task
+    mfuncs = disassemble_module(
+        elf_path, base, croots, is_pe=is_pe, vma_delta=0,
+        image_path=image_path, map_addr=map_addr, exec_ranges=cexec, is_arch32=is_arch32,
+    )
+    if not mfuncs:
+        return "", [], set(), set(), []
+    mod_setjmps = set(module_setjmps) | {fn.addr for fn in mfuncs if _is_msvc_setjmp(fn)}
+    if mod_setjmps:
+        for fn in mfuncs:
+            if fn.insns and fn.insns[0].mnemonic == "jmp" and fn.insns[0].ops:
+                t = parse_imm(fn.insns[0].ops[0])
+                if t is not None and t in mod_setjmps:
+                    mod_setjmps.add(fn.addr)
+    chunk_direct = mod_direct - mod_setjmps
+    mod_eh = set(mod_eh_list)
+    local_unimpl: List[str] = []
+    func_meta: List[Tuple[int, int]] = []
+    direct_refs: Set[int] = set()
+    ext_refs: Set[int] = set()
+    with open(cpath, "w") as f:
+        f.write(header)
+        for fn in mfuncs:
+            end_a = fn.insns[-1].next_addr if (fn.insns and _func_has_ind_jmp(fn, is_arch32)) else 0
+            func_meta.append((fn.addr, end_a))
+            code = emit_function_c(
+                fn, local_unimpl, mod_setjmps, direct_addrs=chunk_direct, is_arch32=is_arch32,
+                eh_funcs=mod_eh, unity_list_size_sites=unity_list_size_sites,
+                unity_mono_overrides=unity_mono_ov,
+            )
+            for mref in _FN_REF_RE.finditer(code):
+                direct_refs.add(int(mref.group(1), 16))
+            for eref in _EXT_CALL_RE.finditer(code):
+                ext_refs.add(int(eref.group(1), 16))
+            # A function whose address is only taken from another chunk (codec dispatch tables,
+            # callbacks) has no call site to discover it by; the caller drops non-code targets.
+            ext_refs |= _lea_rip_targets(fn.insns)
+            f.write(code)
+            f.write("\n\n")
+    return os.path.abspath(cpath), func_meta, direct_refs, ext_refs, local_unimpl
+
+
+def _lift_missed_ext_shard(
+    mod: dict,
+    cpath: str,
+    header: str,
+    missed: List[int],
+    is_arch32: bool,
+    is_pe: bool,
+    u_sites: Set[int],
+    u_ov: Dict[int, str],
+    import_addrs: Set[int],
+    seen_addrs: Set[int],
+) -> Tuple[str, List[Tuple[int, int]], Set[int], List[str]]:
+    """Lift cross-chunk non-.pdata leaf call/tailcall targets missed by bounded PE chunks."""
+    import bisect
+    import x86dec as _x86dec
+    er = sorted((int(lo), int(hi)) for lo, hi in (mod.get("exec_ranges") or []) if hi > lo)
+    all_roots = sorted({int(r) for r in (mod.get("code_roots") or [])} | set(missed))
+    map_addr = int(mod.get("map_addr", mod["base"]))
+    with open(mod["image_path"], "rb") as f:
+        img = f.read()
+    mod_eh = set(mod.get("eh_funcs", []))
+    setjmps = set() if is_arch32 else _scan_msvc_setjmps(img, map_addr, er, all_roots)
+    local_unimpl: List[str] = []
+    func_meta: List[Tuple[int, int]] = []
+    direct_refs: Set[int] = set()
+    emitted: Set[int] = set()
+    queue = sorted(set(missed))
+    pending_idx = 0
+    with open(cpath, "w") as out:
+        out.write(header)
+        while pending_idx < len(queue):
+            addr = queue[pending_idx]
+            pending_idx += 1
+            if addr in emitted or addr in seen_addrs or addr in import_addrs:
+                continue
+            hi_lim = 0
+            for lo, hi in er:
+                if lo <= addr < hi:
+                    hi_lim = hi
+                    break
+            if not hi_lim:
+                continue
+            ri = bisect.bisect_right(all_roots, addr)
+            stop = min(hi_lim, addr + 0x4000)
+            if ri < len(all_roots) and all_roots[ri] < stop:
+                stop = all_roots[ri]
+            off, end_off = addr - map_addr, stop - map_addr
+            if off < 0 or end_off <= off or end_off > len(img):
+                continue
+            raw_tsv = _x86dec.decode_raw(img[off:end_off], addr, is_arch32)
+            if not raw_tsv:
+                continue
+            insns: List[Insn] = []
+            for line in raw_tsv.splitlines():
+                ins = _parse_capstone_line(line)
+                if ins is None:
+                    continue
+                insns.append(ins)
+            if not insns:
+                continue
+            # Trim cleanly at the first unreachable padding byte after a terminator unless jumped to.
+            fn_end = insns[-1].next_addr
+            max_tgt = addr
+            for k, ins in enumerate(insns):
+                if ins.ops and (ins.mnemonic == "jmp" or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)):
+                    t = parse_imm(ins.ops[0])
+                    if t is not None and addr <= t < fn_end and t > max_tgt:
+                        max_tgt = t
+                if ins.mnemonic in ("ret", "retf", "int3", "ud2") and ins.next_addr > max_tgt and (
+                    k + 1 == len(insns) or insns[k + 1].mnemonic == "int3"
+                ):
+                    if ins.mnemonic == "ret" or ins.mnemonic == "ud2" or ins.mnemonic == "retf":
+                        insns = insns[:k + 1]
+                        break
+                    if k > 0:
+                        insns = insns[:k]
+                        break
+            if not insns:
+                continue
+            fn = LiftedFunc(addr, f"sub_{addr:x}", insns)
+            emitted.add(addr)
+            end_a = fn.insns[-1].next_addr if _func_has_ind_jmp(fn, is_arch32) else 0
+            func_meta.append((addr, end_a))
+            code = emit_function_c(
+                fn, local_unimpl, setjmps, direct_addrs=set(), is_arch32=is_arch32,
+                eh_funcs=mod_eh, unity_list_size_sites=u_sites,
+                unity_mono_overrides=u_ov,
+            )
+            for eref in _EXT_CALL_RE.finditer(code):
+                t = int(eref.group(1), 16)
+                if t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
+                    queue.append(t)
+            for t in _lea_rip_targets(insns):
+                if t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
+                    queue.append(t)
+            for mref in _FN_REF_RE.finditer(code):
+                direct_refs.add(int(mref.group(1), 16))
+            out.write(code)
+            out.write("\n\n")
+    if not func_meta:
+        try:
+            os.remove(cpath)
+        except OSError:
+            pass
+        return "", [], set(), []
+    return os.path.abspath(cpath), func_meta, direct_refs, local_unimpl
+
+
+def _split_pe_chunks(exec_ranges: List[List[int]], code_roots: List[int], target_bytes: int = 4 * 1024 * 1024) -> List[Tuple[List[List[int]], List[int]]]:
+    import bisect
+    sorted_roots = sorted(set(int(r) for r in code_roots))
+    chunks: List[Tuple[List[List[int]], List[int]]] = []
+    for raw_lo, raw_hi in sorted((int(a), int(b)) for a, b in exec_ranges if b > a):
+        cur = raw_lo
+        while cur < raw_hi:
+            if raw_hi - cur <= target_bytes + (target_bytes // 2):
+                end = raw_hi
+            else:
+                want = cur + target_bytes
+                ri = bisect.bisect_left(sorted_roots, want)
+                end = sorted_roots[ri] if (ri < len(sorted_roots) and sorted_roots[ri] < raw_hi) else raw_hi
+            r_lo = bisect.bisect_left(sorted_roots, cur)
+            r_hi = bisect.bisect_left(sorted_roots, end)
+            chunks.append(([[cur, end]], sorted_roots[r_lo:r_hi]))
+            cur = end
+    return chunks
 
 
 def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = False) -> dict:
@@ -4044,11 +4369,33 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
     is_arch32 = layout.get("arch") == "x86"
 
     os.makedirs(out_dir, exist_ok=True)
-    all_funcs: List[LiftedFunc] = []
     seen_addrs: Set[int] = set()
+    all_func_meta: List[Tuple[int, int]] = []
+    all_direct_refs: Set[int] = set()
     unimpl: List[str] = []
     shard_files: List[str] = []
     header = '#include "runtime64.h"\n#include "lifted_decls.h"\n#include <stdio.h>\n#include <stdlib.h>\n#include <math.h>\n\n'
+
+    def _unity_mod_header_and_ov(mod: dict) -> Tuple[str, Set[int], Dict[int, str]]:
+        mod_header = header
+        u_sites: Set[int] = set()
+        u_ov: Dict[int, str] = {}
+        is_il2cpp = any(m["name"].lower() == "gameassembly.dll" for m in layout.get("modules", []))
+        if layout.get("abi") == "win64" and mod["name"].lower() == "unityplayer.dll" and not is_il2cpp:
+            with open(mod["image_path"], "rb") as image:
+                img_bytes = image.read()
+            u_sites = _unity_list_size_sites(img_bytes, mod["map_addr"])
+            u_ov = _unity_mono_overrides(img_bytes, mod["map_addr"])
+            ov_vals = " ".join(u_ov.values())
+            if u_sites or "rt_mono_list_size_address" in ov_vals:
+                mod_header += "uint64_t rt_mono_list_size_address(uint64_t object);\n"
+            if "rt_mono_list_version_address" in ov_vals:
+                mod_header += "uint64_t rt_mono_list_version_address(uint64_t object);\n"
+            if "rt_mono_class_get_userdata" in ov_vals:
+                mod_header += "uint64_t rt_mono_class_get_userdata(uint64_t klass);\n"
+            if mod_header != header:
+                mod_header += "\n"
+        return mod_header, u_sites, u_ov
 
     def _dis_mod(mod: dict) -> List[LiftedFunc]:
         return disassemble_module(
@@ -4064,74 +4411,169 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
         )
 
     mods = layout["modules"]
-    if len(mods) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(mods), os.cpu_count() or 4)) as pool:
-            per_mod_funcs = list(pool.map(_dis_mod, mods))
-    else:
-        per_mod_funcs = [_dis_mod(m) for m in mods]
-
-    per_mod_dedup: List[Tuple[int, dict, List[LiftedFunc]]] = []
-    for mi, (mod, raw_funcs) in enumerate(zip(mods, per_mod_funcs)):
-        mfuncs: List[LiftedFunc] = []
-        for fn in raw_funcs:
-            if fn.addr not in seen_addrs:
-                seen_addrs.add(fn.addr)
-                mfuncs.append(fn)
-                all_funcs.append(fn)
-        mfuncs.sort(key=lambda fn: fn.addr)
-        if mfuncs:
-            per_mod_dedup.append((mi, mod, mfuncs))
-
-    all_funcs.sort(key=lambda fn: fn.addr)
     import_addrs = {imp["addr"] for imp in layout.get("imports", [])}
-    direct_addrs = seen_addrs - import_addrs
+    total_exec = sum(
+        int(hi) - int(lo)
+        for m in mods
+        for lo, hi in (m.get("exec_ranges") or [])
+        if hi > lo
+    )
+    use_chunked = is_pe and total_exec > 12 * 1024 * 1024
+    _main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    _can_mp = bool(_main_file and os.path.isfile(_main_file))
+
+    if use_chunked:
+        try:
+            import x86dec as _x86dec
+            use_chunked = bool(_x86dec.available())
+        except ImportError:
+            use_chunked = False
+
+    if use_chunked:
+        chunk_tasks = []
+        mod_meta_info: List[Tuple[int, dict, str, Set[int], Dict[int, str], List[Tuple[int, int]]]] = []
+        all_ext_refs: Set[int] = set()
+        for mi, mod in enumerate(mods):
+            er = mod.get("exec_ranges") or []
+            if not er or not mod.get("image_path") or not mod.get("code_roots"):
+                continue
+            mod_header, u_sites, u_ov = _unity_mod_header_and_ov(mod)
+            er_t = [(int(lo), int(hi)) for lo, hi in er if hi > lo]
+            mod_meta_info.append((mi, mod, mod_header, u_sites, u_ov, er_t))
+            safe = re.sub(r"[^a-zA-Z0-9_]", "_", mod["name"])
+            mod_direct = {
+                int(r) for r in mod["code_roots"]
+                if any(lo <= int(r) < hi for lo, hi in er_t)
+            } - import_addrs
+            mod_eh_list = list(mod.get("eh_funcs", []))
+            with open(mod["image_path"], "rb") as image:
+                mod_setjmps = set() if is_arch32 else _scan_msvc_setjmps(
+                    image.read(), mod.get("map_addr", mod["base"]), er_t, mod["code_roots"])
+            # 1 MiB of x86 lifts to roughly 20 MB of C; larger chunks make parallel clang jobs swap.
+            pieces = _split_pe_chunks(er, mod["code_roots"], target_bytes=1024 * 1024)
+            for si, (cexec, croots) in enumerate(pieces):
+                if not croots:
+                    continue
+                cpath = os.path.join(out_dir, f"m{mi:02d}_{safe}_{si:02d}.c")
+                chunk_tasks.append((
+                    cpath, mod_header, mod["elf_path"], mod["base"], croots, cexec, mod_eh_list,
+                    is_arch32, mod_direct, u_sites, u_ov, mod["image_path"],
+                    mod.get("map_addr", mod["base"]), is_pe, mod_setjmps,
+                ))
+        if _can_mp and len(chunk_tasks) > 1:
+            workers = min(4, len(chunk_tasks), os.cpu_count() or 4)
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                for spath, fmeta, drefs, erefs, sunimpl in pool.map(_lift_pe_chunk_worker, chunk_tasks):
+                    if not spath:
+                        continue
+                    shard_files.append(spath)
+                    unimpl.extend(sunimpl)
+                    all_direct_refs.update(drefs)
+                    all_ext_refs.update(erefs)
+                    for addr, end_a in fmeta:
+                        if addr not in seen_addrs:
+                            seen_addrs.add(addr)
+                            all_func_meta.append((addr, end_a))
+        else:
+            for task in chunk_tasks:
+                spath, fmeta, drefs, erefs, sunimpl = _lift_pe_chunk_worker(task)
+                if not spath:
+                    continue
+                shard_files.append(spath)
+                unimpl.extend(sunimpl)
+                all_direct_refs.update(drefs)
+                all_ext_refs.update(erefs)
+                for addr, end_a in fmeta:
+                    if addr not in seen_addrs:
+                        seen_addrs.add(addr)
+                        all_func_meta.append((addr, end_a))
+        for mi, mod, mod_header, u_sites, u_ov, er_t in mod_meta_info:
+            missed = [
+                t for t in all_ext_refs
+                if t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er_t)
+            ]
+            if not missed:
+                continue
+            safe = re.sub(r"[^a-zA-Z0-9_]", "_", mod["name"])
+            epath = os.path.join(out_dir, f"m{mi:02d}_{safe}_ext.c")
+            spath, fmeta, drefs, sunimpl = _lift_missed_ext_shard(
+                mod, epath, mod_header, missed, is_arch32, is_pe, u_sites, u_ov, import_addrs, seen_addrs,
+            )
+            if not spath:
+                continue
+            shard_files.append(spath)
+            unimpl.extend(sunimpl)
+            all_direct_refs.update(drefs)
+            for addr, end_a in fmeta:
+                if addr not in seen_addrs:
+                    seen_addrs.add(addr)
+                    all_func_meta.append((addr, end_a))
+        all_func_meta.sort(key=lambda pair: pair[0])
+        missing_direct = sorted(all_direct_refs - seen_addrs)
+    else:
+        if len(mods) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(mods), os.cpu_count() or 4)) as pool:
+                per_mod_funcs = list(pool.map(_dis_mod, mods))
+        else:
+            per_mod_funcs = [_dis_mod(m) for m in mods]
+
+        per_mod_dedup: List[Tuple[int, dict, List[LiftedFunc]]] = []
+        for mi, (mod, raw_funcs) in enumerate(zip(mods, per_mod_funcs)):
+            mfuncs: List[LiftedFunc] = []
+            for fn in raw_funcs:
+                if fn.addr not in seen_addrs:
+                    seen_addrs.add(fn.addr)
+                    mfuncs.append(fn)
+                    end_a = fn.insns[-1].next_addr if (fn.insns and _func_has_ind_jmp(fn, is_arch32)) else 0
+                    all_func_meta.append((fn.addr, end_a))
+            mfuncs.sort(key=lambda fn: fn.addr)
+            if mfuncs:
+                per_mod_dedup.append((mi, mod, mfuncs))
+
+        all_func_meta.sort(key=lambda pair: pair[0])
+        direct_addrs = seen_addrs - import_addrs
+        missing_direct = []
+
+        shard_tasks: List[Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool, Set[int], Set[int], Dict[int, str]]] = []
+        for mi, mod, mfuncs in per_mod_dedup:
+            mod_setjmps = {fn.addr for fn in mfuncs if _is_msvc_setjmp(fn)}
+            if mod_setjmps:
+                for fn in mfuncs:
+                    if fn.insns and fn.insns[0].mnemonic == "jmp" and fn.insns[0].ops:
+                        t = parse_imm(fn.insns[0].ops[0])
+                        if t is not None and t in mod_setjmps:
+                            mod_setjmps.add(fn.addr)
+            mod_direct = direct_addrs - mod_setjmps
+            mod_eh = set(mod.get("eh_funcs", []))
+            mod_header, unity_list_size_sites, unity_mono_ov = _unity_mod_header_and_ov(mod)
+            safe = re.sub(r"[^a-zA-Z0-9_]", "_", mod["name"])
+            mshards = max(1, min(shards, (len(mfuncs) + 1999) // 2000))
+            buckets: List[List[LiftedFunc]] = [[] for _ in range(mshards)]
+            for i, fn in enumerate(mfuncs):
+                buckets[i % mshards].append(fn)
+            for si, bucket in enumerate(buckets):
+                cpath = os.path.join(out_dir, f"m{mi:02d}_{safe}_{si:02d}.c")
+                shard_tasks.append((cpath, mod_header, bucket, mod_setjmps, mod_direct, is_arch32, mod_eh, unity_list_size_sites, unity_mono_ov))
+
+        if _can_mp and len(shard_tasks) > 1 and len(all_func_meta) >= 800:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(shard_tasks), os.cpu_count() or 4)) as pool:
+                for spath, sunimpl in pool.map(_emit_shard_worker, shard_tasks):
+                    shard_files.append(spath)
+                    unimpl.extend(sunimpl)
+        else:
+            for task in shard_tasks:
+                spath, sunimpl = _emit_shard_worker(task)
+                shard_files.append(spath)
+                unimpl.extend(sunimpl)
 
     decls_path = os.path.join(out_dir, "lifted_decls.h")
     with open(decls_path, "w") as f:
         f.write("#ifndef ELF64_LIFTED_DECLS_H\n#define ELF64_LIFTED_DECLS_H\n")
-        for fn in all_funcs:
-            f.write(f"void fn_{fn.addr:x}(CPU64 *c);\n")
+        for addr, _ in all_func_meta:
+            f.write(f"void fn_{addr:x}(CPU64 *c);\n")
+        for addr in missing_direct:
+            f.write(f"void fn_{addr:x}(CPU64 *c);\n")
         f.write("#endif\n")
-
-    shard_tasks: List[Tuple[str, str, List[LiftedFunc], Set[int], Set[int], bool, Set[int], Set[int]]] = []
-    for mi, mod, mfuncs in per_mod_dedup:
-        mod_setjmps = {fn.addr for fn in mfuncs if _is_msvc_setjmp(fn)}
-        if mod_setjmps:
-            for fn in mfuncs:
-                if fn.insns and fn.insns[0].mnemonic == "jmp" and fn.insns[0].ops:
-                    t = parse_imm(fn.insns[0].ops[0])
-                    if t is not None and t in mod_setjmps:
-                        mod_setjmps.add(fn.addr)
-        mod_direct = direct_addrs - mod_setjmps
-        mod_eh = set(mod.get("eh_funcs", []))
-        mod_header = header
-        unity_list_size_sites: Set[int] = set()
-        if layout.get("abi") == "win64" and mod["name"].lower() == "unityplayer.dll":
-            with open(mod["image_path"], "rb") as image:
-                unity_list_size_sites = _unity_list_size_sites(image.read(), mod["map_addr"])
-            if unity_list_size_sites:
-                mod_header += "uint64_t rt_mono_list_size_address(uint64_t object);\n\n"
-        safe = re.sub(r"[^a-zA-Z0-9_]", "_", mod["name"])
-        mshards = max(1, min(shards, (len(mfuncs) + 1999) // 2000))
-        buckets: List[List[LiftedFunc]] = [[] for _ in range(mshards)]
-        for i, fn in enumerate(mfuncs):
-            buckets[i % mshards].append(fn)
-        for si, bucket in enumerate(buckets):
-            cpath = os.path.join(out_dir, f"m{mi:02d}_{safe}_{si:02d}.c")
-            shard_tasks.append((cpath, mod_header, bucket, mod_setjmps, mod_direct, is_arch32, mod_eh, unity_list_size_sites))
-
-    _main_file = getattr(sys.modules.get("__main__"), "__file__", None)
-    _can_mp = bool(_main_file and os.path.isfile(_main_file))
-    if _can_mp and len(shard_tasks) > 1 and len(all_funcs) >= 800:
-        with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(shard_tasks), os.cpu_count() or 4)) as pool:
-            for spath, sunimpl in pool.map(_emit_shard_worker, shard_tasks):
-                shard_files.append(spath)
-                unimpl.extend(sunimpl)
-    else:
-        for task in shard_tasks:
-            spath, sunimpl = _emit_shard_worker(task)
-            shard_files.append(spath)
-            unimpl.extend(sunimpl)
 
     if unimpl:
         print(f"lift64: WARNING {len(unimpl)} unimplemented instruction(s):", file=sys.stderr)
@@ -4147,8 +4589,10 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
     manifest_path = os.path.join(out_dir, "recomp_manifest.c")
     with open(manifest_path, "w") as f:
         f.write('#include "runtime64.h"\n\n')
-        for fn in all_funcs:
-            f.write(f"void fn_{fn.addr:x}(CPU64 *c);\n")
+        for addr, _ in all_func_meta:
+            f.write(f"void fn_{addr:x}(CPU64 *c);\n")
+        for addr in missing_direct:
+            f.write(f"void fn_{addr:x}(CPU64 *c) {{ rt_tailcall(c, 0x{addr:x}ULL); }}\n")
         f.write("\nconst RTModuleSpec g_rt_modules[] = {\n")
         for m in layout["modules"]:
             t = m["tls"]
@@ -4196,10 +4640,9 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
         f.write(f"    {{ NULL, 0, 0 }}\n}};\nconst size_t g_rt_export_count = {len(exports)};\n\n")
 
         f.write("const RTFuncEntry g_rt_funcs[] = {\n")
-        for fn in all_funcs:
-            end_a = fn.insns[-1].next_addr if (fn.insns and _func_has_ind_jmp(fn, is_arch32)) else 0
-            f.write(f"    {{ 0x{fn.addr:x}ULL, fn_{fn.addr:x}, 0x{end_a:x}ULL }},\n")
-        f.write(f"    {{ 0, NULL, 0 }}\n}};\nconst size_t g_rt_func_count = {len(all_funcs)};\n\n")
+        for addr, end_a in all_func_meta:
+            f.write(f"    {{ 0x{addr:x}ULL, fn_{addr:x}, 0x{end_a:x}ULL }},\n")
+        f.write(f"    {{ 0, NULL, 0 }}\n}};\nconst size_t g_rt_func_count = {len(all_func_meta)};\n\n")
 
         dll_inits = layout.get("dll_inits", [])
         f.write("const RTDllInit g_rt_dll_inits[] = {\n")
@@ -4214,7 +4657,7 @@ def lift_layout(layout_path: str, out_dir: str, shards: int = 8, strict: bool = 
         f.write(f"const int g_rt_is_win64 = {1 if is_win64 else 0};\n")
 
     return {
-        "funcs": len(all_funcs),
+        "funcs": len(all_func_meta),
         "shards": shard_files,
         "manifest": os.path.abspath(manifest_path),
         "unimpl": unimpl,

@@ -5,6 +5,12 @@
 #include "dxbc_msl.h"
 
 #include <assert.h>
+#include <dlfcn.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <pthread.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,6 +129,536 @@ static void guest_eos_ac_msg_cb(CPU64 *c) {
         if (msg && g_eos_ac_len >= 4) g_eos_ac_hdr = R32(msg);
     }
     c->rip = pop64(c);
+}
+
+static uint64_t wsk(const char *sym, const uint64_t *a, int n);
+#define WSK(sym, ...) wsk(sym, (uint64_t[]){ __VA_ARGS__ }, (int)(sizeof((uint64_t[]){ __VA_ARGS__ }) / 8))
+#define P(x) ((uint64_t)(uintptr_t)(x))
+/* One-shot HTTP server used to exercise the WinHTTP shims without leaving loopback. */
+static char g_http_req[2048];
+static void *http_once(void *arg) {
+    int ls = (int)(intptr_t)arg, fd = accept(ls, NULL, NULL);
+    size_t n = 0;
+    while (n < sizeof(g_http_req) - 1 && !strstr(g_http_req, "\r\n\r\nping")) {
+        ssize_t r = recv(fd, g_http_req + n, sizeof(g_http_req) - 1 - n, 0);
+        if (r <= 0) break;
+        n += (size_t)r;
+        g_http_req[n] = 0;
+    }
+    static const char rsp[] = "HTTP/1.1 201 Created\r\nContent-Length: 5\r\nX-Tag: v1\r\nConnection: close\r\n\r\nhello";
+    send(fd, rsp, sizeof(rsp) - 1, 0);
+    close(fd);
+    return NULL;
+}
+static void test_winhttp_bcrypt(void) {
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = { .sin_len = sizeof(sa), .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t sl = sizeof(sa);
+    assert(bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(ls, 1) == 0 && getsockname(ls, (struct sockaddr *)&sa, &sl) == 0);
+    pthread_t th;
+    pthread_create(&th, NULL, http_once, (void *)(intptr_t)ls);
+    uint64_t s = WSK("WinHttpOpen", P(u"agent/1"), 1, 0, 0, 0);
+    uint64_t k = WSK("WinHttpConnect", s, P(u"127.0.0.1"), ntohs(sa.sin_port), 0);
+    uint64_t r = WSK("WinHttpOpenRequest", k, P(u"POST"), P(u"/a?b=1"), 0, 0, 0, 0);
+    assert(s && k && r);
+    assert(WSK("WinHttpSendRequest", r, P(u"X-In: yes\r\n"), 0xFFFFFFFFU, P("ping"), 4, 4, 0) == 1);
+    assert(WSK("WinHttpReceiveResponse", r, 0) == 1);
+    pthread_join(th, NULL);
+    close(ls);
+    assert(strncmp(g_http_req, "POST /a?b=1 HTTP/1.1\r\n", 22) == 0 && strstr(g_http_req, "X-In: yes") && strstr(g_http_req, "agent/1"));
+    uint32_t st = 0, sz = 4, got = 0;
+    assert(WSK("WinHttpQueryHeaders", r, 19 | 0x20000000U, 0, P(&st), P(&sz), 0) == 1 && st == 201);
+    uint16_t tag[8]; sz = 2;
+    assert(WSK("WinHttpQueryHeaders", r, 65535, P(u"X-Tag"), P(tag), P(&sz), 0) == 0 && sz == 6);
+    assert(WSK("WinHttpQueryHeaders", r, 65535, P(u"X-Tag"), P(tag), P(&sz), 0) == 1 && tag[0] == 'v' && tag[1] == '1' && tag[2] == 0 && sz == 4);
+    char body[16] = {0};
+    assert(WSK("WinHttpReadData", r, P(body), 3, P(&got)) == 1 && got == 3);
+    assert(WSK("WinHttpReadData", r, P(body + 3), 10, P(&got)) == 1 && got == 2 && strcmp(body, "hello") == 0);
+    assert(WSK("WinHttpReadData", r, P(body), 10, P(&got)) == 1 && got == 0);
+    WSK("WinHttpCloseHandle", r); WSK("WinHttpCloseHandle", k); WSK("WinHttpCloseHandle", s);
+
+    uint64_t alg = 0, h = 0;
+    uint32_t len = 0;
+    uint8_t dg[32];
+    static const uint8_t abc256[4] = { 0xBA, 0x78, 0x16, 0xBF };
+    assert(WSK("BCryptOpenAlgorithmProvider", P(&alg), P(u"SHA256"), 0, 0) == 0 && alg);
+    assert(WSK("BCryptGetProperty", alg, P(u"HashDigestLength"), P(&len), 4, P(&sz), 0) == 0 && len == 32);
+    assert(WSK("BCryptCreateHash", alg, P(&h), 0, 0, 0, 0, 0) == 0);
+    assert(WSK("BCryptHashData", h, P("abc"), 3, 0) == 0 && WSK("BCryptFinishHash", h, P(dg), 32, 0) == 0);
+    assert(memcmp(dg, abc256, 4) == 0);
+    WSK("BCryptDestroyHash", h); WSK("BCryptCloseAlgorithmProvider", alg, 0);
+    /* RFC 4231 test case 2 */
+    static const uint8_t hm[4] = { 0x5B, 0xDC, 0xC1, 0x46 };
+    assert(WSK("BCryptOpenAlgorithmProvider", P(&alg), P(u"SHA256"), 0, 8) == 0);
+    assert(WSK("BCryptCreateHash", alg, P(&h), 0, 0, P("Jefe"), 4, 0) == 0);
+    assert(WSK("BCryptHashData", h, P("what do ya want for nothing?"), 28, 0) == 0 && WSK("BCryptFinishHash", h, P(dg), 32, 0) == 0);
+    assert(memcmp(dg, hm, 4) == 0);
+    WSK("BCryptDestroyHash", h); WSK("BCryptCloseAlgorithmProvider", alg, 0);
+
+    /* A self-signed certificate must parse but never validate. */
+    static const uint8_t der[] = {
+        0x30, 0x82, 0x02, 0x14, 0x30, 0x82, 0x01, 0xBA, 0x02, 0x09, 0x00, 0xB8, 0xF3, 0xA9, 0xE1, 0x13, 0xAE, 0x54, 0x41, 0x30,
+        0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02, 0x30, 0x17, 0x31, 0x15, 0x30, 0x13, 0x06, 0x03, 0x55,
+        0x04, 0x03, 0x0C, 0x0C, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x74, 0x65, 0x73, 0x74, 0x30, 0x20, 0x17, 0x0D,
+        0x32, 0x36, 0x31, 0x32, 0x32, 0x33, 0x31, 0x35, 0x33, 0x34, 0x32, 0x33, 0x5A, 0x18, 0x0F, 0x32, 0x31, 0x32, 0x36, 0x31,
+        0x31, 0x32, 0x39, 0x31, 0x35, 0x33, 0x34, 0x32, 0x33, 0x5A, 0x30, 0x17, 0x31, 0x15, 0x30, 0x13, 0x06, 0x03, 0x55, 0x04,
+        0x03, 0x0C, 0x0C, 0x65, 0x78, 0x61, 0x6D, 0x70, 0x6C, 0x65, 0x2E, 0x74, 0x65, 0x73, 0x74, 0x30, 0x82, 0x01, 0x4B, 0x30,
+        0x82, 0x01, 0x03, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x30, 0x81, 0xF7, 0x02, 0x01, 0x01, 0x30, 0x2C,
+        0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x01, 0x01, 0x02, 0x21, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0x30, 0x5B, 0x04, 0x20, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC,
+        0x04, 0x20, 0x5A, 0xC6, 0x35, 0xD8, 0xAA, 0x3A, 0x93, 0xE7, 0xB3, 0xEB, 0xBD, 0x55, 0x76, 0x98, 0x86, 0xBC, 0x65, 0x1D,
+        0x06, 0xB0, 0xCC, 0x53, 0xB0, 0xF6, 0x3B, 0xCE, 0x3C, 0x3E, 0x27, 0xD2, 0x60, 0x4B, 0x03, 0x15, 0x00, 0xC4, 0x9D, 0x36,
+        0x08, 0x86, 0xE7, 0x04, 0x93, 0x6A, 0x66, 0x78, 0xE1, 0x13, 0x9D, 0x26, 0xB7, 0x81, 0x9F, 0x7E, 0x90, 0x04, 0x41, 0x04,
+        0x6B, 0x17, 0xD1, 0xF2, 0xE1, 0x2C, 0x42, 0x47, 0xF8, 0xBC, 0xE6, 0xE5, 0x63, 0xA4, 0x40, 0xF2, 0x77, 0x03, 0x7D, 0x81,
+        0x2D, 0xEB, 0x33, 0xA0, 0xF4, 0xA1, 0x39, 0x45, 0xD8, 0x98, 0xC2, 0x96, 0x4F, 0xE3, 0x42, 0xE2, 0xFE, 0x1A, 0x7F, 0x9B,
+        0x8E, 0xE7, 0xEB, 0x4A, 0x7C, 0x0F, 0x9E, 0x16, 0x2B, 0xCE, 0x33, 0x57, 0x6B, 0x31, 0x5E, 0xCE, 0xCB, 0xB6, 0x40, 0x68,
+        0x37, 0xBF, 0x51, 0xF5, 0x02, 0x21, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xBC, 0xE6, 0xFA, 0xAD, 0xA7, 0x17, 0x9E, 0x84, 0xF3, 0xB9, 0xCA, 0xC2, 0xFC, 0x63, 0x25, 0x51, 0x02,
+        0x01, 0x01, 0x03, 0x42, 0x00, 0x04, 0xC1, 0x6E, 0x6A, 0x3C, 0xC1, 0xF4, 0x2B, 0x38, 0x8E, 0x74, 0xD8, 0xC2, 0x82, 0x61,
+        0x46, 0x63, 0x3C, 0xD8, 0x65, 0x38, 0xE9, 0x0D, 0x6D, 0x10, 0x91, 0x6A, 0x73, 0x8D, 0x11, 0xE9, 0x6F, 0xFC, 0x33, 0x15,
+        0x49, 0x02, 0xED, 0xE7, 0xFD, 0x6D, 0xA0, 0xA2, 0x69, 0x98, 0xDC, 0xFF, 0xD0, 0x72, 0x28, 0x09, 0x6E, 0x67, 0x41, 0x36,
+        0x41, 0xF0, 0xD0, 0x13, 0x3E, 0x2D, 0xE7, 0x59, 0x2C, 0x21, 0x30, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04,
+        0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x21, 0x00, 0xCA, 0xF6, 0x48, 0xCF, 0x87, 0x53, 0xEC, 0x11, 0xE3, 0xE8,
+        0xFC, 0xCB, 0x89, 0xC7, 0x33, 0x42, 0xBB, 0x8A, 0xCC, 0x03, 0xDA, 0x0C, 0x26, 0xC5, 0x3F, 0x9E, 0x0C, 0x09, 0xFB, 0x8A,
+        0x24, 0x14, 0x02, 0x20, 0x72, 0x98, 0x1A, 0x4D, 0x2A, 0xF4, 0xF2, 0x6F, 0xEB, 0xA1, 0x73, 0x4D, 0x55, 0x8F, 0x7C, 0x3C,
+        0xBF, 0x31, 0xF4, 0x5D, 0x83, 0x69, 0x8F, 0x7E, 0x09, 0xD0, 0x41, 0x99, 0x71, 0x77, 0x81, 0x84
+    };
+    uint64_t store = WSK("CertOpenStore", 2, 0, 0, 0, 0), ctx = 0, chain = 0;
+    assert(store && WSK("CertAddEncodedCertificateToStore", store, 1, P(der), sizeof(der), 4, P(&ctx)) == 1 && ctx);
+    assert(R32(ctx + 16) == sizeof(der) && WSK("CertAddEncodedCertificateToStore", store, 1, P("junk"), 4, 4, 0) == 0);
+    assert(WSK("CertGetCertificateChain", 0, ctx, 0, store, 0, 0, 0, P(&chain)) == 1 && chain && R32(chain + 4) != 0);
+    uint64_t ssl[3] = { 24, 0, P(u"example.test") }, para[2] = { 16, P(ssl) };
+    uint32_t pst[6] = { 24, 0, 0, 0, 0, 0 };
+    assert(WSK("CertVerifyCertificateChainPolicy", 4, chain, P(para), P(pst)) == 1 && pst[1] != 0);
+    WSK("CertFreeCertificateChain", chain); WSK("CertFreeCertificateContext", ctx); WSK("CertCloseStore", store, 0);
+    uint64_t md = 0;
+    uint8_t mdv[16];
+    uint32_t mdn = 16;
+    assert(WSK("CryptCreateHash", 1, 0x8003, 0, 0, P(&md)) == 1 && WSK("CryptHashData", md, P("abc"), 3, 0) == 1);
+    assert(WSK("CryptGetHashParam", md, 2, P(mdv), P(&mdn), 0) == 1 && mdn == 16 && mdv[0] == 0x90 && mdv[1] == 0x01);
+    WSK("CryptDestroyHash", md);
+
+    char pa[260];
+    assert(WSK("PathCombineA", P(pa), P("C:\\a"), P("b.txt")) == P(pa) && strcmp(pa, "C:\\a\\b.txt") == 0);
+    WSK("PathStripPathA", P(pa));
+    assert(strcmp(pa, "b.txt") == 0);
+    uint32_t need = 0;
+    uint64_t ai = WSK("GetAdaptersInfo", 0, P(&need)); /* 232 when the host has no IPv4 link */
+    assert(ai == 232 || (ai == 111 && need % 704 == 0));
+}
+/* Winsock semantics Unity's curl, il2cpp sockets and Photon depend on. */
+static uint64_t wsk(const char *sym, const uint64_t *a, int n) {
+    void *ud = NULL;
+    RTShimFn fn = rt_find_shim(sym, &ud);
+    assert(fn != NULL);
+    uint8_t stk[256];
+    memset(stk, 0, sizeof(stk));
+    CPU64 c = g_cpu;
+    c.rsp = (uint64_t)(uintptr_t)stk;
+    c.rcx = n > 0 ? a[0] : 0; c.rdx = n > 1 ? a[1] : 0;
+    c.r8  = n > 2 ? a[2] : 0; c.r9  = n > 3 ? a[3] : 0;
+    for (int i = 4; i < n; i++) W64(c.rsp + 0x28 + (uint64_t)(i - 4) * 8ULL, a[i]);
+    fn(&c, ud);
+    return c.rax;
+}
+static void test_winsock(void) {
+    /* 1) curl's loopback socketpair: SO_EXCLUSIVEADDRUSE is Windows-only and must succeed. */
+    uint64_t ls = WSK("socket", 2, 1, 6);
+    int one = 1;
+    assert((int64_t)ls >= 0);
+    assert(WSK("setsockopt", ls, 0xFFFF, (uint64_t)(uint32_t)~4, P(&one), 4) == 0);
+    uint8_t sa[128] = { 2, 0, 0, 0, 127, 0, 0, 1 };
+    assert(WSK("bind", ls, P(sa), sizeof(sa)) == 0); /* sockaddr_storage-sized namelen */
+    int sl = sizeof(sa);
+    assert(WSK("getsockname", ls, P(sa), P(&sl)) == 0 && sa[0] == 2 && sl == 16);
+    assert(WSK("listen", ls, 0x7FFFFFFF) == 0); /* SOMAXCONN */
+    uint64_t cs = WSK("socket", 2, 1, 6);
+    uint32_t nb = 1;
+    assert(WSK("ioctlsocket", cs, 0x8004667EU, P(&nb)) == 0);
+    uint64_t cr = WSK("connect", cs, P(sa), 16);
+    assert(cr == 0 || WSK("WSAGetLastError", 0) == 10035);
+    uint64_t as = WSK("accept", ls, 0, 0);
+    assert((int64_t)as >= 0);
+
+    /* 2) select: writable now, not readable until data arrives */
+    struct { uint32_t n, pad; uint64_t s[64]; } rd = { 1, 0, { cs } }, wr = { 1, 0, { cs } };
+    int32_t tv[2] = { 0, 20000 };
+    assert(WSK("select", 0, P(&rd), P(&wr), 0, P(tv)) == 1 && rd.n == 0 && wr.n == 1 && wr.s[0] == cs);
+    int err = -1; sl = 4;
+    assert(WSK("getsockopt", cs, 0xFFFF, 0x1007, P(&err), P(&sl)) == 0 && err == 0);
+
+    /* 3) WSAEventSelect + wait + enum, and the pending->ready edge */
+    uint64_t ev = WSK("WSACreateEvent", 0);
+    assert(ev != 0 && WSK("WSAEventSelect", cs, ev, 0x21) == 0);
+    assert(WSK("WSAWaitForMultipleEvents", 1, P(&ev), 0, 10) == 258);
+    struct { uint32_t len, pad; uint64_t buf; } wb[2] = { { 3, 0, P("abc") }, { 4, 0, P("defg") } };
+    uint32_t cnt = 0, fl = 0;
+    assert(WSK("WSASend", as, P(wb), 2, P(&cnt), 0, 0, 0) == 0 && cnt == 7);
+    assert(WSK("WSAWaitForMultipleEvents", 1, P(&ev), 0, 2000) == 0);
+    int32_t ne[11];
+    assert(WSK("WSAEnumNetworkEvents", cs, ev, P(ne)) == 0 && ne[0] == 1);
+    char b1[4] = {0}, b2[8] = {0};
+    wb[0].len = 3; wb[0].buf = P(b1); wb[1].len = 7; wb[1].buf = P(b2);
+    assert(WSK("WSARecv", cs, P(wb), 2, P(&cnt), P(&fl), 0, 0) == 0 && cnt == 7);
+    assert(strcmp(b1, "abc") == 0 && strcmp(b2, "defg") == 0);
+    assert(WSK("WSARecv", cs, P(wb), 1, P(&cnt), P(&fl), 0, 0) == (uint64_t)-1LL && WSK("WSAGetLastError", 0) == 10035);
+    assert(WSK("WSAEventSelect", cs, 0, 0) == 0);
+
+    /* 4) overlapped receive that completes later */
+    uint64_t ov[4] = { 0, 0, 0, ev };
+    assert(WSK("WSAResetEvent", ev) != 0);
+    assert(WSK("WSARecv", cs, P(wb), 1, 0, P(&fl), P(ov), 0) == (uint64_t)-1LL && WSK("WSAGetLastError", 0) == 997);
+    assert(WSK("send", as, P("xyz"), 3, 0) == 3);
+    assert(WSK("WSAWaitForMultipleEvents", 1, P(&ev), 0, 3000) == 0);
+    assert(WSK("WSAGetOverlappedResult", cs, P(ov), P(&cnt), 0, P(&fl)) == 1 && cnt == 3 && memcmp(b1, "xyz", 3) == 0);
+    WSK("WSACloseEvent", ev);
+
+    /* 5) SO_RCVTIMEO is a DWORD in milliseconds; writing to a closed peer must not raise SIGPIPE */
+    uint32_t to = 30, got = 0; sl = 4;
+    assert(WSK("setsockopt", as, 0xFFFF, 0x1006, P(&to), 4) == 0);
+    assert(WSK("getsockopt", as, 0xFFFF, 0x1006, P(&got), P(&sl)) == 0 && got >= 20 && got <= 40);
+    assert(WSK("closesocket", cs) == 0);
+    for (int i = 0; i < 4; i++) { WSK("send", as, P("x"), 1, 0); usleep(2000); }
+    WSK("closesocket", as); WSK("closesocket", ls);
+
+    /* 6) UDP scatter/gather, as used by Photon */
+    uint64_t u1 = WSK("socket", 2, 2, 17), u2 = WSK("socket", 2, 2, 17);
+    uint8_t ua[16] = { 2, 0, 0, 0, 127, 0, 0, 1 }, from[128];
+    assert(WSK("bind", u1, P(ua), 16) == 0);
+    sl = 16; assert(WSK("getsockname", u1, P(ua), P(&sl)) == 0);
+    wb[0].len = 2; wb[0].buf = P("hi");
+    assert(WSK("WSASendTo", u2, P(wb), 1, P(&cnt), 0, P(ua), 16, 0, 0) == 0 && cnt == 2);
+    uint64_t pfd[2] = { u1, 0x0100 };
+    assert(WSK("WSAPoll", P(pfd), 1, 2000) == 1);
+    WSK("WSASetLastError", 10035); /* left by an earlier empty read: success clears it */
+    wb[0].len = 3; wb[0].buf = P(b1); sl = sizeof(from); fl = 0;
+    assert(WSK("WSARecvFrom", u1, P(wb), 1, P(&cnt), P(&fl), P(from), P(&sl), 0, 0) == 0);
+    assert(WSK("WSAGetLastError", 0) == 0);
+    assert(cnt == 2 && memcmp(b1, "hi", 2) == 0 && from[0] == 2 && from[1] == 0 && from[4] == 127 && sl == 16);
+    WSK("closesocket", u1); WSK("closesocket", u2);
+
+    /* 7) GetAdaptersAddresses: size query then a list that contains loopback */
+    uint32_t need = 0;
+    assert(WSK("GetAdaptersAddresses", 0, 0, 0, 0, P(&need)) == 111 && need > 448);
+    uint8_t *aa = (uint8_t *)malloc(need);
+    assert(WSK("GetAdaptersAddresses", 0, 0, 0, P(aa), P(&need)) == 0);
+    int lo = 0;
+    for (uint64_t a = P(aa); a; a = R64(a + 8)) {
+        assert(R32(a) == 448 && R64(a + 24) != 0);
+        for (uint64_t u = R64(a + 24); u; u = R64(u + 8)) {
+            const uint8_t *s4 = (const uint8_t *)(uintptr_t)R64(u + 16);
+            if (s4[0] == 2 && s4[4] == 127 && R32(a + 100) == 24 && R8(u + 56) == 8) lo = 1;
+        }
+    }
+    assert(lo);
+    free(aa);
+}
+
+static void *dup_handle_thread(void *out) {
+    static CPU64 cpu;
+    rt_init_thread_cpu(&cpu, 65536);
+    cpu.rcx = (uint64_t)-1; cpu.rdx = (uint64_t)-2; cpu.r8 = (uint64_t)-1; cpu.r9 = (uint64_t)(uintptr_t)out;
+    cpu.rsp -= 0x60;
+    void *ud = NULL;
+    RTShimFn fn = rt_find_shim("DuplicateHandle", &ud);
+    fn(&cpu, ud);
+    rt_destroy_thread_cpu(&cpu);
+    return NULL;
+}
+
+/* A locked pointer stays at the centre whatever position is asked for */
+/* ---- Schannel (SSPI) over in-memory TLS records ---- */
+typedef struct { uint32_t cb, type; uint64_t p; } TSecBuf;
+typedef struct { uint32_t ver, n; uint64_t p; } TSecDesc;
+#define TLS_REQ 0x1C11C /* what Vivox asks for: stream, allocate memory, automatic certificate validation */
+
+static uint32_t tls_step(uint64_t *cred, uint64_t *ctx, const char *host, uint32_t req, TSecBuf in[2], TSecBuf *out) {
+    TSecDesc di = { 0, 2, P(in) }, od = { 0, 1, P(out) };
+    uint32_t attr = 0;
+    *out = (TSecBuf){ 0, 2, 0 };
+    return (uint32_t)WSK("InitializeSecurityContextA", P(cred), ctx[0] ? P(ctx) : 0, P(host), req, 0, 0, in ? P(&di) : 0, 0,
+                         P(ctx), P(od.n ? &od : NULL), P(&attr), 0);
+}
+static uint64_t tls_credentials(uint64_t cred[2]) {
+    return WSK("AcquireCredentialsHandleA", 0, P("Microsoft Unified Security Protocol Provider"), 2, 0, 0, 0, 0, P(cred), 0);
+}
+static void test_schannel(void) {
+    uint64_t cred[2] = { 0, 0 }, ctx[2] = { 0, 0 };
+    TSecBuf out;
+    assert(WSK("AcquireCredentialsHandleA", 0, P("Kerberos"), 2, 0, 0, 0, 0, P(cred), 0) == 0x80090305U);
+    assert(tls_credentials(cred) == 0 && cred[0]);
+    uint64_t *tab = (uint64_t *)(uintptr_t)WSK("InitSecurityInterfaceW", 0);
+    assert(tab && tab[0] == 1 && tab[3] && tab[25] && tab[25] != tab[26] && tab[7] == tab[12]);
+    uint64_t info = 0;
+    assert(WSK("QuerySecurityPackageInfoA", P("Schannel"), P(&info)) == 0 && R32(info + 8) == 24576U);
+    assert(strcmp((const char *)(uintptr_t)R64(info + 16), "Schannel") == 0 && WSK("FreeContextBuffer", info) == 0);
+
+    /* the client speaks first, naming the server it wants */
+    assert(tls_step(cred, ctx, "voice.example.test", TLS_REQ, NULL, &out) == 0x00090312U && ctx[0]);
+    const uint8_t *h = (const uint8_t *)(uintptr_t)out.p;
+    assert(out.cb > 60 && h[0] == 22 && h[1] == 3 && h[5] == 1 && out.cb == 5U + (h[3] << 8 | h[4]));
+    assert(memmem(h, out.cb, "voice.example.test", 18) != NULL);
+    WSK("FreeContextBuffer", out.p);
+    uint32_t sz[5];
+    assert(WSK("QueryContextAttributesA", P(ctx), 4, P(sz)) == 0 && sz[0] == 5 && sz[1] >= 80 && sz[2] == 16384 && sz[3] == 4);
+    /* no data before the handshake is over */
+    uint8_t rec[] = { 22, 3, 3, 0, 9, 1, 2 };
+    TSecBuf in[4] = { { sizeof(rec), 2, P(rec) }, { 0, 0, 0 } };
+    TSecDesc d = { 0, 4, P(in) };
+    assert(WSK("EncryptMessage", P(ctx), 0, P(&d), 0) == 0x80090301U);
+    /* a partial record asks for the rest; an alert ends it */
+    assert(tls_step(cred, ctx, NULL, TLS_REQ, in, &out) == 0x80090318U && in[1].type == 4 && in[1].cb == 7);
+    uint8_t alert[] = { 21, 3, 3, 0, 2, 2, 40 };
+    in[0] = (TSecBuf){ sizeof(alert), 2, P(alert) }; in[1] = (TSecBuf){ 0, 0, 0 };
+    assert((int32_t)tls_step(cred, ctx, NULL, TLS_REQ, in, &out) < 0);
+    assert(WSK("DeleteSecurityContext", P(ctx)) == 0 && WSK("DeleteSecurityContext", P(ctx)) == 0x80090301U);
+    assert(WSK("FreeCredentialsHandle", P(cred)) == 0);
+}
+/* Optional, needs the network: ELF64_TEST_TLS="connect-host port name-to-verify expected-status(hex)". */
+static uint32_t tls_exchange(const char *host, int port, const char *name, uint32_t req, bool *trusted) {
+    char ps[16];
+    snprintf(ps, sizeof(ps), "%d", port);
+    struct addrinfo hint = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *ai = NULL;
+    assert(getaddrinfo(host, ps, &hint, &ai) == 0);
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(connect(fd, ai->ai_addr, ai->ai_addrlen) == 0);
+    freeaddrinfo(ai);
+    uint64_t cred[2] = { 0, 0 }, ctx[2] = { 0, 0 };
+    static uint8_t buf[65536];
+    size_t have = 0;
+    TSecBuf out, in[4];
+    assert(tls_credentials(cred) == 0);
+    uint32_t r = tls_step(cred, ctx, name, req, NULL, &out);
+    for (;;) {
+        if (out.cb) { assert(write(fd, (void *)(uintptr_t)out.p, out.cb) == (ssize_t)out.cb); WSK("FreeContextBuffer", out.p); }
+        if (r != 0x00090312U && r != 0x80090318U) break;
+        if (r == 0x80090318U || !have) {
+            ssize_t n = read(fd, buf + have, 700); /* small reads: records arrive in pieces */
+            assert(n > 0);
+            have += (size_t)n;
+        }
+        in[0] = (TSecBuf){ (uint32_t)have, 2, P(buf) }; in[1] = (TSecBuf){ 0, 0, 0 };
+        r = tls_step(cred, ctx, NULL, req, in, &out);
+        if (r == 0x80090318U) continue;
+        size_t left = in[1].type == 5 ? in[1].cb : 0;
+        memmove(buf, buf + have - left, left);
+        have = left;
+    }
+    if (r == 0) {
+        if (trusted) { /* manual validation: the caller judges the certificate itself */
+            uint64_t cert = 0, chain = 0;
+            uint32_t para[4] = { 16, 0, 0, 0 };
+            assert(WSK("QueryContextAttributesA", P(ctx), 0x53, P(&cert)) == 0 && cert && R32(cert + 16) > 100);
+            assert(WSK("CertGetCertificateChain", 0, cert, 0, R64(cert + 32), P(para), 0, 0, P(&chain)) == 1);
+            *trusted = R32(chain + 4) == 0;
+            WSK("CertFreeCertificateChain", chain);
+            WSK("CertFreeCertificateContext", cert);
+        }
+        uint8_t msg[5 + 512 + 128];
+        int n = snprintf((char *)msg + 5, 512, "HEAD / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", name);
+        in[0] = (TSecBuf){ 5, 7, P(msg) }; in[1] = (TSecBuf){ (uint32_t)n, 1, P(msg + 5) };
+        in[2] = (TSecBuf){ 128, 6, P(msg + 5 + n) }; in[3] = (TSecBuf){ 0, 0, 0 };
+        TSecDesc d = { 0, 4, P(in) };
+        assert(WSK("EncryptMessage", P(ctx), 0, P(&d), 0) == 0);
+        size_t tot = in[0].cb + in[1].cb + in[2].cb;
+        assert(write(fd, msg, tot) == (ssize_t)tot);
+        char text[16] = "";
+        uint32_t dr = 0x80090318U;
+        while (!text[0]) {
+            if (dr == 0x80090318U || !have) { ssize_t k = read(fd, buf + have, 700); assert(k > 0); have += (size_t)k; }
+            memset(in, 0, sizeof(in));
+            in[0] = (TSecBuf){ (uint32_t)have, 1, P(buf) };
+            dr = (uint32_t)WSK("DecryptMessage", P(ctx), P(&d), 0, 0);
+            if (dr == 0x80090318U) continue;
+            assert(dr == 0 && in[1].type == 1);
+            memcpy(text, (void *)(uintptr_t)in[1].p, in[1].cb < 12 ? in[1].cb : 12);
+            size_t left = in[3].type == 5 ? in[3].cb : 0;
+            memmove(buf, buf + have - left, left);
+            have = left;
+        }
+        assert(memcmp(text, "HTTP/1.", 7) == 0);
+        printf("[tls] %s: %s\n", name, text);
+    }
+    close(fd);
+    WSK("DeleteSecurityContext", P(ctx)); WSK("FreeCredentialsHandle", P(cred));
+    return r;
+}
+static void test_schannel_online(void) {
+    const char *spec = getenv("ELF64_TEST_TLS");
+    char host[128], name[128];
+    int port;
+    unsigned want;
+    if (!spec) return;
+    assert(sscanf(spec, "%127s %d %127s %x", host, &port, name, &want) == 4);
+    uint32_t r = tls_exchange(host, port, name, TLS_REQ, NULL);
+    printf("[tls] %s as %s: 0x%08x\n", host, name, r);
+    assert(r == want);
+    bool trusted = false;
+    if (want == 0) assert(tls_exchange(host, port, name, TLS_REQ | 0x80000, &trusted) == 0 && trusted);
+    if (want == 0x80090325U) assert(tls_exchange(host, port, name, TLS_REQ | 0x80000, &trusted) == 0 && !trusted);
+}
+
+/* winmm waves run in real time without a device: buffers come back in order, one by one. */
+static void test_wave_api(void) {
+    char old[8] = "", path[] = "/tmp/elf64_mic_XXXXXX";
+    if (getenv("ELF64_HEADLESS")) snprintf(old, sizeof(old), "%s", getenv("ELF64_HEADLESS"));
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    uint8_t wav[44 + 1600]; /* 100 ms of a ramp, 8 kHz mono 16-bit */
+    memcpy(wav, "RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data", 40);
+    W32(P(wav + 4), sizeof(wav) - 8); W32(P(wav + 40), 1600);
+    for (int i = 0; i < 800; i++) W16(P(wav + 44 + i * 2), (uint16_t)(i + 1));
+    assert(write(fd, wav, sizeof(wav)) == (ssize_t)sizeof(wav));
+    close(fd);
+    setenv("ELF64_HEADLESS", "1", 1); setenv("ELF64_MIC_FILE", path, 1);
+
+    uint8_t caps[84], fmt[18] = { 1, 0, 1, 0, 0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0 };
+    assert(WSK("waveInGetNumDevs", 0) == 1 && WSK("waveOutGetNumDevs", 0) == 1);
+    assert(WSK("waveInGetDevCapsA", 0, P(caps), 48) == 0 && strcmp((char *)caps + 8, "Microphone (Apple Silicon Audio") == 0);
+    assert(WSK("waveOutGetDevCapsA", 7, P(caps), 52) == 2);
+    uint32_t dev = 9, fl = 9;
+    assert(WSK("waveInMessage", ~0U, 0x2015, P(&dev), P(&fl)) == 0 && dev == 0 && fl == 0);
+    for (int cap = 0; cap < 2; cap++) {
+        static uint8_t data[2][800]; /* 50 ms each */
+        uint64_t h = 0, ev = WSK("WSACreateEvent", 0), hdr[2][6];
+        memset(hdr, 0, sizeof(hdr));
+        assert(WSK(cap ? "waveInOpen" : "waveOutOpen", P(&h), 0xFFFFFFFFU, P(fmt), ev, 0, 0x50000) == 0 && h);
+        for (int i = 0; i < 2; i++) {
+            hdr[i][0] = P(data[i]); hdr[i][1] = 800;
+            assert(WSK(cap ? "waveInAddBuffer" : "waveOutWrite", h, P(hdr[i]), 48) == 34); /* not prepared */
+            assert(WSK(cap ? "waveInPrepareHeader" : "waveOutPrepareHeader", h, P(hdr[i]), 48) == 0);
+            assert(WSK(cap ? "waveInAddBuffer" : "waveOutWrite", h, P(hdr[i]), 48) == 0);
+        }
+        if (cap) assert(WSK("waveInStart", h) == 0);
+        assert((R32(P(hdr[0]) + 24) & 17) == 16 && WSK(cap ? "waveInClose" : "waveOutClose", h) == 33);
+        for (int t = 0; t < 400 && !(R32(P(hdr[0]) + 24) & 1); t++) usleep(1000);
+        assert((R32(P(hdr[0]) + 24) & 17) == 1);
+        if (cap) assert(R32(P(hdr[0]) + 12) == 800 && R16(P(data[0])) == 1 && R16(P(data[0]) + 798) == 400);
+        assert(WSK("WSAWaitForMultipleEvents", 1, P(&ev), 0, 100) == 0);
+        assert(WSK(cap ? "waveInReset" : "waveOutReset", h) == 0 && (R32(P(hdr[1]) + 24) & 17) == 1);
+        assert(WSK(cap ? "waveInUnprepareHeader" : "waveOutUnprepareHeader", h, P(hdr[1]), 48) == 0);
+        assert(WSK(cap ? "waveInClose" : "waveOutClose", h) == 0);
+        WSK("WSACloseEvent", ev);
+    }
+    unlink(path);
+    unsetenv("ELF64_MIC_FILE");
+    if (old[0]) setenv("ELF64_HEADLESS", old, 1); else unsetenv("ELF64_HEADLESS");
+}
+
+static void test_locked_cursor(void) {
+    int32_t rect[4] = {400, 300, 401, 301}, pt[2] = {0, 0}, got[4] = {0};
+    call_shim("ClipCursor", (uint64_t)(uintptr_t)rect, 0, 0, 0, 0);
+    call_shim("SetCursorPos", 900, 700, 0, 0, 0);
+    call_shim("GetCursorPos", (uint64_t)(uintptr_t)pt, 0, 0, 0, 0);
+    assert(pt[0] == 400 && pt[1] == 300);
+    call_shim("GetClipCursor", (uint64_t)(uintptr_t)got, 0, 0, 0, 0);
+    assert(memcmp(got, rect, sizeof(rect)) == 0);
+    call_shim("ClipCursor", 0, 0, 0, 0, 0);
+    call_shim("SetCursorPos", 90, 70, 0, 0, 0);
+    call_shim("GetCursorPos", (uint64_t)(uintptr_t)pt, 0, 0, 0, 0);
+    assert(pt[0] == 90 && pt[1] == 70);
+}
+/* ps_5_0: gather4 r0.xyzw, v1.xyxx, t0.xzyw, s0.y; discard_nz r0.y; mov oDepth, r0.x */
+static void test_dxbc_depth_and_gather(void) {
+    static const uint32_t toks[] = {
+        0x00000050U, 0,
+        0x0300005AU, 0x00106000U, 0,
+        0x04001858U, 0x00107000U, 0, 0x5555U,
+        0x03001062U, 0x00101032U, 1,
+        0x02000065U, 0x0000C001U,
+        0x02000068U, 1,
+        0x0900006DU, 0x001000F2U, 0, 0x00101046U, 1, 0x00107D86U, 0, 0x0010601AU, 0,
+        0x0500003BU, 0x00100032U, 0, 0x00100046U, 0, /* not r0.xy, r0.xyxx */
+        0x0B00004AU, 0x001000F2U, 0, 0x00101046U, 1, 0x00107E46U, 0, 0x00106000U, 0, 0x00004001U, 0xBF800000U, /* sample_b */
+        0x0F00008BU, 0x00100032U, 0, 0x00004002U, 1, 1, 0, 0, 0x00004002U, 0, 1, 0, 0, 0x00100006U, 0, /* ibfe r0.xy, .., r0.xxxx */
+        0x0304000DU, 0x0010001AU, 0,
+        0x04000036U, 0x0000C001U, 0x0010000AU, 0,
+        0x0100003EU,
+    };
+    uint8_t blob[44 + sizeof(toks)];
+    memset(blob, 0, sizeof(blob));
+    memcpy(blob, "DXBC", 4);
+    uint32_t total = sizeof(blob), one = 1, off = 36, sz = sizeof(toks), ntok = sizeof(toks) / 4;
+    memcpy(blob + 24, &total, 4); memcpy(blob + 28, &one, 4); memcpy(blob + 32, &off, 4);
+    memcpy(blob + 36, "SHEX", 4); memcpy(blob + 40, &sz, 4);
+    memcpy(blob + 44, toks, sizeof(toks)); memcpy(blob + 48, &ntok, 4);
+    DxbcTranslated tr;
+    memset(&tr, 0, sizeof(tr));
+    assert(dxbc_to_msl(blob, sizeof(blob), &tr) == 0 && tr.msl_source);
+    assert(tr.ps_writes_depth == 12 && tr.ps_discards == 1);
+    assert(strstr(tr.msl_source, "component::y)).xzyw;"));
+    assert(strstr(tr.msl_source, "r0.xy = as_type<float2>(~as_type<uint2>((r0).xy));"));
+    assert(strstr(tr.msl_source, "bias((float4(as_type<float>(0xBF800000u))"));
+    /* both lanes read r0.x before either is written */
+    const char *bf = strstr(tr.msl_source, "_t.y = as_type<float>(extract_bits(as_type<int>((r0).x)");
+    assert(bf && strstr(bf, "r0.x = _t.x;") && !strstr(tr.msl_source, "r0.x = as_type<float>(extract_bits"));
+    assert(strstr(tr.msl_source, "[[depth(any)]]") && strstr(tr.msl_source, "_pout._depth = _odepth.x;"));
+    free(tr.msl_source);
+}
+static void test_desktop_name(void) {
+    uint32_t need = 0;
+    char name[16] = "";
+    call_shim("GetThreadDesktop", 0, 0, 0, 0, 0);
+    uint64_t desk = g_cpu.rax;
+    call_shim("GetUserObjectInformationA", desk, 2, 0, 0, (uint64_t)(uintptr_t)&need);
+    assert(g_cpu.rax == 0 && need == 8);
+    call_shim("GetUserObjectInformationA", desk, 2, (uint64_t)(uintptr_t)name, sizeof(name), (uint64_t)(uintptr_t)&need);
+    assert(g_cpu.rax == 1 && strcmp(name, "Default") == 0);
+}
+/* Processor topology: one core record per Mac core, sizes negotiated the Windows way. */
+static void test_processor_topology(void) {
+    uint8_t buf[63 * 48];
+    uint32_t len = 0, cores = (uint32_t)sysconf(_SC_NPROCESSORS_ONLN);
+    call_shim("GetLogicalProcessorInformationEx", 0, 0, (uint64_t)(uintptr_t)&len, 0, 0);
+    assert(g_cpu.rax == 0 && len == cores * 48);
+    call_shim("GetLastError", 0, 0, 0, 0, 0);
+    assert(g_cpu.rax == 122);
+    call_shim("GetLogicalProcessorInformationEx", 0, (uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)&len, 0, 0);
+    assert(g_cpu.rax == 1);
+    uint64_t mask = 0;
+    for (uint32_t at = 0; at < len; at += *(uint32_t *)(buf + at + 4)) mask |= *(uint64_t *)(buf + at + 32);
+    assert(mask == (1ULL << cores) - 1);
+    len = 0;
+    call_shim("GetLogicalProcessorInformation", 0, (uint64_t)(uintptr_t)&len, 0, 0, 0);
+    assert(g_cpu.rax == 0 && len == cores * 32);
+}
+/* WaitOnAddress: a wake reaches one thread, or all of them, and only those parked on that address. */
+static uint32_t g_woa_word[2];
+static _Atomic int g_woa_awake;
+static void *woa_waiter(void *arg) {
+    CPU64 cpu;
+    uint32_t old = 0;
+    void *ud = NULL;
+    rt_init_thread_cpu(&cpu, 65536);
+    cpu.rcx = (uint64_t)(uintptr_t)arg; cpu.rdx = (uint64_t)(uintptr_t)&old; cpu.r8 = 4; cpu.r9 = 0xFFFFFFFFU;
+    rt_find_shim("WaitOnAddress", &ud)(&cpu, ud);
+    assert(cpu.rax == 1);
+    g_woa_awake++;
+    rt_destroy_thread_cpu(&cpu);
+    return NULL;
+}
+static void test_wait_on_address(void) {
+    pthread_t th[4];
+    uint32_t zero = 0;
+    for (int i = 0; i < 4; i++) pthread_create(&th[i], NULL, woa_waiter, &g_woa_word[i == 3]);
+    usleep(100000);
+    call_shim("WakeByAddressSingle", (uint64_t)(uintptr_t)&g_woa_word[0], 0, 0, 0, 0);
+    usleep(50000);
+    assert(g_woa_awake == 1);
+    call_shim("WakeByAddressAll", (uint64_t)(uintptr_t)&g_woa_word[0], 0, 0, 0, 0);
+    usleep(50000);
+    assert(g_woa_awake == 3);
+    call_shim("WakeByAddressSingle", (uint64_t)(uintptr_t)&g_woa_word[1], 0, 0, 0, 0);
+    for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
+    call_shim("WaitOnAddress", (uint64_t)(uintptr_t)&g_woa_word[0], (uint64_t)(uintptr_t)&zero, 4, 20, 0);
+    assert(g_cpu.rax == 0); /* timeout */
+    call_shim("GetLastError", 0, 0, 0, 0, 0);
+    assert(g_cpu.rax == 1460);
+    g_woa_word[0] = 1;
+    call_shim("WaitOnAddress", (uint64_t)(uintptr_t)&g_woa_word[0], (uint64_t)(uintptr_t)&zero, 4, 0xFFFFFFFFU, 0);
+    assert(g_cpu.rax == 1); /* already changed: returns at once */
 }
 
 int main(void) {
@@ -405,6 +941,7 @@ int main(void) {
     assert(strstr(tr.msl_source, "float4 v2 [[attribute(2)]]") != NULL);
     assert(strstr(tr.msl_source, "as_type<float4>(in.v0)") != NULL);
     assert(strstr(tr.msl_source, "as_type<float4>(in.v1)") != NULL);
+    assert(strstr(tr.msl_source, "[[position, invariant]]") != NULL);
     free(tr.msl_source);
 
     /* 10b. DXBC SM5 regressions: CUSTOMDATA icb[], IADD integer-negation, RCP (129), texture_buffer + CS TGSM/SYNC (190)/_gidx (36) */
@@ -436,6 +973,44 @@ int main(void) {
     assert(strstr(tr.msl_source, "uint4(_gidx, 0u, 0u, 0u)") != NULL);
     assert(strstr(tr.msl_source, "(1.0 / (") != NULL);
     assert(strstr(tr.msl_source, "threadgroup_barrier") != NULL);
+    free(tr.msl_source);
+
+    /* 10c. DXBC SM5: 32 SRV slots, UAV tex at 32+k, TGSM g8, ld_structured swizzle,
+     * typed RWBuffer atomic without >> 2, FIRSTBIT_HI/LO zero check, SAMPLE_C_LZ _dxbc_cmp. */
+    uint32_t cs2_toks[] = {
+        0x00050050U, 0U,
+        (3U << 24) | 88U | (2U << 11), 0x00107000U, 20U, /* DCL_RESOURCE t20 2D */
+        (4U << 24) | 162U, 0x00107000U, 19U, 16U, /* DCL_RESOURCE_STRUCTURED t19, stride=16 */
+        (4U << 24) | 156U | (2U << 11), 0x0011E000U, 0U, 0x00005555U, /* DCL_UAV_TYPED u0 2D */
+        (4U << 24) | 156U | (1U << 11), 0x0011E000U, 1U, 0x00004444U, /* DCL_UAV_TYPED u1 Buffer */
+        (4U << 24) | 159U, 0x0011F000U, 8U, 64U, /* DCL_TGSM_RAW g8, 64 bytes */
+        (3U << 24) | 90U, 0x00106000U, 0U, /* DCL_SAMPLER s0 */
+        (4U << 24) | 155U, 8U, 8U, 1U, /* DCL_THREAD_GROUP 8,8,1 */
+        (5U << 24) | 135U, 0x00100012U, 0U, 0x0010000AU, 0U, /* firstbit_hi r0.x, r0.x */
+        (5U << 24) | 136U, 0x00100022U, 0U, 0x0010000AU, 0U, /* firstbit_lo r0.y, r0.x */
+        (9U << 24) | 167U, 0x00100012U, 0U, 0x0010000AU, 0U, 0x0010001AU, 0U, 0x0010703AU, 19U, /* ld_structured r0.x, r0.x, r0.y, t19.w */
+        (7U << 24) | 173U, 0x0011E000U, 1U, 0x0010000AU, 0U, 0x0010001AU, 0U, /* atomic_iadd u1, r0.x, r0.y */
+        (10U << 24) | 71U, 0x00100012U, 0U, 0x00100046U, 0U, 0x0010700AU, 20U, 0x00106000U, 0U, 0x0010002AU, 0U, /* sample_c_lz r0.x, r0.xyxx, t20.x, s0, r0.z */
+        (1U << 24) | 62U /* ret */
+    };
+    cs2_toks[1] = (uint32_t)(sizeof(cs2_toks) / 4);
+    uint8_t cs2_dxbc[320];
+    memset(cs2_dxbc, 0, sizeof(cs2_dxbc));
+    memcpy(cs2_dxbc, "DXBC", 4);
+    W32((uint64_t)(uintptr_t)cs2_dxbc + 28, 1);
+    W32((uint64_t)(uintptr_t)cs2_dxbc + 32, 36);
+    memcpy(cs2_dxbc + 36, "SHEX", 4);
+    W32((uint64_t)(uintptr_t)cs2_dxbc + 40, (uint32_t)sizeof(cs2_toks));
+    memcpy(cs2_dxbc + 44, cs2_toks, sizeof(cs2_toks));
+    assert(dxbc_to_msl(cs2_dxbc, 44 + sizeof(cs2_toks), &tr) == 0 && tr.msl_source != NULL);
+    assert(strstr(tr.msl_source, "t20 [[texture(20)]]") != NULL);
+    assert(strstr(tr.msl_source, "ut0 [[texture(32)]]") != NULL);
+    assert(strstr(tr.msl_source, "threadgroup uint g8[16u]") != NULL);
+    assert(strstr(tr.msl_source, "0xFFFFFFFFu") != NULL);
+    assert(strstr(tr.msl_source, "tb19[_bo + 3u]") != NULL);
+    assert(strstr(tr.msl_source, "{ uint _bo = as_type<uint>((r0).x);") != NULL);
+    assert(tr.uses_cmp_samp == 1 && tr.cmp_samp_slot != 0xFF);
+    assert(strstr(tr.msl_source, "_dxbc_pcf(_scmp[0], ((r0).z), t20, s0, ") != NULL);
     free(tr.msl_source);
 
     /* 11. Dynamic x86_64 thunk fallback, VEH + RtlCaptureContext, POSIX DNS, thread cleanup, CRC32C */
@@ -477,6 +1052,16 @@ int main(void) {
     uint8_t ctx_buf[1232] = {0};
     call_shim("RtlCaptureContext", (uint64_t)(uintptr_t)ctx_buf, 0, 0, 0, 0);
     assert(R32((uint64_t)(uintptr_t)ctx_buf + 0x30) == 0x0010001FU);
+
+    test_winsock();
+    test_winhttp_bcrypt();
+    {   /* Failed file calls must set GetLastError: .NET's File.Exists depends on it. */
+        uint8_t fad[36];
+        WSK("SetLastError", 0);
+        assert(WSK("GetFileAttributesExW", P(u"build\\no_such_file.txt"), 0, P(fad)) == 0 && WSK("GetLastError", 0) == 2);
+        assert((uint32_t)WSK("GetFileAttributesW", P(u"no_such_dir\\x.txt"), 0) == 0xFFFFFFFFU && WSK("GetLastError", 0) == 3);
+        assert(WSK("GetFileAttributesExW", P(u"Makefile"), 0, P(fad)) == 1 && R32(P(fad) + 32) > 0 && R64(P(fad) + 20) != 0);
+    }
 
     /* Real POSIX DNS (getaddrinfo + freeaddrinfo + gethostbyname) */
     uint64_t ai_res = 0;
@@ -693,6 +1278,14 @@ int main(void) {
         free(dt.msl_source);
     }
 
+    test_wait_on_address();
+    test_processor_topology();
+    test_desktop_name();
+    test_dxbc_depth_and_gather();
+    test_locked_cursor();
+    test_schannel();
+    test_wave_api();
+    test_schannel_online();
     /* DirectInput8 + event-driven WASAPI (SetEventHandle + IAudioClock) + XAudio2.9 multi-voice test */
     {
         #define call_vt(fn, a0, a1, a2, a3, a4) (g_cpu.rax = rt_invoke_win64(&g_cpu, (fn), (a0), (a1), (a2), (a3), (a4), 0))
@@ -749,6 +1342,84 @@ int main(void) {
         call_vt(R64(R64(clk) + 3 * 8), clk, (uint64_t)(uintptr_t)&freq, 0, 0, 0);
         assert(g_cpu.rax == 0 && freq == 48000ULL);
         call_shim("CloseHandle", hev, 0, 0, 0, 0);
+
+        /* EnumAudioEndpoints(eAll) lists the speaker and the microphone, told apart by IMMEndpoint. FMOD reopens
+         * the microphone from that list: with the speaker alone in it, recording went silent. */
+        uint8_t iid_ep[16]  = { 0x88,0x97,0xE0,0x1B, 0x94,0x68,0x89,0x40, 0x85,0x86,0x9A,0x2A,0x6C,0x26,0x5A,0xC5 };
+        uint8_t iid_cap[16] = { 0x64,0xBD,0xAD,0xC8, 0x1E,0xE7,0xA0,0x48, 0xA4,0xDE,0x18,0x5C,0x39,0x5C,0xD3,0x17 };
+        uint64_t all = 0, mic = 0;
+        uint32_t ndev = 0;
+        call_vt(R64(R64(mme) + 3 * 8), mme, 2, 1, (uint64_t)(uintptr_t)&all, 0);
+        assert(g_cpu.rax == 0 && all != 0);
+        call_vt(R64(R64(all) + 3 * 8), all, (uint64_t)(uintptr_t)&ndev, 0, 0, 0);
+        assert(ndev == 2);
+        for (uint32_t i = 0; i < 2; i++) {
+            uint64_t ep = 0;
+            uint32_t flow = 9;
+            call_vt(R64(R64(all) + 4 * 8), all, i, (uint64_t)(uintptr_t)&mic, 0, 0);
+            call_vt(R64(R64(mic) + 0 * 8), mic, (uint64_t)(uintptr_t)iid_ep, (uint64_t)(uintptr_t)&ep, 0, 0);
+            call_vt(R64(R64(ep) + 3 * 8), ep, (uint64_t)(uintptr_t)&flow, 0, 0, 0);
+            assert(flow == i);
+        }
+        /* Vivox activates IAudioClient3 directly and tags the stream as communications before opening it. */
+        uint8_t iid_ac3[16] = { 0x07,0xEE,0xD4,0x7E, 0x67,0x8E,0xD4,0x4C, 0x8C,0x1A,0x2B,0x7A,0x59,0x87,0xAD,0x42 };
+        uint64_t ac3 = 0, ac3b = 0;
+        call_vt(R64(R64(mic) + 3 * 8), mic, (uint64_t)(uintptr_t)iid_ac3, 0x17, 0, (uint64_t)(uintptr_t)&ac3);
+        assert(g_cpu.rax == 0 && ac3 != 0);
+        call_vt(R64(R64(ac3) + 0 * 8), ac3, (uint64_t)(uintptr_t)iid_ac3, (uint64_t)(uintptr_t)&ac3b, 0, 0);
+        assert(g_cpu.rax == 0 && ac3b == ac3);
+        uint32_t props[3] = { 12, 0, 3 };
+        call_vt(R64(R64(ac3) + 16 * 8), ac3, (uint64_t)(uintptr_t)props, 0, 0, 0); /* SetClientProperties */
+        assert(g_cpu.rax == 0);
+        uint64_t mix = 0;
+        uint32_t per[4] = { 0 };
+        call_vt(R64(R64(ac3) + 19 * 8), ac3, (uint64_t)(uintptr_t)&mix, (uint64_t)(uintptr_t)&per[0], 0, 0);
+        assert(g_cpu.rax == 0 && mix != 0 && per[0] == 480);
+        call_vt(R64(R64(ac3) + 20 * 8), ac3, 0, 480, mix, 0); /* InitializeSharedAudioStream */
+        assert(g_cpu.rax == 0);
+        call_shim("CoTaskMemFree", mix, 0, 0, 0, 0);
+        call_vt(R64(R64(ac3) + 0 * 8), ac3, (uint64_t)(uintptr_t)iid_ep, (uint64_t)(uintptr_t)&ac3b, 0, 0);
+        assert((uint32_t)g_cpu.rax == 0x80004002U && ac3b == 0); /* not one of its interfaces */
+        call_vt(R64(R64(ac3) + 2 * 8), ac3, 0, 0, 0, 0);
+        call_vt(R64(R64(ac3) + 2 * 8), ac3, 0, 0, 0, 0);
+        assert(g_cpu.rax == 0);
+        /* Record from a WAV file standing in for the microphone, twice: a second open must work like the first. */
+        char wav[1024];
+        snprintf(wav, sizeof(wav), "%s/x64_recomp_mic_test_%d.wav", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp", (int)getpid());
+        FILE *wf = fopen(wav, "wb");
+        assert(wf);
+        uint32_t wh[11] = { 0x46464952U, 36 + 9600, 0x45564157U, 0x20746D66U, 16, 0x00010001U, 48000, 96000, 0x00100002U, 0x61746164U, 9600 };
+        fwrite(wh, 1, sizeof(wh), wf);
+        for (int i = 0; i < 4800; i++) { int16_t v = 8192; fwrite(&v, 2, 1, wf); }
+        fclose(wf);
+        setenv("ELF64_MIC_FILE", wav, 1);
+        for (int pass = 0; pass < 2; pass++) {
+            uint64_t mc = 0, cap = 0, data = 0;
+            uint32_t frames = 0, total = 0, flags = 0;
+            call_vt(R64(R64(mic) + 3 * 8), mic, (uint64_t)(uintptr_t)iid_ac, 1, 0, (uint64_t)(uintptr_t)&mc);
+            assert(g_cpu.rax == 0 && mc != 0);
+            call_vt(R64(R64(mc) + 3 * 8), mc, 0, 0, 100000, 0); /* Initialize: float, stereo, 48 kHz */
+            call_vt(R64(R64(mc) + 14 * 8), mc, (uint64_t)(uintptr_t)iid_cap, (uint64_t)(uintptr_t)&cap, 0, 0);
+            assert(g_cpu.rax == 0 && cap != 0);
+            call_vt(R64(R64(mc) + 10 * 8), mc, 0, 0, 0, 0); /* Start */
+            usleep(100000);
+            for (;;) {
+                call_vt(R64(R64(cap) + 3 * 8), cap, (uint64_t)(uintptr_t)&data, (uint64_t)(uintptr_t)&frames, (uint64_t)(uintptr_t)&flags, 0);
+                if (g_cpu.rax != 0) break;
+                const float *pcm = (const float *)(uintptr_t)data;
+                assert(frames > 0 && pcm[0] > 0.24f && pcm[0] < 0.26f);
+                total += frames;
+                call_vt(R64(R64(cap) + 4 * 8), cap, frames, 0, 0, 0);
+                if (total >= 4800) break;
+            }
+            assert(total >= 4800); /* 100 ms, in real time */
+            call_vt(R64(R64(mc) + 11 * 8), mc, 0, 0, 0, 0);
+            call_vt(R64(R64(cap) + 2 * 8), cap, 0, 0, 0, 0);
+            call_vt(R64(R64(mc) + 2 * 8), mc, 0, 0, 0, 0);
+            assert(g_cpu.rax == 0); /* the last reference frees the client */
+        }
+        unsetenv("ELF64_MIC_FILE");
+        unlink(wav);
 
         /* XAudio2.9 alias + CreateSubmixVoice */
         uint64_t xa9 = 0, sub = 0;
@@ -1456,6 +2127,85 @@ int main(void) {
 
             call_shim("VirtualFree", jit, 0, 0x8000, 0, 0);
         }
+    }
+
+    {
+        /* Memory calls a conservative garbage collector (IL2CPP's Boehm GC) depends on. */
+        uint8_t mbi[48];
+        uint64_t m = WSK("VirtualAlloc", 0, 0x20000, 0x3000, 4);
+        assert(m && (m & 0xFFFF) == 0);
+        memset((void *)(uintptr_t)m, 0xAB, 0x20000);
+        assert(WSK("VirtualFree", m + 0x1000, 0x9000, 0x4000) == 1);
+        assert(R8(m + 0xFFF) == 0xAB && R8(m + 0x1000) == 0 && R8(m + 0x5000) == 0 && R8(m + 0x9FFF) == 0 && R8(m + 0xA000) == 0xAB);
+        assert(WSK("VirtualAlloc", m + 0x1000, 0x9000, 0x1000, 4) == m + 0x1000); /* 4 KiB, not 16 KiB */
+        assert(WSK("VirtualQuery", m + 0x3123, P(mbi), 48) == 48);
+        assert(R64(P(mbi)) == m + 0x3000 && R64(P(mbi) + 8) == m && R64(P(mbi) + 24) == 0x1D000 && R32(P(mbi) + 36) == 4);
+        assert(WSK("VirtualFree", m, 0, 0x8000) == 1);
+        CPU64 *saved_tls = g_tls_cpu, stk_cpu;
+        rt_init_thread_cpu(&stk_cpu, 65536);
+        uint64_t lo = 0, hi = 0;
+        assert(rt_find_guest_stack(stk_cpu.rsp, &lo, &hi) && lo < stk_cpu.rsp && stk_cpu.rsp < hi);
+        assert(WSK("VirtualQuery", stk_cpu.rsp, P(mbi), 48) == 48);
+        /* BaseAddress is the queried page: a collector takes page + RegionSize as the top of the stack. */
+        assert(R64(P(mbi)) == (stk_cpu.rsp & ~0xFFFULL) && R64(P(mbi) + 8) == lo);
+        assert(R64(P(mbi)) + R64(P(mbi) + 24) == hi && R32(P(mbi) + 36) == 4);
+        assert(WSK("VirtualQuery", lo + 0x4000, P(mbi), 48) == 48 && R32(P(mbi) + 36) == 4);
+        assert(WSK("VirtualQuery", lo + 0x3FFF, P(mbi), 48) == 48 && (R32(P(mbi) + 36) & 0x100)); /* guard page */
+        assert(R64(P(mbi)) == lo + 0x3000 && R64(P(mbi) + 24) == 0x1000);
+        rt_destroy_thread_cpu(&stk_cpu);
+        assert(!rt_find_guest_stack(hi - 64, &lo, &hi));
+        g_tls_cpu = saved_tls;
+    }
+    {
+        /* A duplicated thread handle must follow the thread: Boehm GC reads the stack of any thread it
+         * believes alive. */
+        uint64_t dup = 0, dup2 = 0;
+        uint32_t code = 0;
+        uint8_t ctx[1232];
+        CPU64 *tls = g_tls_cpu;
+        g_tls_cpu = &g_cpu;
+        assert(WSK("DuplicateHandle", (uint64_t)-1, (uint64_t)-2, (uint64_t)-1, P(&dup), 0, 0, 2) == 1 && dup);
+        assert(WSK("GetExitCodeThread", dup, P(&code)) == 1 && code == 259);
+        assert(WSK("DuplicateHandle", (uint64_t)-1, dup, (uint64_t)-1, P(&dup2), 0, 0, 2) == 1 && dup2 && dup2 != dup);
+        assert(WSK("CloseHandle", dup) == 1);
+        assert(WSK("GetExitCodeThread", dup2, P(&code)) == 1 && code == 259); /* still open */
+        assert(WSK("CloseHandle", dup2) == 1);
+        g_tls_cpu = tls;
+        pthread_t th;
+        assert(pthread_create(&th, NULL, dup_handle_thread, &dup) == 0 && pthread_join(th, NULL) == 0);
+        assert(dup && WSK("GetExitCodeThread", dup, P(&code)) == 1 && code == 0);
+        assert(WSK("GetThreadContext", dup, P(ctx)) == 0);
+        assert(WSK("CloseHandle", dup) == 1);
+    }
+    assert(WSK("GetModuleHandleA", P("mono-2.0-bdwgc.dll")) == 0 && WSK("GetModuleHandleA", P("kernel32.dll")) != 0);
+    assert(WSK("LoadLibraryA", P("C:\\g\\mono-2.0-bdwgc.dll")) != 0 && WSK("GetModuleHandleA", P("mono-2.0-bdwgc.dll")) != 0);
+
+    if (access("build/libmock_steam_api.dylib", R_OK) == 0) {
+        /* Live Steam: flat methods reach Valve's library, callbacks go from pack(4) to pack(8). */
+        unsetenv("ELF64_STEAM_OFFLINE");
+        setenv("ELF64_STEAM_DYLIB", "build/libmock_steam_api.dylib", 1);
+        assert(WSK("SteamAPI_Init", 0) == 1);
+        uint64_t dlc = WSK("GetProcAddress", 0, P("SteamAPI_ISteamApps_BIsDlcInstalled"));
+        uint64_t stat = WSK("GetProcAddress", 0, P("SteamAPI_ISteamUserStats_SetStatFloat"));
+        assert(dlc && stat);
+        assert(rt_invoke_win64(&g_cpu, dlc, 0x4242424242ULL, 5, 0, 0, 0, 0) == 1);
+        assert(rt_invoke_win64(&g_cpu, dlc, 0x4242424242ULL, 6, 0, 0, 0, 0) == 0); /* Steam says no */
+        g_cpu.xmm[2].f[0] = 2.5f;
+        assert(rt_invoke_win64(&g_cpu, stat, 0x4242424242ULL, P("km"), 0, 0, 0, 0) == 1);
+        void *mh = dlopen("build/libmock_steam_api.dylib", RTLD_NOW);
+        assert(((float (*)(void))dlsym(mh, "mock_stat"))() == 2.5f);
+        uint8_t msg[24], failed = 9, res[16];
+        assert(WSK("SteamAPI_ManualDispatch_GetNextCallback", 1, P(msg)) == 1 && R32(P(msg) + 4) == 513 && R32(P(msg) + 16) == 16);
+        assert(R32(R64(P(msg) + 8)) == 1 && R64(R64(P(msg) + 8) + 8) == 0x0186000012345678ULL);
+        assert(WSK("SteamAPI_ManualDispatch_GetNextCallback", 1, P(msg)) == 1 && R32(P(msg) + 4) == 703);
+        /* What managed Steam wrappers call instead of Valve's function: LobbyCreated_t in the Windows layout. */
+        struct { int32_t result; uint64_t lobby; } created = { 0, 0 };
+        bool io_failed = true;
+        assert(rt_steam_host_call_result((void *)0x4242424242, 77, &created, sizeof(created), 513, &io_failed));
+        assert(!io_failed && created.result == 1 && created.lobby == 0x0186000012345678ULL);
+        assert(R32(R64(P(msg) + 8) + 12) == 16);
+        assert(WSK("SteamAPI_ManualDispatch_GetAPICallResult", 1, 77, P(res), 16, 513, P(&failed)) == 1 && failed == 0);
+        assert(R64(P(res) + 8) == 0x0186000012345678ULL);
     }
 
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat+eos=ok)\n");

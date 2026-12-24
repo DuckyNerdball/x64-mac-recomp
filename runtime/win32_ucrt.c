@@ -1024,7 +1024,10 @@ static void w_CompareStringA(CPU64 *c, void *ud) {
 }
 static void w_GetClipCursor(CPU64 *c, void *ud) {
     (void)ud;
-    if (c->rcx) { W32(c->rcx + 0, 0); W32(c->rcx + 4, 0); W32(c->rcx + 8, 1920); W32(c->rcx + 12, 1080); }
+    extern void win32_get_clip_rect(int out[4]);
+    int r[4];
+    win32_get_clip_rect(r);
+    for (int i = 0; c->rcx && i < 4; i++) W32(c->rcx + (uint64_t)i * 4, (uint32_t)r[i]);
     c->rax = 1;
 }
 static void w_GetDeviceGammaRamp(CPU64 *c, void *ud) {
@@ -1507,7 +1510,6 @@ void rt_register_win32_ucrt(void) {
     /* General Win32 GUI / Process / Shell / Crypto / Fiber */
     REG("BringWindowToTop", w_u_ret1); REG("RedrawWindow", w_u_ret1);
     REG("SetLayeredWindowAttributes", w_u_ret1); REG("GetClassLongPtrW", w_u_ret0);
-    REG("GetProcessWindowStation", w_u_ret1); REG("GetUserObjectInformationW", w_u_ret0);
     REG("GetWindowPlacement", w_GetWindowPlacement);
     REG("LoadCursorW", w_u_ret1); REG("LoadImageW", w_u_ret1);
     REG("PtInRect", w_PtInRect);
@@ -1523,12 +1525,11 @@ void rt_register_win32_ucrt(void) {
     REG("VerQueryValueA", w_u_ret0);
     REG("CreateFiber", w_u_ret1); REG("ConvertThreadToFiber", w_u_ret1);
     REG("ConvertFiberToThread", w_u_ret1); REG("SwitchToFiber", w_u_ret0); REG("DeleteFiber", w_u_ret0);
-    REG("CertDuplicateCertificateContext", w_u_ret0); REG("CertFindCertificateInStore", w_u_ret0);
-    REG("CertFreeCertificateContext", w_u_ret1); REG("CertGetEnhancedKeyUsage", w_u_ret0);
+    REG("CertFindCertificateInStore", w_u_ret0);
+    REG("CertGetEnhancedKeyUsage", w_u_ret0);
     REG("CertGetIntendedKeyUsage", w_u_ret0); REG("CertGetNameStringA", w_u_ret0);
-    REG("CertOpenStore", w_u_ret0);
-    REG("CryptCreateHash", w_u_ret0); REG("CryptDecrypt", w_u_ret0);
-    REG("CryptDestroyHash", w_u_ret1); REG("CryptDestroyKey", w_u_ret1);
+    REG("CryptDecrypt", w_u_ret0);
+    REG("CryptDestroyKey", w_u_ret1);
     REG("CryptEnumProvidersW", w_u_ret0); REG("CryptExportKey", w_u_ret0);
     REG("CryptGetProvParam", w_u_ret0); REG("CryptGetUserKey", w_u_ret0);
     REG("CryptSetHashParam", w_u_ret0); REG("CryptSignHashW", w_u_ret0);
@@ -1565,7 +1566,6 @@ void rt_register_win32_ucrt(void) {
     REG("GetDeviceGammaRamp", w_GetDeviceGammaRamp); REG("Rectangle", w_u_ret1);
     REG("GetFileVersionInfoA", w_u_ret0); REG("GetFileVersionInfoSizeA", w_u_ret0);
     REG("SymFromAddrW", w_u_ret0); REG("SymGetModuleInfoW64", w_u_ret0);
-    REG("CryptHashData", w_u_ret1);
 
     /* Heavy-game UCRT math / wide / locale / env / stdio / fs / time */
     REG("acosh", w_m_acosh); REG("acoshf", w_m_acoshf);

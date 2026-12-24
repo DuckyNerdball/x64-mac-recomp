@@ -537,6 +537,39 @@ class TestLift64(unittest.TestCase):
             ] + [lift64.Insn(0x800b + i, 1, "nop", "", "nop", []) for i in range(10)]
             self.assertTrue(lift64._is_msvc_setjmp(lift64.LiftedFunc(0x8000, "_setjmp", sj)))
 
+    def test_unity_class_userdata_reads_follow_the_api_name(self):
+        import struct
+        base = 0x7001000000
+        fn_ptr, off, name = 0x300, 0x308, 0x200
+        img = bytearray(0x400)
+
+        def put(pos, code, tgt):
+            img[pos:pos + len(code)] = code
+            pos += len(code)
+            img[pos:pos + 4] = struct.pack("<i", tgt - (pos + 4))
+            return pos + 4
+
+        img[name:name + 31] = b"mono_class_get_userdata_offset\0"
+        put(put(0x10, b"\x48\x8d\x15", name), b"\x48\x89\x05", fn_ptr)       # lea rdx, name; mov [fn], rax
+        put(put(0x40, b"\xff\x15", fn_ptr), b"\x89\x05", off)                # call [fn]; mov [off], eax
+        p = put(0x80, b"\x48\x63\x0d", off)                                  # Unity 2022: rcx + rax
+        img[p:p + 4] = b"\x48\x8b\x14\x01"
+        q = put(0xC0, b"\x48\x63\x05", off)                                  # Unity 6: other registers, gap
+        img[q:q + 11] = b"\x45\x0f\xb6\xd9\x4c\x8b\xd2" + b"\x4e\x8b\x0c\x00"
+        ov = lift64._unity_class_userdata_overrides(bytes(img), base)
+        self.assertEqual(ov, {
+            base + p: "SET64(c->rdx, rt_mono_class_get_userdata(c->rax));",
+            base + q + 7: "SET64(c->r9, rt_mono_class_get_userdata(c->r8));",
+        })
+        self.assertEqual(lift64._unity_class_userdata_overrides(bytes(0x400), base), {})
+
+    def test_lea_rip_targets_are_function_candidates(self):
+        self.assertEqual(lift64._lea_rip_targets([
+            lift64.Insn(0x1000, 7, "", "", "lea", ["rax", "[rip + 0x10]"]),
+            lift64.Insn(0x1007, 7, "", "", "lea", ["rcx", "[rip - 0x7]"]),
+            lift64.Insn(0x100E, 4, "", "", "lea", ["rcx", "[rax + 0x10]"]),
+        ]), {0x1017, 0x1007})
+
     def test_unity_serialized_list_size_uses_host_offset(self):
         base = 0x7000100000
         read = bytes.fromhex("48 8b 45 bf 8b 48 18 89 4d 8f 48 8d 55 97 33 c9 ff 15")
@@ -632,6 +665,53 @@ class TestLift64(unittest.TestCase):
             self.assertEqual(r.returncode, 0, f"clang failed:\n{r.stderr}")
             r2 = subprocess.run([bin_path], capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, f"audit_check failed:\n{r2.stderr}")
+
+    def test_pic_jump_table_excluded_from_missing_roots(self):
+        if not x86dec.available():
+            self.skipTest("libcapstone not installed")
+        base = 0x7000001000
+        code = bytearray([
+            # 0x1000: lea rdx, [rip + 0x19] -> 0x1020 (PIC jump table, swallowed at 0x101e)
+            0x48, 0x8D, 0x15, 0x19, 0x00, 0x00, 0x00,
+            # 0x1007: movsxd rax, dword ptr [rdx + rcx*4]
+            0x48, 0x63, 0x04, 0x8A,
+            # 0x100b: add rax, rdx; jmp rax
+            0x48, 0x01, 0xD0, 0xFF, 0xE0,
+            # 0x1010: lea rdi, [rip + 0x19] -> 0x1030 (plain code pointer, swallowed at 0x102f)
+            0x48, 0x8D, 0x3D, 0x19, 0x00, 0x00, 0x00,
+            # 0x1017: ret
+            0xC3,
+        ])
+        code += b"\x90" * (0x1E - len(code))
+        code += b"\xB8\x00\x00\x00\x00\xC3"  # 0x101e..0x1023 swallows 0x1020
+        code += b"\x90" * (0x2F - len(code))
+        code += b"\xB8\x00\x00\x00\x00\xC3"  # 0x102f..0x1034 swallows 0x1030
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "pic.bin")
+            with open(img, "wb") as f:
+                f.write(code)
+            funcs = lift64.disassemble_module(
+                img, base, [base], is_pe=True,
+                image_path=img, map_addr=base,
+                exec_ranges=[[base, base + len(code)]],
+            )
+            addrs = {fn.addr for fn in funcs}
+            self.assertNotIn(base + 0x20, addrs)
+            self.assertIn(base + 0x30, addrs)
+
+
+class TestSetjmpScan(unittest.TestCase):
+    def test_setjmp_is_known_to_every_chunk(self):
+        """A call to _setjmp from another chunk is emitted as a host sigsetjmp site."""
+        import lift64
+        base = 0x7000001000
+        img = bytearray(b"\xcc" * 0x3000)
+        setjmp, thunk, caller = base + 0x2800, base + 0x1000, base + 0x100
+        img[0x2800:0x280B] = lift64._MSVC_SETJMP_SIG
+        img[0x1000:0x1005] = b"\xe9" + (setjmp - thunk - 5).to_bytes(4, "little", signed=True)
+        found = lift64._scan_msvc_setjmps(bytes(img), base, [(base, base + 0x3000)], [caller, thunk, setjmp])
+        self.assertEqual(found, {setjmp, thunk})
+        self.assertEqual(lift64._scan_msvc_setjmps(bytes(img), base, [(base, base + 0x2000)], [caller, thunk]), set())
 
 
 class TestGenVulkan64(unittest.TestCase):

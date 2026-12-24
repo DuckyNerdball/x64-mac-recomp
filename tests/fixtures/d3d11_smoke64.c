@@ -99,17 +99,18 @@ static uint32_t build_sig_chunk(uint8_t *dst, const char *fourcc,
     return 8u + pos;
 }
 
-static void build_dxbc_shader(DxbcBlob *out, int is_pixel) {
+/* layer: the vertex shader sends the triangle to slice 2 (SV_RenderTargetArrayIndex), the pixel shader paints it white. */
+static void build_dxbc_shader(DxbcBlob *out, int is_pixel, int layer) {
     memset(out, 0, sizeof(*out));
     uint8_t *b = out->buf;
     uint32_t c0_off = 32 + 3 * 4; /* header + 3 chunk offsets */
     uint32_t c0_sz = is_pixel
-        ? build_sig_chunk(b + c0_off, "ISGN", "SV_POSITION", 1, 0, "COLOR", 0, 1)
+        ? build_sig_chunk(b + c0_off, "ISGN", "SV_POSITION", 1, 0, layer ? NULL : "COLOR", 0, 1)
         : build_sig_chunk(b + c0_off, "ISGN", "POSITION", 0, 0, "COLOR", 0, 1);
     uint32_t c1_off = c0_off + c0_sz;
     uint32_t c1_sz = is_pixel
         ? build_sig_chunk(b + c1_off, "OSGN", "SV_TARGET", 0, 0, NULL, 0, 0)
-        : build_sig_chunk(b + c1_off, "OSGN", "SV_POSITION", 1, 0, "COLOR", 0, 1);
+        : build_sig_chunk(b + c1_off, "OSGN", "SV_POSITION", 1, 0, layer ? "SV_RenderTargetArrayIndex" : "COLOR", layer ? 4 : 0, 1);
     uint32_t c2_off = c1_off + c1_sz;
 
     /* SM4.0 tokens:
@@ -118,13 +119,19 @@ static void build_dxbc_shader(DxbcBlob *out, int is_pixel) {
      *   MOV opcode:  54 | (5 << 24) = 0x05000036
      *   RET opcode:  62 | (1 << 24) = 0x0100003E
      */
-    uint32_t toks[16];
+    uint32_t toks[20];
     uint32_t nt = 0;
     toks[nt++] = is_pixel ? 0x00000040u : 0x00010040u; /* ps_4_0 / vs_4_0 */
     uint32_t len_idx = nt++;
     if (!is_pixel) {
         /* mov o0.xyzw, v0.xyzw */
         toks[nt++] = 0x05000036u; toks[nt++] = 0x001020F2u; toks[nt++] = 0; toks[nt++] = 0x00101E46u; toks[nt++] = 0;
+    }
+    if (layer) {
+        /* mov o1.xyzw, l(2, 2, 2, 2) or mov o0.xyzw, l(1.0, 1.0, 1.0, 1.0) */
+        toks[nt++] = 0x08000036u; toks[nt++] = 0x001020F2u; toks[nt++] = is_pixel ? 0 : 1; toks[nt++] = 0x00004E46u;
+        for (int i = 0; i < 4; i++) toks[nt++] = is_pixel ? 0x3F800000u : 2u;
+    } else if (!is_pixel) {
         /* mov o1.xyzw, v1.xyzw */
         toks[nt++] = 0x05000036u; toks[nt++] = 0x001020F2u; toks[nt++] = 1; toks[nt++] = 0x00101E46u; toks[nt++] = 1;
     } else {
@@ -196,8 +203,8 @@ int main(void) {
 
     /* 4. Compile DXBC SM4.0 VS & PS -> Metal shaders */
     DxbcBlob vs_bc, ps_bc;
-    build_dxbc_shader(&vs_bc, 0);
-    build_dxbc_shader(&ps_bc, 1);
+    build_dxbc_shader(&vs_bc, 0, 0);
+    build_dxbc_shader(&ps_bc, 1, 0);
     ComObj *vs = NULL, *ps = NULL, *il = NULL, *vb = NULL;
     typedef HRESULT (*FnCreateShader)(void *, const void *, size_t, void *, void **);
     typedef HRESULT (*FnCreateIL)(void *, const D3D11_INPUT_ELEMENT_DESC *, uint32_t, const void *, size_t, void **);
@@ -322,6 +329,82 @@ int main(void) {
         ((FnRelease)srv->vtbl[2])(srv);
     }
     ((FnRelease)source->vtbl[2])(source);
+
+    /* Region copies address depth slices of volumes and slices of arrays. */
+    {
+        typedef void (*FnCopyRegion)(void *, void *, uint32_t, uint32_t, uint32_t, uint32_t, void *, uint32_t, const uint32_t *);
+        uint8_t texels[4][16];
+        for (int z = 0; z < 4; z++) for (int i = 0; i < 16; i++) texels[z][i] = (uint8_t)(z * 16 + i + 1);
+        D3D11_SUBRESOURCE_DATA vinit[4];
+        memset(vinit, 0, sizeof(vinit));
+        for (int i = 0; i < 4; i++) { vinit[i].pSysMem = texels[i]; vinit[i].SysMemPitch = 4; vinit[i].SysMemSlicePitch = 16; }
+        uint32_t vd[9] = {4, 4, 4, 1, 61 /* R8_UNORM */, 0, 8, 0, 0}; /* D3D11_TEXTURE3D_DESC */
+        ComObj *vsrc = NULL, *vdst = NULL, *arr = NULL;
+        if (((FnCreateTex2D)dev->vtbl[6])(dev, (const D3D11_TEXTURE2D_DESC *)vd, vinit, (void **)&vsrc) != 0) ExitProcess(17);
+        vd[5] = 3; vd[6] = 0; vd[7] = 0x20000; /* staging, CPU read */
+        if (((FnCreateTex2D)dev->vtbl[6])(dev, (const D3D11_TEXTURE2D_DESC *)vd, NULL, (void **)&vdst) != 0) ExitProcess(17);
+        const uint32_t box[6] = {1, 0, 1, 3, 2, 3}; /* x 1..3, y 0..2, z 1..3 */
+        ((FnCopyRegion)ctx->vtbl[46])(ctx, vdst, 0, 0, 1, 2, vsrc, 0, box);
+        if (((FnMap)ctx->vtbl[14])(ctx, vdst, 0, 1, 0, &mapped) != 0) ExitProcess(18);
+        const uint8_t *v = (const uint8_t *)mapped.pData;
+        const uint8_t *z2 = v + 2 * mapped.DepthPitch + mapped.RowPitch, *z3 = v + 3 * mapped.DepthPitch + 2 * mapped.RowPitch;
+        if (z2[0] != 18 || z2[1] != 19 || z2[2] != 0 || z3[0] != 38 || z3[1] != 39 || v[mapped.RowPitch] != 0) {
+            printf("FAIL: volume region copy %d %d %d %d\n", z2[0], z2[1], z3[0], z3[1]);
+            ExitProcess(19);
+        }
+        ((FnUnmap)ctx->vtbl[15])(ctx, vdst, 0);
+        td.Width = 4; td.Height = 4; td.MipLevels = 1; td.ArraySize = 3; td.Format = 61; td.Usage = 3; td.BindFlags = 0;
+        if (((FnCreateTex2D)dev->vtbl[5])(dev, &td, NULL, (void **)&arr) != 0) ExitProcess(20);
+        const uint32_t slice3[6] = {0, 0, 3, 4, 4, 4};
+        ((FnCopyRegion)ctx->vtbl[46])(ctx, arr, 2, 0, 0, 0, vsrc, 0, slice3);
+        if (((FnMap)ctx->vtbl[14])(ctx, arr, 2, 1, 0, &mapped) != 0 || ((const uint8_t *)mapped.pData)[0] != 49) {
+            printf("FAIL: array slice copy\n");
+            ExitProcess(21);
+        }
+        ((FnUnmap)ctx->vtbl[15])(ctx, arr, 2);
+    }
+
+    /* An indirect draw whose vertex shader picks the depth slice of a volume target. */
+    {
+        typedef HRESULT (*FnFeature)(void *, uint32_t, void *, uint32_t);
+        typedef void (*FnDrawIndirect)(void *, void *, uint32_t);
+        uint32_t any_shader = 0;
+        if (((FnFeature)dev->vtbl[33])(dev, 15, &any_shader, 4) != 0 || !any_shader) ExitProcess(22);
+        uint32_t vd[9] = {4, 4, 4, 1, 28, 0, 0x28, 0, 0};
+        const uint32_t plane1[5] = {28, 8 /* TEXTURE3D */, 0, 1, 1};
+        const uint32_t args[5] = {99, 3, 1, 0, 0}; /* the arguments start at byte 4 */
+        ComObj *vol = NULL, *back = NULL, *all = NULL, *one = NULL, *lvs = NULL, *lps = NULL, *ab = NULL;
+        if (((FnCreateTex2D)dev->vtbl[6])(dev, (const D3D11_TEXTURE2D_DESC *)vd, NULL, (void **)&vol) != 0) ExitProcess(23);
+        vd[5] = 3; vd[6] = 0; vd[7] = 0x20000;
+        if (((FnCreateTex2D)dev->vtbl[6])(dev, (const D3D11_TEXTURE2D_DESC *)vd, NULL, (void **)&back) != 0) ExitProcess(23);
+        if (((FnCreateRTV)dev->vtbl[9])(dev, vol, NULL, (void **)&all) != 0) ExitProcess(24);
+        if (((FnCreateRTV)dev->vtbl[9])(dev, vol, (void *)plane1, (void **)&one) != 0) ExitProcess(24);
+        build_dxbc_shader(&vs_bc, 0, 1);
+        build_dxbc_shader(&ps_bc, 1, 1);
+        if (((FnCreateShader)dev->vtbl[12])(dev, vs_bc.buf, vs_bc.len, NULL, (void **)&lvs) != 0) ExitProcess(25);
+        if (((FnCreateShader)dev->vtbl[15])(dev, ps_bc.buf, ps_bc.len, NULL, (void **)&lps) != 0) ExitProcess(25);
+        bd.ByteWidth = sizeof(args); bd.BindFlags = 0; bd.MiscFlags = 0x10; /* DRAWINDIRECT_ARGS */
+        sd.pSysMem = args;
+        if (((FnCreateBuf)dev->vtbl[3])(dev, &bd, &sd, (void **)&ab) != 0) ExitProcess(26);
+        const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f}, green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+        ((FnClearRTV)ctx->vtbl[50])(ctx, all, red);
+        ((FnClearRTV)ctx->vtbl[50])(ctx, one, green);
+        rtv_arr[0] = all;
+        ((FnOMSetRT)ctx->vtbl[33])(ctx, 1, rtv_arr, NULL);
+        vp.Width = vp.Height = 4.0f;
+        ((FnRSSetVP)ctx->vtbl[44])(ctx, 1, &vp);
+        ((FnSetSh)ctx->vtbl[11])(ctx, lvs, NULL, 0);
+        ((FnSetSh)ctx->vtbl[9])(ctx, lps, NULL, 0);
+        ((FnDrawIndirect)ctx->vtbl[40])(ctx, ab, 4);
+        ((FnCopyRes)ctx->vtbl[47])(ctx, back, vol);
+        if (((FnMap)ctx->vtbl[14])(ctx, back, 0, 1, 0, &mapped) != 0) ExitProcess(27);
+        const uint32_t want[4] = {0xFF0000FFu, 0xFF00FF00u, 0xFFFFFFFFu, 0xFF0000FFu};
+        for (uint32_t z = 0; z < 4; z++) {
+            uint32_t got = *(const uint32_t *)((const uint8_t *)mapped.pData + z * mapped.DepthPitch + 2 * mapped.RowPitch + 8);
+            if (got != want[z]) { printf("FAIL: volume slice %u is %x, not %x\n", z, got, want[z]); ExitProcess(28); }
+        }
+        ((FnUnmap)ctx->vtbl[15])(ctx, back, 0);
+    }
 
     printf("D3D11_SMOKE64 PASS gpu='%s' fl=0x%x clear=(%d,%d,%d) tri=(%d,%d,%d)\n",
            gpu, fl, cr, cg, cb, tr, tg, tb);

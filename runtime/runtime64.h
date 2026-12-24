@@ -31,6 +31,7 @@ typedef struct {
     uint64_t    entry;
     uint64_t    hmodule;
 } RTDllInit;
+extern _Atomic size_t g_rt_dlls_attached; /* how many of g_rt_dll_inits have had DLL_PROCESS_ATTACH */
 
 typedef struct {
     uint64_t dst;
@@ -84,6 +85,8 @@ extern const int          g_rt_is_win64;
 void     rt_init(int argc, char **argv, char **envp);
 void     rt_init_thread_cpu(CPU64 *c, size_t stack_size);
 void     rt_destroy_thread_cpu(CPU64 *c);
+int      rt_find_guest_stack(uint64_t addr, uint64_t *lo, uint64_t *hi);
+int      rt_seh_memory_fault(CPU64 *c, uint64_t fn_va, uint64_t fault_va, int is_write);
 
 void     rt_register_shim(const char *name, RTShimFn fn, void *userdata);
 RTShimFn rt_find_shim(const char *name, void **out_userdata);

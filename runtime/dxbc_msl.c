@@ -12,21 +12,20 @@ typedef struct {
 } StrBuf;
 
 static void sb_appendf(StrBuf *sb, const char *fmt, ...) {
-    va_list ap;
+    va_list ap, again;
     va_start(ap, fmt);
-    char tmp[1024];
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_copy(again, ap);
+    int n = vsnprintf(sb->data ? sb->data + sb->len : NULL, sb->cap - sb->len, fmt, ap);
     va_end(ap);
-    if (n <= 0) return;
-    if (sb->len + (size_t)n + 1 > sb->cap) {
+    if (n > 0 && sb->len + (size_t)n + 1 > sb->cap) {
         size_t ncap = sb->cap ? sb->cap * 2 : 4096;
         while (ncap < sb->len + (size_t)n + 1) ncap *= 2;
         sb->data = (char *)realloc(sb->data, ncap);
         sb->cap = ncap;
+        vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, again);
     }
-    memcpy(sb->data + sb->len, tmp, (size_t)n);
-    sb->len += (size_t)n;
-    sb->data[sb->len] = '\0';
+    va_end(again);
+    if (n > 0) sb->len += (size_t)n;
 }
 
 static uint32_t rd32(const uint8_t *p) {
@@ -127,6 +126,27 @@ static size_t decode_operand(const uint32_t *toks, size_t pos, size_t end, DxbcO
     return pos;
 }
 
+/* SV_RenderTargetArrayIndex written by a vertex shader picks the slice that the triangle lands in. */
+static const DxbcSigElem *vs_layer_output(const DxbcTranslated *out) {
+    for (int i = 0; i < out->num_outputs; i++)
+        if (out->outputs[i].sys_val == 4 || strcasecmp(out->outputs[i].semantic, "SV_RENDERTARGETARRAYINDEX") == 0) return &out->outputs[i];
+    return NULL;
+}
+static void emit_vs_layer(StrBuf *sb, const DxbcTranslated *out) {
+    const DxbcSigElem *e = vs_layer_output(out);
+    int k = 0;
+    if (!e) return;
+    while (k < 3 && !(e->mask & (1U << k))) k++;
+    sb_appendf(sb, "    _out._layer = as_type<uint>(o%u.%c);\n", e->reg & 31U, "xyzw"[k]);
+}
+static void emit_ps_return(StrBuf *sb, int rt_count, int writes_depth) {
+    if (rt_count == 1 && !writes_depth) { sb_appendf(sb, "    return o0;\n"); return; }
+    sb_appendf(sb, "    PSOut _pout;\n");
+    for (int i = 0; i < rt_count; i++) sb_appendf(sb, "    _pout.o%d = o%d;\n", i, i);
+    if (writes_depth) sb_appendf(sb, "    _pout._depth = _odepth.x;\n");
+    sb_appendf(sb, "    return _pout;\n");
+}
+
 static void fmt_swizzle(const DxbcOp *op, char out[8]) {
     static const char ch[4] = {'x', 'y', 'z', 'w'};
     if (op->sel_mode == 1) {
@@ -153,6 +173,10 @@ static void fmt_mask(uint32_t mask, char out[8]) {
     out[n] = '\0';
 }
 
+static const char *msl_tex_type(uint8_t d) {
+    return d == 1 ? "texture_buffer" : (d == 3 ? "texture3d" : (d == 4 ? "texturecube" : (d == 5 ? "texture2d_array" : (d == 6 ? "texturecube_array" : "texture2d"))));
+}
+
 static void fmt_sem_attr(const DxbcSigElem *e, char *out, size_t cap) {
     char clean[32];
     size_t j = 0;
@@ -171,6 +195,13 @@ static void fmt_src(const DxbcOp *op, uint32_t dst_mask, char *out, size_t cap) 
     char base[192];
     if (op->reg_type == 0) {
         snprintf(base, sizeof(base), "r%u", op->idx[0]);
+    } else if (op->reg_type == 3) {
+        if (op->rel_dim[1]) {
+            snprintf(base, sizeof(base), "x%u[(uint)(as_type<int>(r%u.%c) + %u)]",
+                     op->idx[0], op->rel_reg[1], ch[op->rel_comp[1] & 3U], op->idx[1]);
+        } else {
+            snprintf(base, sizeof(base), "x%u[%u]", op->idx[0], op->idx[1]);
+        }
     } else if (op->reg_type == 1) {
         snprintf(base, sizeof(base), "v%u", op->idx[0]);
     } else if (op->reg_type == 8) {
@@ -254,11 +285,20 @@ static void fmt_src_i(const DxbcOp *op, uint32_t dst_mask, char *out, size_t cap
 }
 
 static void fmt_dst(const DxbcOp *op, char *out, size_t cap, char mask_str[8]) {
+    static const char ch[4] = {'x', 'y', 'z', 'w'};
     uint32_t m = op->mask ? op->mask : 0xF;
     fmt_mask(m, mask_str);
     if (op->reg_type == 0)      snprintf(out, cap, "r%u.%s", op->idx[0], mask_str);
     else if (op->reg_type == 2) snprintf(out, cap, "o%u.%s", op->idx[0], mask_str);
-    else                        snprintf(out, cap, "r0.%s", mask_str);
+    else if (op->reg_type == 3) {
+        if (op->rel_dim[1])
+            snprintf(out, cap, "x%u[(uint)(as_type<int>(r%u.%c) + %u)].%s",
+                     op->idx[0], op->rel_reg[1], ch[op->rel_comp[1] & 3U], op->idx[1], mask_str);
+        else
+            snprintf(out, cap, "x%u[%u].%s", op->idx[0], op->idx[1], mask_str);
+    } else if (op->reg_type == 12 || op->reg_type == 38 || op->reg_type == 39) { /* oDepth, oDepthGE, oDepthLE */
+        snprintf(out, cap, "_odepth.%s", mask_str);
+    } else                      snprintf(out, cap, "_onull.%s", mask_str); /* null and unmodelled outputs */
 }
 
 int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
@@ -310,10 +350,11 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
 
     /* Pre-scan for DCL_TEMPS, constant buffers, textures (with dim), samplers, UAVs, and threadgroup size */
     uint32_t num_temps = 4;
-    uint32_t cb_mask = 0, tex_mask = 0, samp_mask = 0, uav_mask = 0, uav_tex_mask = 0, srv_buf_mask = 0, tgsm_mask = 0;
-    uint32_t uav_stride[8] = {0}, srv_stride[8] = {0}, tgsm_words[8] = {0}, tgsm_stride[8] = {0};
-    uint8_t  tex_dim[16] = {0}, uav_dim[8] = {0}; /* 1=Buffer, 2=2D, 3=3D, 4=Cube */
-    uint8_t  tex_rtype[16] = {0}, uav_rtype[8] = {0}; /* 0=float, 1=uint, 2=int */
+    uint32_t cb_mask = 0, tex_mask = 0, samp_mask = 0, uav_mask = 0, uav_tex_mask = 0, uav_atomic_mask = 0, uav_typed_buf_mask = 0, srv_buf_mask = 0, tgsm_mask = 0, xtemp_mask = 0;
+    uint32_t uav_stride[8] = {0}, srv_stride[32] = {0}, tgsm_words[32] = {0}, tgsm_stride[32] = {0}, xtemp_cnt[16] = {0};
+    int uses_uav_ctr = 0, uses_cmp_samp = 0;
+    uint8_t  tex_dim[32] = {0}, uav_dim[8] = {0}; /* 1=Buf, 2=2D, 3=3D, 4=Cube, 5=2DArray, 6=CubeArray */
+    uint8_t  tex_rtype[32] = {0}, uav_rtype[8] = {0}; /* 0=float, 1=uint, 2=int */
     const uint32_t *icb_toks = NULL;
     uint32_t icb_vecs = 0;
     for (size_t p = 2; p < ntoks; ) {
@@ -335,6 +376,22 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         while ((tok & 0x80000000U) && cur < end) tok = toks[cur++];
         if (op == 104 && cur < end) {
             if (toks[cur] > num_temps) num_temps = toks[cur];
+        } else if (op == 105 && cur + 1 < end) { /* DCL_INDEXABLE_TEMP */
+            uint32_t xi = toks[cur], xn = toks[cur + 1];
+            if (xi < 16 && xn > 0) {
+                xtemp_mask |= (1U << xi);
+                xtemp_cnt[xi] = xn > 1024U ? 1024U : xn;
+            }
+        } else if (op == 178 || op == 179) {
+            uses_uav_ctr = 1;
+        } else if (op == 70 || op == 71 || op == 126 || op == 128) {
+            uses_cmp_samp = 1;
+        } else if (op >= 169 && op <= 189 && cur < end) { /* ATOMIC / IMM_ATOMIC_* */
+            DxbcOp tmp, u;
+            size_t ac = cur;
+            if (op >= 180) ac = decode_operand(toks, ac, end, &tmp);
+            decode_operand(toks, ac, end, &u);
+            if (u.reg_type == 30 && u.idx[0] < 8) uav_atomic_mask |= (1U << u.idx[0]);
         } else if (op == 155 && cur + 2 < end) { /* DCL_THREAD_GROUP */
             out->cs_threads[0] = toks[cur] ? toks[cur] : 1;
             out->cs_threads[1] = toks[cur + 1] ? toks[cur + 1] : 1;
@@ -345,7 +402,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             if (u.idx[0] < 8) {
                 uav_tex_mask |= (1U << u.idx[0]);
                 uint32_t dim = (tok0 >> 11) & 0x1FU;
-                uav_dim[u.idx[0]] = (dim == 1) ? 1 : ((dim == 5) ? 3 : 2);
+                uav_dim[u.idx[0]] = (dim == 1) ? 1 : ((dim == 5) ? 3 : ((dim == 8) ? 5 : 2));
                 uint32_t rtok = (nxt < end) ? (toks[nxt] & 0xFU) : 5U;
                 uav_rtype[u.idx[0]] = (rtok == 4U) ? 1 : ((rtok == 3U) ? 2 : 0);
             }
@@ -359,7 +416,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         } else if ((op == 159 || op == 160) && cur < end) { /* DCL_TGSM_RAW / STRUCTURED */
             DxbcOp g;
             size_t nxt = decode_operand(toks, cur, end, &g);
-            if (g.idx[0] < 8 && nxt < end) {
+            if (g.idx[0] < 32 && nxt < end) {
                 tgsm_mask |= (1U << g.idx[0]);
                 if (op == 160 && nxt + 1 < end) {
                     uint32_t st = toks[nxt] ? toks[nxt] : 4;
@@ -376,9 +433,11 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         } else if ((op == 161 || op == 162) && cur < end) { /* DCL_RESOURCE_RAW / STRUCTURED */
             DxbcOp s;
             size_t nxt = decode_operand(toks, cur, end, &s);
-            if (s.idx[0] < 8) {
+            if (s.idx[0] < 32) {
                 srv_buf_mask |= (1U << s.idx[0]);
                 if (op == 162 && nxt < end) srv_stride[s.idx[0]] = toks[nxt];
+            } else if (getenv("ELF64_D3D11_TRACE")) {
+                fprintf(stderr, "[dxbc] DCL_RESOURCE_%s slot t%u >= 32 (cs=%d)\n", op == 161 ? "RAW" : "STRUCT", s.idx[0], out->is_compute);
             }
         } else if (op == 89 && cur < end) {
             DxbcOp cb;
@@ -387,11 +446,13 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         } else if (op == 88 && cur < end) {
             DxbcOp tx;
             size_t nxt = decode_operand(toks, cur, end, &tx);
-            if (tx.idx[0] < 16) {
+            if (tx.idx[0] < 32) {
                 tex_mask |= (1U << tx.idx[0]);
-                /* D3D10_SB_RESOURCE_DIMENSION: 1=BUFFER, 3=TEX2D, 5=TEX3D, 6=TEXCUBE */
+                /* D3D10_SB_RESOURCE_DIMENSION: 1=BUFFER, 3=TEX2D, 5=TEX3D, 6=TEXCUBE, 8=TEX2DARRAY, 10=TEXCUBEARRAY */
                 uint32_t dim = (tok0 >> 11) & 0x1FU;
-                tex_dim[tx.idx[0]] = (dim == 1) ? 1 : ((dim == 6) ? 4 : ((dim == 5) ? 3 : 2));
+                if (getenv("ELF64_D3D11_TRACE") && dim != 1 && dim != 3 && dim != 5 && dim != 6 && dim != 8 && dim != 9 && dim != 10)
+                    fprintf(stderr, "[dxbc] tex t%u unhandled dim=%u (cs=%d px=%d)\n", tx.idx[0], dim, out->is_compute, out->is_pixel);
+                tex_dim[tx.idx[0]] = (dim == 1) ? 1 : ((dim == 6) ? 4 : ((dim == 5) ? 3 : ((dim == 8 || dim == 9) ? 5 : ((dim == 10) ? 6 : 2))));
                 uint32_t rtok = (nxt < end) ? (toks[nxt] & 0xFU) : 5U;
                 tex_rtype[tx.idx[0]] = (rtok == 4U) ? 1 : ((rtok == 3U) ? 2 : 0);
             }
@@ -402,9 +463,84 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         }
         p = end;
     }
+    /* Promote typed RWBuffer UAVs targeted by atomics so MSL emits a device uint* slot. */
+    for (uint32_t k = 0; k < 8; k++) {
+        if ((uav_atomic_mask & (1U << k)) && (uav_tex_mask & (1U << k)) && uav_dim[k] == 1 && !(uav_mask & (1U << k))) {
+            uav_mask |= (1U << k);
+            uav_typed_buf_mask |= (1U << k);
+        }
+    }
 
+    /* Allocate Metal buffer slots sequentially (VS reserves 0..7 for vertex buffers). */
+    uint8_t next_buf = (out->is_pixel || out->is_compute) ? 0 : 8;
+    out->uav_ctr_slot = 0xFF;
+    out->cmp_samp_slot = 0xFF;
+    for (uint32_t k = 0; k < 8; k++) {
+        if ((uav_mask & (1U << k)) && next_buf <= 30) {
+            out->uav_buf_reg[out->uav_buf_n] = (uint8_t)k;
+            out->uav_buf_slot[out->uav_buf_n++] = next_buf++;
+        }
+    }
+    uint32_t srv_buf_emitted = 0;
+    for (uint32_t k = 0; k < 32; k++) {
+        if (!(srv_buf_mask & (1U << k))) continue;
+        if (out->srv_buf_n < 16 && next_buf <= 30) {
+            out->srv_buf_reg[out->srv_buf_n] = (uint8_t)k;
+            out->srv_buf_slot[out->srv_buf_n++] = next_buf++;
+            srv_buf_emitted |= (1U << k);
+        } else if (getenv("ELF64_D3D11_TRACE")) {
+            fprintf(stderr, "[dxbc] buffer slots full: dropping t%u (cs=%d)\n", k, out->is_compute);
+        }
+    }
+    for (uint32_t k = 0; k < 14; k++) {
+        if ((cb_mask & (1U << k)) && next_buf <= 30) {
+            out->cb_buf_reg[out->cb_buf_n] = (uint8_t)k;
+            out->cb_buf_slot[out->cb_buf_n++] = next_buf++;
+        }
+    }
+    if (uses_uav_ctr && next_buf <= 30) out->uav_ctr_slot = next_buf++;
+    out->uses_cmp_samp = uses_cmp_samp;
+    if (uses_cmp_samp && next_buf <= 30) out->cmp_samp_slot = next_buf++;
+
+    memcpy(out->tex_dim, tex_dim, sizeof(tex_dim));
+    memcpy(out->uav_dim, uav_dim, sizeof(uav_dim));
     StrBuf sb = {0};
     sb_appendf(&sb, "#include <metal_stdlib>\nusing namespace metal;\n\n");
+    if (uses_cmp_samp) {
+        sb_appendf(&sb, "static inline float _dxbc_cmp(uint fn, float r, float s) {\n"
+                        "    switch (fn & 15u) {\n"
+                        "        case 1u: return 0.0f;\n"
+                        "        case 2u: return float(r < s);\n"
+                        "        case 3u: return float(r == s);\n"
+                        "        case 4u: return float(r <= s);\n"
+                        "        case 5u: return float(r > s);\n"
+                        "        case 6u: return float(r != s);\n"
+                        "        case 7u: return float(r >= s);\n"
+                        "        case 8u: return 1.0f;\n"
+                        "        default: return float(r <= s);\n"
+                        "    }\n"
+                        "}\n"
+                        "static inline float4 _dxbc_cmp4(uint fn, float r, float4 g) {\n"
+                        "    return float4(_dxbc_cmp(fn, r, g.x), _dxbc_cmp(fn, r, g.y), _dxbc_cmp(fn, r, g.z), _dxbc_cmp(fn, r, g.w));\n"
+                        "}\n"
+                        /* A linear comparison sampler compares the four texels first and filters the results. */
+                        "static inline float _dxbc_pcf_mix(uint fn, float r, float4 g, float2 w) {\n"
+                        "    float4 c = _dxbc_cmp4(fn, r, g);\n"
+                        "    return mix(mix(c.w, c.z, w.x), mix(c.x, c.y, w.x), w.y);\n"
+                        "}\n"
+                        "static inline float _dxbc_pcf(uint fn, float r, texture2d<float> t, sampler s, float2 uv, float2 o) {\n"
+                        "    float2 sz = float2(t.get_width(), t.get_height()), p = uv * sz + o;\n"
+                        "    if (!(fn & 256u)) return _dxbc_cmp(fn, r, t.sample(s, p / sz, level(0.0)).x);\n"
+                        "    p -= 0.5; float2 b = floor(p);\n"
+                        "    return _dxbc_pcf_mix(fn, r, t.gather(s, (b + 1.0) / sz), p - b);\n"
+                        "}\n"
+                        "static inline float _dxbc_pcf(uint fn, float r, texture2d_array<float> t, sampler s, float2 uv, uint a, float2 o) {\n"
+                        "    float2 sz = float2(t.get_width(), t.get_height()), p = uv * sz + o;\n"
+                        "    if (!(fn & 256u)) return _dxbc_cmp(fn, r, t.sample(s, p / sz, a, level(0.0)).x);\n"
+                        "    p -= 0.5; float2 b = floor(p);\n"
+                        "    return _dxbc_pcf_mix(fn, r, t.gather(s, (b + 1.0) / sz, a), p - b);\n"
+                        "}\n\n");
+    }
     if (icb_toks && icb_vecs > 0) {
         sb_appendf(&sb, "constant float4 _icb[%u] = {\n", icb_vecs);
         for (uint32_t i = 0; i < icb_vecs; i++) {
@@ -422,34 +558,36 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                         "uint3 _gid [[threadgroup_position_in_grid]], "
                         "uint3 _gtid [[thread_position_in_threadgroup]], "
                         "uint _gidx [[thread_index_in_threadgroup]]");
-        for (uint32_t k = 0; k < 8; k++) {
-            if (uav_mask & (1U << k)) sb_appendf(&sb, ", device uint *u%u [[buffer(%u)]]", k, k);
+        for (uint32_t j = 0; j < out->uav_buf_n; j++) {
+            sb_appendf(&sb, ", device uint *u%u [[buffer(%u)]]", out->uav_buf_reg[j], out->uav_buf_slot[j]);
         }
-        for (uint32_t k = 0; k < 8; k++) {
-            if (srv_buf_mask & (1U << k)) sb_appendf(&sb, ", const device uint *tb%u [[buffer(%u)]]", k, 8 + k);
+        for (uint32_t j = 0; j < out->srv_buf_n; j++) {
+            sb_appendf(&sb, ", const device uint *tb%u [[buffer(%u)]]", out->srv_buf_reg[j], out->srv_buf_slot[j]);
         }
-        for (uint32_t k = 0; k < 14; k++) {
-            if (cb_mask & (1U << k)) sb_appendf(&sb, ", constant float4 *cb%u [[buffer(%u)]]", k, 16 + k);
+        for (uint32_t j = 0; j < out->cb_buf_n; j++) {
+            sb_appendf(&sb, ", constant float4 *cb%u [[buffer(%u)]]", out->cb_buf_reg[j], out->cb_buf_slot[j]);
         }
-        for (uint32_t k = 0; k < 16; k++) {
+        for (uint32_t k = 0; k < 32; k++) {
             if (tex_mask & (1U << k)) {
-                const char *td = (tex_dim[k] == 1) ? "texture_buffer" : ((tex_dim[k] == 4) ? "texturecube" : (tex_dim[k] == 3 ? "texture3d" : "texture2d"));
+                const char *td = msl_tex_type(tex_dim[k]);
                 const char *et = (tex_rtype[k] == 1) ? "uint" : (tex_rtype[k] == 2 ? "int" : "float");
                 sb_appendf(&sb, ", %s<%s> t%u [[texture(%u)]]", td, et, k, k);
             }
         }
         for (uint32_t k = 0; k < 8; k++) {
             if (uav_tex_mask & (1U << k)) {
-                const char *td = (uav_dim[k] == 1) ? "texture_buffer" : (uav_dim[k] == 3 ? "texture3d" : "texture2d");
+                const char *td = msl_tex_type(uav_dim[k]);
                 const char *et = (uav_rtype[k] == 1) ? "uint" : (uav_rtype[k] == 2 ? "int" : "float");
-                sb_appendf(&sb, ", %s<%s, access::read_write> ut%u [[texture(%u)]]", td, et, k, 16 + k);
+                sb_appendf(&sb, ", %s<%s, access::read_write> ut%u [[texture(%u)]]", td, et, k, 32 + k);
             }
         }
         for (uint32_t k = 0; k < 16; k++) {
             if (samp_mask & (1U << k)) sb_appendf(&sb, ", sampler s%u [[sampler(%u)]]", k, k);
         }
+        if (uses_uav_ctr && out->uav_ctr_slot != 0xFF) sb_appendf(&sb, ", device uint *_uctr [[buffer(%u)]]", out->uav_ctr_slot);
+        if (uses_cmp_samp && out->cmp_samp_slot != 0xFF) sb_appendf(&sb, ", constant uint *_scmp [[buffer(%u)]]", out->cmp_samp_slot);
         sb_appendf(&sb, ") {\n");
-        for (uint32_t k = 0; k < 8; k++) {
+        for (uint32_t k = 0; k < 32; k++) {
             if (tgsm_mask & (1U << k)) sb_appendf(&sb, "    threadgroup uint g%u[%uu];\n", k, tgsm_words[k]);
         }
     } else if (!out->is_pixel) {
@@ -487,7 +625,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             if (seen_out & (1U << r)) continue;
             seen_out |= (1U << r);
             if (out->outputs[i].sys_val == 1 || strcasecmp(out->outputs[i].semantic, "SV_POSITION") == 0) {
-                sb_appendf(&sb, "    float4 o%u [[position]];\n", r);
+                sb_appendf(&sb, "    float4 o%u [[position, invariant]];\n", r);
                 has_pos = 1;
             } else if (out->outputs[i].sys_val == 2 || strncasecmp(out->outputs[i].semantic, "SV_CLIPDISTANCE", 15) == 0) {
                 if (clip_reg < 0) {
@@ -503,7 +641,9 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
             }
         }
-        if (!has_pos) sb_appendf(&sb, "    float4 _pos [[position]];\n");
+        if (!has_pos) sb_appendf(&sb, "    float4 _pos [[position, invariant]];\n");
+        out->vs_writes_layer = vs_layer_output(out) != NULL;
+        if (out->vs_writes_layer) sb_appendf(&sb, "    uint _layer [[render_target_array_index]];\n");
         sb_appendf(&sb, "};\n\n");
         if (has_iid) {
             sb_appendf(&sb, "struct VSOutL {\n");
@@ -514,7 +654,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 if (seen_out & (1U << r)) continue;
                 seen_out |= (1U << r);
                 if (out->outputs[i].sys_val == 1 || strcasecmp(out->outputs[i].semantic, "SV_POSITION") == 0) {
-                    sb_appendf(&sb, "    float4 o%u [[position]];\n", r);
+                    sb_appendf(&sb, "    float4 o%u [[position, invariant]];\n", r);
                     has_pos2 = 1;
                 } else {
                     char sattr[48];
@@ -522,7 +662,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                     sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
                 }
             }
-            if (!has_pos2) sb_appendf(&sb, "    float4 _pos [[position]];\n");
+            if (!has_pos2) sb_appendf(&sb, "    float4 _pos [[position, invariant]];\n");
             sb_appendf(&sb, "    uint _rtai [[render_target_array_index]];\n};\n\n");
         }
         vs_n_stage_in = n_stage_in;
@@ -532,34 +672,37 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             if (n_stage_in > 0) { sb_appendf(&sb, "VSIn in"); fa = 0; }
             if (has_vid) { sb_appendf(&sb, "%suint _vid", fa ? "" : ", "); fa = 0; }
             sb_appendf(&sb, "%suint _iid", fa ? "" : ", "); fa = 0;
-            for (uint32_t k = 0; k < 8; k++)
-                if (srv_buf_mask & (1U << k)) { sb_appendf(&sb, ", const device uint *tb%u", k); }
+            for (uint32_t j = 0; j < out->srv_buf_n; j++)
+                sb_appendf(&sb, ", const device uint *tb%u", out->srv_buf_reg[j]);
             for (uint32_t k = 0; k < 14; k++)
                 if (cb_mask & (1U << k)) { sb_appendf(&sb, ", constant float4 *cb%u", k); }
-            for (uint32_t k = 0; k < 16; k++) {
+            for (uint32_t k = 0; k < 32; k++) {
                 if (tex_mask & (1U << k)) {
-                    const char *td = (tex_dim[k] == 1) ? "texture_buffer" : ((tex_dim[k] == 4) ? "texturecube" : (tex_dim[k] == 3 ? "texture3d" : "texture2d"));
+                    const char *td = msl_tex_type(tex_dim[k]);
                     const char *et = (tex_rtype[k] == 1) ? "uint" : (tex_rtype[k] == 2 ? "int" : "float");
                     sb_appendf(&sb, ", %s<%s> t%u", td, et, k);
                 }
             }
             for (uint32_t k = 0; k < 16; k++)
                 if (samp_mask & (1U << k)) { sb_appendf(&sb, ", sampler s%u", k); }
+            if (uses_cmp_samp && out->cmp_samp_slot != 0xFF) sb_appendf(&sb, ", constant uint *_scmp");
             sb_appendf(&sb, ") {\n");
         } else {
             sb_appendf(&sb, "vertex VSOut vs_main(");
             int first_arg = 1;
             if (n_stage_in > 0) { sb_appendf(&sb, "VSIn in [[stage_in]]"); first_arg = 0; }
             if (has_vid) { sb_appendf(&sb, "%suint _vid [[vertex_id]]", first_arg ? "" : ", "); first_arg = 0; }
-            for (uint32_t k = 0; k < 8; k++) {
-                if (srv_buf_mask & (1U << k)) { sb_appendf(&sb, "%sconst device uint *tb%u [[buffer(%u)]]", first_arg ? "" : ", ", k, 8 + k); first_arg = 0; }
+            for (uint32_t j = 0; j < out->srv_buf_n; j++) {
+                sb_appendf(&sb, "%sconst device uint *tb%u [[buffer(%u)]]", first_arg ? "" : ", ", out->srv_buf_reg[j], out->srv_buf_slot[j]);
+                first_arg = 0;
             }
-            for (uint32_t k = 0; k < 14; k++) {
-                if (cb_mask & (1U << k)) { sb_appendf(&sb, "%sconstant float4 *cb%u [[buffer(%u)]]", first_arg ? "" : ", ", k, 16 + k); first_arg = 0; }
+            for (uint32_t j = 0; j < out->cb_buf_n; j++) {
+                sb_appendf(&sb, "%sconstant float4 *cb%u [[buffer(%u)]]", first_arg ? "" : ", ", out->cb_buf_reg[j], out->cb_buf_slot[j]);
+                first_arg = 0;
             }
-            for (uint32_t k = 0; k < 16; k++) {
+            for (uint32_t k = 0; k < 32; k++) {
                 if (tex_mask & (1U << k)) {
-                    const char *td = (tex_dim[k] == 1) ? "texture_buffer" : ((tex_dim[k] == 4) ? "texturecube" : (tex_dim[k] == 3 ? "texture3d" : "texture2d"));
+                    const char *td = msl_tex_type(tex_dim[k]);
                     const char *et = (tex_rtype[k] == 1) ? "uint" : (tex_rtype[k] == 2 ? "int" : "float");
                     sb_appendf(&sb, "%s%s<%s> t%u [[texture(%u)]]", first_arg ? "" : ", ", td, et, k, k);
                     first_arg = 0;
@@ -568,6 +711,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             for (uint32_t k = 0; k < 16; k++) {
                 if (samp_mask & (1U << k)) { sb_appendf(&sb, "%ssampler s%u [[sampler(%u)]]", first_arg ? "" : ", ", k, k); first_arg = 0; }
             }
+            if (uses_cmp_samp && out->cmp_samp_slot != 0xFF) { sb_appendf(&sb, "%sconstant uint *_scmp [[buffer(%u)]]", first_arg ? "" : ", ", out->cmp_samp_slot); first_arg = 0; }
             sb_appendf(&sb, ") {\n");
         }
         seen_in = 0;
@@ -611,7 +755,16 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             uint32_t r = out->outputs[i].reg & 31U;
             if (r < 8 && (int)(r + 1) > ps_rt_count) ps_rt_count = (int)(r + 1);
         }
-        if (ps_rt_count <= 0) ps_rt_count = 1;
+        for (size_t q = 2; q < ntoks; ) { /* dcl_output of a depth register */
+            uint32_t qop = toks[q] & 0x7FFU, qlen = (qop == 53 && q + 1 < ntoks) ? toks[q + 1] : ((toks[q] >> 24) & 0x7FU);
+            if (qlen == 0 || q + qlen > ntoks) break;
+            if (qop >= 101 && qop <= 103 && qlen >= 2) {
+                uint32_t rt = (toks[q + 1] >> 12) & 0xFFU;
+                if (rt == 12 || rt == 38 || rt == 39) out->ps_writes_depth = (int)rt;
+            }
+            q += qlen;
+        }
+        if (ps_rt_count <= 0 && !out->ps_writes_depth) ps_rt_count = 1;
         if (n_ps_in > 0) {
             seen_in = 0;
             sb_appendf(&sb, "struct PSIn {\n");
@@ -631,10 +784,13 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             }
             sb_appendf(&sb, "};\n\n");
         }
-        if (ps_rt_count > 1) {
+        if (ps_rt_count > 1 || out->ps_writes_depth) {
             sb_appendf(&sb, "struct PSOut {\n");
             for (int i = 0; i < ps_rt_count; i++)
                 sb_appendf(&sb, "    float4 o%d [[color(%d)]];\n", i, i);
+            if (out->ps_writes_depth)
+                sb_appendf(&sb, "    float _depth [[depth(%s)]];\n",
+                           out->ps_writes_depth == 38 ? "greater" : (out->ps_writes_depth == 39 ? "less" : "any"));
             sb_appendf(&sb, "};\n\nfragment PSOut fs_main(");
         } else {
             sb_appendf(&sb, "fragment float4 fs_main(");
@@ -643,23 +799,38 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         if (n_ps_in > 0) { sb_appendf(&sb, "PSIn in [[stage_in]]"); first_arg = 0; }
         if (has_ff) { sb_appendf(&sb, "%sbool _ff [[front_facing]]", first_arg ? "" : ", "); first_arg = 0; }
         if (has_rtai) { sb_appendf(&sb, "%suint _rtai [[render_target_array_index]]", first_arg ? "" : ", "); first_arg = 0; }
-        for (uint32_t k = 0; k < 8; k++) {
-            if (srv_buf_mask & (1U << k)) { sb_appendf(&sb, "%sconst device uint *tb%u [[buffer(%u)]]", first_arg ? "" : ", ", k, 8 + k); first_arg = 0; }
+        for (uint32_t j = 0; j < out->uav_buf_n; j++) {
+            sb_appendf(&sb, "%sdevice uint *u%u [[buffer(%u)]]", first_arg ? "" : ", ", out->uav_buf_reg[j], out->uav_buf_slot[j]);
+            first_arg = 0;
         }
-        for (uint32_t k = 0; k < 14; k++) {
-            if (cb_mask & (1U << k)) { sb_appendf(&sb, "%sconstant float4 *cb%u [[buffer(%u)]]", first_arg ? "" : ", ", k, 16 + k); first_arg = 0; }
+        for (uint32_t j = 0; j < out->srv_buf_n; j++) {
+            sb_appendf(&sb, "%sconst device uint *tb%u [[buffer(%u)]]", first_arg ? "" : ", ", out->srv_buf_reg[j], out->srv_buf_slot[j]);
+            first_arg = 0;
         }
-        for (uint32_t k = 0; k < 16; k++) {
+        for (uint32_t j = 0; j < out->cb_buf_n; j++) {
+            sb_appendf(&sb, "%sconstant float4 *cb%u [[buffer(%u)]]", first_arg ? "" : ", ", out->cb_buf_reg[j], out->cb_buf_slot[j]);
+            first_arg = 0;
+        }
+        for (uint32_t k = 0; k < 32; k++) {
             if (tex_mask & (1U << k)) {
-                const char *td = (tex_dim[k] == 1) ? "texture_buffer" : ((tex_dim[k] == 4) ? "texturecube" : (tex_dim[k] == 3 ? "texture3d" : "texture2d"));
+                const char *td = msl_tex_type(tex_dim[k]);
                 const char *et = (tex_rtype[k] == 1) ? "uint" : (tex_rtype[k] == 2 ? "int" : "float");
                 sb_appendf(&sb, "%s%s<%s> t%u [[texture(%u)]]", first_arg ? "" : ", ", td, et, k, k);
+                first_arg = 0;
+            }
+        }
+        for (uint32_t k = 0; k < 8; k++) {
+            if (uav_tex_mask & (1U << k)) {
+                const char *td = msl_tex_type(uav_dim[k]);
+                const char *et = (uav_rtype[k] == 1) ? "uint" : (uav_rtype[k] == 2 ? "int" : "float");
+                sb_appendf(&sb, "%s%s<%s, access::read_write> ut%u [[texture(%u)]]", first_arg ? "" : ", ", td, et, k, 32 + k);
                 first_arg = 0;
             }
         }
         for (uint32_t k = 0; k < 16; k++) {
             if (samp_mask & (1U << k)) { sb_appendf(&sb, "%ssampler s%u [[sampler(%u)]]", first_arg ? "" : ", ", k, k); first_arg = 0; }
         }
+        if (uses_cmp_samp && out->cmp_samp_slot != 0xFF) { sb_appendf(&sb, "%sconstant uint *_scmp [[buffer(%u)]]", first_arg ? "" : ", ", out->cmp_samp_slot); first_arg = 0; }
         sb_appendf(&sb, ") {\n");
         seen_in = 0;
         for (int i = 0; i < out->num_inputs; i++) {
@@ -689,9 +860,15 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         }
     }
 
+    if (out->is_pixel && out->ps_writes_depth) sb_appendf(&sb, "    float4 _odepth = float4(0.0);\n");
+    sb_appendf(&sb, "    float4 _onull = float4(0.0);\n");
     for (uint32_t t = 0; t < num_temps; t++) {
         sb_appendf(&sb, "    float4 r%u = float4(0.0);\n", t);
     }
+    for (uint32_t xi = 0; xi < 16; xi++) {
+        if (xtemp_mask & (1U << xi)) sb_appendf(&sb, "    float4 x%u[%uu] = {};\n", xi, xtemp_cnt[xi]);
+    }
+    out->uses_uav_ctr = uses_uav_ctr;
 
     /* Decode SM4/SM5 instruction stream */
     int emitted_ret = 0;
@@ -709,7 +886,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         int aoff_u = 0, aoff_v = 0, aoff_w = 0, has_aoff = 0;
         while ((tok & 0x80000000U) && cur < end) {
             tok = toks[cur++];
-            if ((tok & 0x3FU) == 2U) { /* D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS */
+            if ((tok & 0x3FU) == 1U) { /* D3D10_SB_EXTENDED_OPCODE_SAMPLE_CONTROLS */
                 int u = (int)((tok >> 9) & 0xFU);  if (u & 8) u -= 16;
                 int v = (int)((tok >> 13) & 0xFU); if (v & 8) v -= 16;
                 int w = (int)((tok >> 17) & 0xFU); if (w & 8) w -= 16;
@@ -721,13 +898,97 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             p = end;
             continue;
         } /* Declarations */
-        if (opc >= 169 && opc <= 189) {
-            if (out->is_compute) cs_skipped_op = (int)opc;
+        if (opc == 178 || opc == 179) { /* IMM_ATOMIC_ALLOC / CONSUME */
+            DxbcOp dimm, duav;
+            char ds[64], dm[8];
+            cur = decode_operand(toks, cur, end, &dimm);
+            cur = decode_operand(toks, cur, end, &duav);
+            uint32_t ridx = duav.idx[0] & 7U;
+            if (out->is_compute && uses_uav_ctr) {
+                fmt_dst(&dimm, ds, sizeof(ds), dm);
+                if (opc == 178)
+                    sb_appendf(&sb, "    { uint _ov = atomic_fetch_add_explicit((device atomic_uint *)&_uctr[%u], 1u, memory_order_relaxed); %s = as_type<float>(_ov); }\n", ridx, ds);
+                else
+                    sb_appendf(&sb, "    { uint _ov = atomic_fetch_sub_explicit((device atomic_uint *)&_uctr[%u], 1u, memory_order_relaxed) - 1u; %s = as_type<float>(_ov); }\n", ridx, ds);
+            } else if (out->is_compute) {
+                cs_skipped_op = (int)opc;
+            }
             p = end;
             continue;
         }
-        if (opc == 62) { /* RET */
-            emitted_ret = 1;
+        if ((opc >= 169 && opc <= 177) || (opc >= 180 && opc <= 189)) {
+            int is_imm = (opc >= 180);
+            int is_cmp = (opc == 172 || opc == 185);
+            DxbcOp dimm = {0}, duav, saddr, scmp = {0}, s0 = {0};
+            char ds[64], dm[8], a0[256], a1[256], a2[256];
+            if (is_imm) cur = decode_operand(toks, cur, end, &dimm);
+            cur = decode_operand(toks, cur, end, &duav);
+            cur = decode_operand(toks, cur, end, &saddr);
+            if (is_cmp) cur = decode_operand(toks, cur, end, &scmp);
+            cur = decode_operand(toks, cur, end, &s0);
+            uint32_t ridx = (duav.reg_type == 31) ? (duav.idx[0] & 31U) : (duav.idx[0] & 7U);
+            if (duav.reg_type == 30 && !(uav_mask & (1U << ridx))) {
+                if (is_imm) { fmt_dst(&dimm, ds, sizeof(ds), dm); sb_appendf(&sb, "    %s = 0.0;\n", ds); }
+                p = end;
+                continue;
+            }
+            int is_tg = (duav.reg_type == 31);
+            const char *bname = is_tg ? "g" : "u";
+            const char *aspace = is_tg ? "threadgroup" : "device";
+            uint32_t st = is_tg ? tgsm_stride[ridx] : uav_stride[ridx];
+            if (!is_tg && (uav_typed_buf_mask & (1U << ridx))) {
+                fmt_src(&saddr, 0x1, a0, sizeof(a0));
+                sb_appendf(&sb, "    { uint _bo = as_type<uint>(%s); ", a0);
+            } else if (st > 0) {
+                fmt_src(&saddr, 0x1, a0, sizeof(a0));
+                fmt_src(&saddr, 0x2, a1, sizeof(a1));
+                sb_appendf(&sb, "    { uint _bo = (as_type<uint>(%s) * %uu + as_type<uint>(%s)) >> 2; ", a0, st, a1);
+            } else {
+                fmt_src(&saddr, 0x1, a0, sizeof(a0));
+                sb_appendf(&sb, "    { uint _bo = as_type<uint>(%s) >> 2; ", a0);
+            }
+            const char *afn = "atomic_fetch_add_explicit";
+            int is_signed = 0;
+            switch (opc) {
+                case 169: case 181: afn = "atomic_fetch_and_explicit"; break;
+                case 170: case 182: afn = "atomic_fetch_or_explicit";  break;
+                case 171: case 183: afn = "atomic_fetch_xor_explicit"; break;
+                case 173: case 180: afn = "atomic_fetch_add_explicit"; break;
+                case 174: case 186: afn = "atomic_fetch_max_explicit"; is_signed = 1; break;
+                case 175: case 187: afn = "atomic_fetch_min_explicit"; is_signed = 1; break;
+                case 176: case 188: afn = "atomic_fetch_max_explicit"; break;
+                case 177: case 189: afn = "atomic_fetch_min_explicit"; break;
+                case 184:           afn = "atomic_exchange_explicit";  break;
+                default: break;
+            }
+            const char *atype = is_signed ? "atomic_int" : "atomic_uint";
+            const char *vtype = is_signed ? "int" : "uint";
+            fmt_src(&s0, 0x1, a2, sizeof(a2));
+            if (is_cmp) {
+                char cbuf[256];
+                fmt_src(&scmp, 0x1, cbuf, sizeof(cbuf));
+                sb_appendf(&sb, "uint _ce = as_type<uint>(%s); atomic_compare_exchange_weak_explicit((%s atomic_uint *)&%s%u[_bo], &_ce, as_type<uint>(%s), memory_order_relaxed, memory_order_relaxed);",
+                           cbuf, aspace, bname, ridx, a2);
+                if (is_imm) { fmt_dst(&dimm, ds, sizeof(ds), dm); sb_appendf(&sb, " %s = as_type<float>(_ce);", ds); }
+            } else {
+                sb_appendf(&sb, "%s _ov = %s((%s %s *)&%s%u[_bo], as_type<%s>(%s), memory_order_relaxed);",
+                           vtype, afn, aspace, atype, bname, ridx, vtype, a2);
+                if (is_imm) { fmt_dst(&dimm, ds, sizeof(ds), dm); sb_appendf(&sb, " %s = as_type<float>(_ov);", ds); }
+            }
+            sb_appendf(&sb, " }\n");
+            p = end;
+            continue;
+        }
+        if (opc == 62 || opc == 63) { /* RET / RETC */
+            if (opc == 63) {
+                DxbcOp cond;
+                char ac[256];
+                decode_operand(toks, cur, end, &cond);
+                fmt_src(&cond, 0x1, ac, sizeof(ac));
+                sb_appendf(&sb, "    if (as_type<uint>(%s) %s 0u) {\n", ac, ((tok0 >> 18) & 1) ? "!=" : "==");
+            } else {
+                emitted_ret = 1;
+            }
             if (out->is_compute) {
                 sb_appendf(&sb, "    return;\n");
             } else if (!out->is_pixel) {
@@ -740,15 +1001,12 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                     sb_appendf(&sb, "    _out.o%u = o%u;\n", r, r);
                 }
                 if (clip_reg >= 0) sb_appendf(&sb, "    _out._clip = o%d.x;\n", clip_reg);
+                emit_vs_layer(&sb, out);
                 sb_appendf(&sb, "    return _out;\n");
-            } else if (ps_rt_count > 1) {
-                sb_appendf(&sb, "    PSOut _pout;\n");
-                for (int i = 0; i < ps_rt_count; i++)
-                    sb_appendf(&sb, "    _pout.o%d = o%d;\n", i, i);
-                sb_appendf(&sb, "    return _pout;\n");
             } else {
-                sb_appendf(&sb, "    return o0;\n");
+                emit_ps_return(&sb, ps_rt_count, out->ps_writes_depth);
             }
+            if (opc == 63) sb_appendf(&sb, "    }\n");
             p = end;
             continue;
         }
@@ -846,23 +1104,44 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             fmt_dst(&d, ds, sizeof(ds), dm);
             fmt_src(&s0, 0x3, a0, sizeof(a0));
             static const char *const comp_names[4] = {"component::x", "component::y", "component::z", "component::w"};
-            uint32_t ci = (stex.sel_mode == 2) ? (stex.select1 & 3U) : (stex.swizzle & 3U);
-            char off_str[96];
+            /* The sampler operand names the channel to gather; the resource swizzle reorders the four texels. */
+            uint32_t ci = (opc == 126 || opc == 128) ? 0U : (ssamp.sel_mode == 2) ? (ssamp.select1 & 3U) : (ssamp.sel_mode == 1) ? (ssamp.swizzle & 3U) : 0U;
+            char gsw[8], proj[8];
+            int np = 0;
+            fmt_swizzle(&stex, gsw);
+            for (int i = 0; i < 4; i++) if (m & (1U << i)) proj[np++] = gsw[i];
+            proj[np] = '\0';
+            char off_str[300];
             if (opc == 127 || opc == 128) {
                 fmt_src(&soff, 0x3, a1, sizeof(a1));
-                snprintf(off_str, sizeof(off_str), "as_type<int2>(%s)", a1);
+                snprintf(off_str, sizeof(off_str), ", as_type<int2>(%s)", a1);
             } else {
-                snprintf(off_str, sizeof(off_str), "int2(%d, %d)", aoff_u, aoff_v);
+                snprintf(off_str, sizeof(off_str), ", int2(%d, %d)", aoff_u, aoff_v);
             }
-            if (stex.idx[0] < 16 && ssamp.idx[0] < 16 && (tex_mask & (1U << stex.idx[0])) && (samp_mask & (1U << ssamp.idx[0])) && tex_dim[stex.idx[0]] == 2) {
+            if (stex.idx[0] < 32 && ssamp.idx[0] < 16 && (tex_mask & (1U << stex.idx[0])) && (samp_mask & (1U << ssamp.idx[0])) && (tex_dim[stex.idx[0]] == 2 || (tex_dim[stex.idx[0]] >= 4 && tex_dim[stex.idx[0]] <= 6))) {
+                uint8_t gdim = tex_dim[stex.idx[0]];
+                char arr_arg[160] = "";
+                if (gdim == 4 || gdim == 6) { /* cube: direction vector, no texel offset */
+                    fmt_src(&s0, 0x7, a0, sizeof(a0));
+                    off_str[0] = '\0';
+                }
+                if (gdim == 5 || gdim == 6) {
+                    char az[128];
+                    fmt_src(&s0, gdim == 5 ? 0x4 : 0x8, az, sizeof(az));
+                    snprintf(arr_arg, sizeof(arr_arg), ", uint(max(rint(%s), 0.0))", az);
+                }
                 if (opc == 126 || opc == 128) {
                     fmt_src(&sref, 0x1, a2, sizeof(a2));
-                    sb_appendf(&sb, "    %s = (float4(float4(%s) <= t%u.gather(s%u, %s, %s, %s))).%s;\n",
-                               ds, a2, stex.idx[0], ssamp.idx[0], a0, off_str, comp_names[ci], dm);
+                    if (out->cmp_samp_slot != 0xFF)
+                        sb_appendf(&sb, "    %s = (_dxbc_cmp4(_scmp[%u], (%s), t%u.gather(s%u, %s%s%s, %s))).%s;\n",
+                                   ds, ssamp.idx[0], a2, stex.idx[0], ssamp.idx[0], a0, arr_arg, off_str, comp_names[ci], proj);
+                    else
+                        sb_appendf(&sb, "    %s = (float4(float4(%s) <= t%u.gather(s%u, %s%s%s, %s))).%s;\n",
+                                   ds, a2, stex.idx[0], ssamp.idx[0], a0, arr_arg, off_str, comp_names[ci], proj);
                 } else {
                     const char *wp = (tex_rtype[stex.idx[0]] != 0) ? "as_type<float4>(" : "(";
-                    sb_appendf(&sb, "    %s = %st%u.gather(s%u, %s, %s, %s)).%s;\n",
-                               ds, wp, stex.idx[0], ssamp.idx[0], a0, off_str, comp_names[ci], dm);
+                    sb_appendf(&sb, "    %s = %st%u.gather(s%u, %s%s%s, %s)).%s;\n",
+                               ds, wp, stex.idx[0], ssamp.idx[0], a0, arr_arg, off_str, comp_names[ci], proj);
                 }
             } else {
                 sb_appendf(&sb, "    %s = (float4(0.0)).%s;\n", ds, dm);
@@ -889,14 +1168,60 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             wrote_dst = 1;
         } else if (opc == 134 || opc == 135 || opc == 136 || opc == 141) { /* COUNTBITS/FIRSTBIT_HI/LO/BFREV */
             const char *fn = (opc == 134) ? "popcount" : (opc == 135 ? "clz" : (opc == 136 ? "ctz" : "reverse_bits"));
+            int z_neg1 = (opc == 135 || opc == 136); /* DXBC FIRSTBIT_HI/LO return 0xFFFFFFFF for 0 */
             cur = decode_operand(toks, cur, end, &d);
             cur = decode_operand(toks, cur, end, &s0);
             uint32_t m = d.mask ? d.mask : 0xF;
             int nc = mask_lane_count(m);
             fmt_dst(&d, ds, sizeof(ds), dm);
             fmt_src(&s0, m, a0, sizeof(a0));
-            if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(%s(as_type<uint>(%s)));\n", ds, fn, a0);
-            else         sb_appendf(&sb, "    %s = as_type<float%d>(%s(as_type<uint%d>(%s)));\n", ds, nc, fn, nc, a0);
+            if (z_neg1) {
+                if (nc == 1) sb_appendf(&sb, "    { uint _fb = as_type<uint>(%s); %s = as_type<float>(_fb == 0u ? 0xFFFFFFFFu : %s(_fb)); }\n", a0, ds, fn);
+                else         sb_appendf(&sb, "    { uint%d _fb = as_type<uint%d>(%s); %s = as_type<float%d>(select(%s(_fb), uint%d(0xFFFFFFFFu), _fb == 0u)); }\n", nc, nc, a0, ds, nc, fn, nc);
+            } else {
+                if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(%s(as_type<uint>(%s)));\n", ds, fn, a0);
+                else         sb_appendf(&sb, "    %s = as_type<float%d>(%s(as_type<uint%d>(%s)));\n", ds, nc, fn, nc, a0);
+            }
+        } else if (opc == 137) { /* FIRSTBIT_SHI */
+            cur = decode_operand(toks, cur, end, &d);
+            cur = decode_operand(toks, cur, end, &s0);
+            uint32_t m = d.mask ? d.mask : 0xF;
+            static const char ch4[4] = {'x', 'y', 'z', 'w'};
+            const char *dpfx = (d.reg_type == 2) ? "o" : "r";
+            sb_appendf(&sb, "    { uint4 _t;\n");
+            for (int i = 0; i < 4; i++) {
+                if (!(m & (1U << i))) continue;
+                fmt_src(&s0, 1U << i, a0, sizeof(a0));
+                sb_appendf(&sb, "    { uint _u = as_type<uint>(%s); uint _m = (as_type<int>(_u) < 0) ? ~_u : _u; _t.%c = _m == 0u ? 0xFFFFFFFFu : clz(_m); }\n",
+                           a0, ch4[i]);
+            }
+            for (int i = 0; i < 4; i++)
+                if (m & (1U << i)) sb_appendf(&sb, "    %s%u.%c = as_type<float>(_t.%c);\n", dpfx, d.idx[0], ch4[i], ch4[i]);
+            sb_appendf(&sb, "    }\n");
+        } else if (opc == 142) { /* SWAPC (dst0, dst1, cond, src1, src2) */
+            DxbcOp d1;
+            cur = decode_operand(toks, cur, end, &d);
+            cur = decode_operand(toks, cur, end, &d1);
+            cur = decode_operand(toks, cur, end, &s0);
+            cur = decode_operand(toks, cur, end, &s1);
+            cur = decode_operand(toks, cur, end, &s2);
+            uint32_t m0 = (d.reg_type != 13) ? (d.mask ? d.mask : 0xF) : 0;
+            uint32_t m1 = (d1.reg_type != 13) ? (d1.mask ? d1.mask : 0xF) : 0;
+            uint32_t mu = m0 | m1;
+            static const char ch4[4] = {'x', 'y', 'z', 'w'};
+            sb_appendf(&sb, "    {\n");
+            for (int i = 0; i < 4; i++) {
+                if (!(mu & (1U << i))) continue;
+                fmt_src(&s0, 1U << i, a0, sizeof(a0));
+                fmt_src(&s1, 1U << i, a1, sizeof(a1));
+                fmt_src(&s2, 1U << i, a2, sizeof(a2));
+                sb_appendf(&sb, "        uint _sc%d = as_type<uint>(%s); float _sa%d = %s; float _sb%d = %s;\n", i, a0, i, a1, i, a2);
+            }
+            for (int i = 0; i < 4; i++) {
+                if (m0 & (1U << i)) sb_appendf(&sb, "        %s%u.%c = _sc%d ? _sb%d : _sa%d;\n", (d.reg_type == 2) ? "o" : "r", d.idx[0], ch4[i], i, i, i);
+                if (m1 & (1U << i)) sb_appendf(&sb, "        %s%u.%c = _sc%d ? _sa%d : _sb%d;\n", (d1.reg_type == 2) ? "o" : "r", d1.idx[0], ch4[i], i, i, i);
+            }
+            sb_appendf(&sb, "    }\n");
         } else if (opc == 138 || opc == 139) { /* UBFE / IBFE (dst, width, offset, src) */
             const char *it = (opc == 138) ? "uint" : "int";
             cur = decode_operand(toks, cur, end, &d);
@@ -906,14 +1231,18 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             uint32_t m = d.mask ? d.mask : 0xF;
             static const char ch4[4] = {'x', 'y', 'z', 'w'};
             const char *dpfx = (d.reg_type == 2) ? "o" : "r";
+            sb_appendf(&sb, "    { float4 _t; /* a source may also be the destination */\n");
             for (int i = 0; i < 4; i++) {
                 if (!(m & (1U << i))) continue;
                 fmt_src(&s0, 1U << i, a0, sizeof(a0));
                 fmt_src(&s1, 1U << i, a1, sizeof(a1));
                 fmt_src(&s2, 1U << i, a2, sizeof(a2));
-                sb_appendf(&sb, "    %s%u.%c = as_type<float>(extract_bits(as_type<%s>(%s), as_type<uint>(%s) & 31u, as_type<uint>(%s) & 31u));\n",
-                           dpfx, d.idx[0], ch4[i], it, a2, a1, a0);
+                sb_appendf(&sb, "    _t.%c = as_type<float>(extract_bits(as_type<%s>(%s), as_type<uint>(%s) & 31u, as_type<uint>(%s) & 31u));\n",
+                           ch4[i], it, a2, a1, a0);
             }
+            for (int i = 0; i < 4; i++)
+                if (m & (1U << i)) sb_appendf(&sb, "    %s%u.%c = _t.%c;\n", dpfx, d.idx[0], ch4[i], ch4[i]);
+            sb_appendf(&sb, "    }\n");
         } else if (opc == 140) { /* BFI (dst, width, offset, insert, base) */
             DxbcOp s3;
             char a3[256];
@@ -925,32 +1254,43 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             uint32_t m = d.mask ? d.mask : 0xF;
             static const char ch4[4] = {'x', 'y', 'z', 'w'};
             const char *dpfx = (d.reg_type == 2) ? "o" : "r";
+            sb_appendf(&sb, "    { float4 _t;\n");
             for (int i = 0; i < 4; i++) {
                 if (!(m & (1U << i))) continue;
                 fmt_src(&s0, 1U << i, a0, sizeof(a0));
                 fmt_src(&s1, 1U << i, a1, sizeof(a1));
                 fmt_src(&s2, 1U << i, a2, sizeof(a2));
                 fmt_src(&s3, 1U << i, a3, sizeof(a3));
-                sb_appendf(&sb, "    %s%u.%c = as_type<float>(insert_bits(as_type<uint>(%s), as_type<uint>(%s), as_type<uint>(%s) & 31u, as_type<uint>(%s) & 31u));\n",
-                           dpfx, d.idx[0], ch4[i], a3, a2, a1, a0);
+                sb_appendf(&sb, "    _t.%c = as_type<float>(insert_bits(as_type<uint>(%s), as_type<uint>(%s), as_type<uint>(%s) & 31u, as_type<uint>(%s) & 31u));\n",
+                           ch4[i], a3, a2, a1, a0);
             }
+            for (int i = 0; i < 4; i++)
+                if (m & (1U << i)) sb_appendf(&sb, "    %s%u.%c = _t.%c;\n", dpfx, d.idx[0], ch4[i], ch4[i]);
+            sb_appendf(&sb, "    }\n");
         } else if (opc == 77) { /* SINCOS */
             DxbcOp dcos;
             cur = decode_operand(toks, cur, end, &d);
             cur = decode_operand(toks, cur, end, &dcos);
             cur = decode_operand(toks, cur, end, &s0);
+            fmt_src(&s0, 0xF, a1, sizeof(a1));
+            sb_appendf(&sb, "    { float4 _s = float4(%s); /* read before either result is written */\n", a1);
             if (d.reg_type != 13) { /* not NULL */
                 uint32_t m = d.mask ? d.mask : 0xF;
                 fmt_dst(&d, ds, sizeof(ds), dm);
-                fmt_src(&s0, m, a0, sizeof(a0));
-                sb_appendf(&sb, "    %s = sin(%s);\n", ds, a0);
+                char lanes[5]; int nl = 0;
+                for (int i = 0; i < 4; i++) if (m & (1U << i)) lanes[nl++] = "xyzw"[i];
+                lanes[nl] = '\0';
+                sb_appendf(&sb, "    %s = sin(_s.%s);\n", ds, lanes);
             }
             if (dcos.reg_type != 13) {
                 uint32_t m = dcos.mask ? dcos.mask : 0xF;
                 fmt_dst(&dcos, ds, sizeof(ds), dm);
-                fmt_src(&s0, m, a0, sizeof(a0));
-                sb_appendf(&sb, "    %s = cos(%s);\n", ds, a0);
+                char lanes[5]; int nl = 0;
+                for (int i = 0; i < 4; i++) if (m & (1U << i)) lanes[nl++] = "xyzw"[i];
+                lanes[nl] = '\0';
+                sb_appendf(&sb, "    %s = cos(_s.%s);\n", ds, lanes);
             }
+            sb_appendf(&sb, "    }\n");
         } else if (opc == 55) { /* MOVC */
             cur = decode_operand(toks, cur, end, &d);
             cur = decode_operand(toks, cur, end, &s0);
@@ -1010,6 +1350,11 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             cur = decode_operand(toks, cur, end, &dlo);
             cur = decode_operand(toks, cur, end, &s0);
             cur = decode_operand(toks, cur, end, &s1);
+            if (d.reg_type != 13) { /* high half: kept aside, its register may feed the low half */
+                fmt_src_i(&s0, 0xF, a0, sizeof(a0));
+                fmt_src_i(&s1, 0xF, a1, sizeof(a1));
+                sb_appendf(&sb, "    { %s4 _hi = mulhi(as_type<%s4>(float4(%s)), as_type<%s4>(float4(%s)));\n", it, it, a0, it, a1);
+            }
             if (dlo.reg_type != 13) {
                 uint32_t m = dlo.mask ? dlo.mask : 0xF;
                 int nc = mask_lane_count(m);
@@ -1018,6 +1363,12 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 fmt_src_i(&s1, m, a1, sizeof(a1));
                 if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(as_type<%s>(%s) * as_type<%s>(%s));\n", ds, it, a0, it, a1);
                 else         sb_appendf(&sb, "    %s = as_type<float%d>(as_type<%s%d>(%s) * as_type<%s%d>(%s));\n", ds, nc, it, nc, a0, it, nc, a1);
+            }
+            if (d.reg_type != 13) {
+                uint32_t m = d.mask ? d.mask : 0xF;
+                for (int i = 0; i < 4; i++)
+                    if (m & (1U << i)) sb_appendf(&sb, "    %s%u.%c = as_type<float>(_hi.%c);\n", d.reg_type == 2 ? "o" : "r", d.idx[0], "xyzw"[i], "xyzw"[i]);
+                sb_appendf(&sb, "    }\n");
             }
         } else if (opc == 35 || opc == 82) { /* IMAD / UMAD */
             const char *it = (opc == 35) ? "int" : "uint";
@@ -1061,24 +1412,28 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             cur = decode_operand(toks, cur, end, &drem);
             cur = decode_operand(toks, cur, end, &s0);
             cur = decode_operand(toks, cur, end, &s1);
+            fmt_src(&s0, 0xF, a0, sizeof(a0));
+            fmt_src(&s1, 0xF, a1, sizeof(a1));
+            sb_appendf(&sb, "    { uint4 _n = as_type<uint4>(float4(%s)), _d = as_type<uint4>(float4(%s)); /* read before either result is written */\n"
+                            "    uint4 _q = select(_n / max(_d, 1u), uint4(0xFFFFFFFFu), _d == 0u), _r = select(_n %% max(_d, 1u), uint4(0xFFFFFFFFu), _d == 0u);\n",
+                       a0, a1);
             if (d.reg_type != 13) {
                 uint32_t m = d.mask ? d.mask : 0xF;
-                int nc = mask_lane_count(m);
                 fmt_dst(&d, ds, sizeof(ds), dm);
-                fmt_src(&s0, m, a0, sizeof(a0));
-                fmt_src(&s1, m, a1, sizeof(a1));
-                if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(as_type<uint>(%s) / max(as_type<uint>(%s), 1u));\n", ds, a0, a1);
-                else         sb_appendf(&sb, "    %s = as_type<float%d>(as_type<uint%d>(%s) / max(as_type<uint%d>(%s), uint%d(1u)));\n", ds, nc, nc, a0, nc, a1, nc);
+                char lanes[5]; int nl = 0;
+                for (int i = 0; i < 4; i++) if (m & (1U << i)) lanes[nl++] = "xyzw"[i];
+                lanes[nl] = '\0';
+                sb_appendf(&sb, "    %s = as_type<float%s>(_q.%s);\n", ds, nl > 1 ? (nl == 2 ? "2" : nl == 3 ? "3" : "4") : "", lanes);
             }
             if (drem.reg_type != 13) {
                 uint32_t m = drem.mask ? drem.mask : 0xF;
-                int nc = mask_lane_count(m);
                 fmt_dst(&drem, ds, sizeof(ds), dm);
-                fmt_src(&s0, m, a0, sizeof(a0));
-                fmt_src(&s1, m, a1, sizeof(a1));
-                if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(as_type<uint>(%s) %% max(as_type<uint>(%s), 1u));\n", ds, a0, a1);
-                else         sb_appendf(&sb, "    %s = as_type<float%d>(as_type<uint%d>(%s) %% max(as_type<uint%d>(%s), uint%d(1u)));\n", ds, nc, nc, a0, nc, a1, nc);
+                char lanes[5]; int nl = 0;
+                for (int i = 0; i < 4; i++) if (m & (1U << i)) lanes[nl++] = "xyzw"[i];
+                lanes[nl] = '\0';
+                sb_appendf(&sb, "    %s = as_type<float%s>(_r.%s);\n", ds, nl > 1 ? (nl == 2 ? "2" : nl == 3 ? "3" : "4") : "", lanes);
             }
+            sb_appendf(&sb, "    }\n");
         } else if (opc == 43 || opc == 86 || opc == 27 || opc == 28) { /* ITOF / UTOF / FTOI / FTOU */
             cur = decode_operand(toks, cur, end, &d);
             cur = decode_operand(toks, cur, end, &s0);
@@ -1105,29 +1460,52 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             else if (opc == 73) { cur = decode_operand(toks, cur, end, &s1); cur = decode_operand(toks, cur, end, &s2); }
             uint32_t m = d.mask ? d.mask : 0xF;
             fmt_dst(&d, ds, sizeof(ds), dm);
-            uint32_t coord_mask = (stex.idx[0] < 16 && (tex_dim[stex.idx[0]] == 3 || tex_dim[stex.idx[0]] == 4)) ? 0x7 : 0x3;
+            uint8_t sdim = (stex.idx[0] < 32) ? tex_dim[stex.idx[0]] : 2;
+            uint32_t coord_mask = (sdim == 3 || sdim == 4 || sdim == 6) ? 0x7 : 0x3;
             fmt_src(&s0, coord_mask, a0, sizeof(a0));
+            char arr_arg[160] = "";
+            if (sdim == 5 || sdim == 6) {
+                char az[128];
+                fmt_src(&s0, (sdim == 6) ? 0x8 : 0x4, az, sizeof(az));
+                snprintf(arr_arg, sizeof(arr_arg), ", uint(max(rint(%s), 0.0))", az);
+            }
             /* Project stex swizzle onto destination write mask */
             char tsw[8], proj[8];
             fmt_swizzle(&stex, tsw);
             int np = 0;
             for (int i = 0; i < 4; i++) if (m & (1U << i)) proj[np++] = tsw[i];
             if (np == 0) strcpy(proj, tsw); else proj[np] = '\0';
-            if (stex.idx[0] < 16 && ssamp.idx[0] < 16 && (tex_mask & (1U << stex.idx[0])) && (samp_mask & (1U << ssamp.idx[0]))) {
+            if (stex.idx[0] < 32 && ssamp.idx[0] < 16 && (tex_mask & (1U << stex.idx[0])) && (samp_mask & (1U << ssamp.idx[0]))) {
                 char aoff_arg[48] = "";
-                if (has_aoff && tex_dim[stex.idx[0]] == 2) snprintf(aoff_arg, sizeof(aoff_arg), ", int2(%d, %d)", aoff_u, aoff_v);
-                else if (has_aoff && tex_dim[stex.idx[0]] == 3) snprintf(aoff_arg, sizeof(aoff_arg), ", int3(%d, %d, %d)", aoff_u, aoff_v, aoff_w);
+                if (has_aoff && (sdim == 2 || sdim == 5)) snprintf(aoff_arg, sizeof(aoff_arg), ", int2(%d, %d)", aoff_u, aoff_v);
+                else if (has_aoff && sdim == 3) snprintf(aoff_arg, sizeof(aoff_arg), ", int3(%d, %d, %d)", aoff_u, aoff_v, aoff_w);
                 if (opc == 70 || opc == 71) { /* SAMPLE_C / SAMPLE_C_LZ */
                     fmt_src(&s1, 0x1, a1, sizeof(a1));
                     const char *lvl = (opc == 71 || !out->is_pixel) ? ", level(0.0)" : "";
-                    sb_appendf(&sb, "    %s = (float4(float((%s) <= (t%u.sample(s%u, %s%s%s)).x))).%s;\n",
-                               ds, a1, stex.idx[0], ssamp.idx[0], a0, lvl, aoff_arg, proj);
+                    if (out->cmp_samp_slot != 0xFF && (sdim == 2 || sdim == 5) && tex_rtype[stex.idx[0]] == 0)
+                        sb_appendf(&sb, "    %s = (float4(_dxbc_pcf(_scmp[%u], (%s), t%u, s%u, %s%s, float2(%d, %d)))).%s;\n",
+                                   ds, ssamp.idx[0], a1, stex.idx[0], ssamp.idx[0], a0, arr_arg,
+                                   has_aoff ? aoff_u : 0, has_aoff ? aoff_v : 0, proj);
+                    else if (out->cmp_samp_slot != 0xFF)
+                        sb_appendf(&sb, "    %s = (float4(_dxbc_cmp(_scmp[%u], (%s), (t%u.sample(s%u, %s%s%s%s)).x))).%s;\n",
+                                   ds, ssamp.idx[0], a1, stex.idx[0], ssamp.idx[0], a0, arr_arg, lvl, aoff_arg, proj);
+                    else
+                        sb_appendf(&sb, "    %s = (float4(float((%s) <= (t%u.sample(s%u, %s%s%s%s)).x))).%s;\n",
+                                   ds, a1, stex.idx[0], ssamp.idx[0], a0, arr_arg, lvl, aoff_arg, proj);
                 } else if (opc == 72) {
                     fmt_src(&s1, 0x1, a1, sizeof(a1));
-                    sb_appendf(&sb, "    %s = (t%u.sample(s%u, %s, level(%s)%s)).%s;\n", ds, stex.idx[0], ssamp.idx[0], a0, a1, aoff_arg, proj);
+                    sb_appendf(&sb, "    %s = (t%u.sample(s%u, %s%s, level(%s)%s)).%s;\n", ds, stex.idx[0], ssamp.idx[0], a0, arr_arg, a1, aoff_arg, proj);
+                } else if (opc == 74 && out->is_pixel && sdim >= 2 && sdim <= 6) { /* SAMPLE_B */
+                    fmt_src(&s1, 0x1, a1, sizeof(a1));
+                    sb_appendf(&sb, "    %s = (t%u.sample(s%u, %s%s, bias(%s)%s)).%s;\n", ds, stex.idx[0], ssamp.idx[0], a0, arr_arg, a1, aoff_arg, proj);
+                } else if (opc == 73 && sdim >= 2 && sdim <= 6) { /* SAMPLE_D */
+                    fmt_src(&s1, coord_mask, a1, sizeof(a1));
+                    fmt_src(&s2, coord_mask, a2, sizeof(a2));
+                    sb_appendf(&sb, "    %s = (t%u.sample(s%u, %s%s, %s(%s, %s)%s)).%s;\n", ds, stex.idx[0], ssamp.idx[0], a0, arr_arg,
+                               sdim == 3 ? "gradient3d" : ((sdim == 4 || sdim == 6) ? "gradientcube" : "gradient2d"), a1, a2, aoff_arg, proj);
                 } else {
                     const char *lvl = out->is_pixel ? "" : ", level(0.0)";
-                    sb_appendf(&sb, "    %s = (t%u.sample(s%u, %s%s%s)).%s;\n", ds, stex.idx[0], ssamp.idx[0], a0, lvl, aoff_arg, proj);
+                    sb_appendf(&sb, "    %s = (t%u.sample(s%u, %s%s%s%s)).%s;\n", ds, stex.idx[0], ssamp.idx[0], a0, arr_arg, lvl, aoff_arg, proj);
                 }
             } else {
                 sb_appendf(&sb, "    %s = (float4(1.0)).%s;\n", ds, proj);
@@ -1146,7 +1524,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             int np = 0;
             for (int i = 0; i < 4; i++) if (m & (1U << i)) proj[np++] = tsw[i];
             if (np == 0) strcpy(proj, tsw); else proj[np] = '\0';
-            if (stex.idx[0] < 16 && (tex_mask & (1U << stex.idx[0]))) {
+            if (stex.idx[0] < 32 && (tex_mask & (1U << stex.idx[0]))) {
                 uint8_t dim = tex_dim[stex.idx[0]];
                 int is_int = (tex_rtype[stex.idx[0]] != 0);
                 const char *wp = is_int ? "as_type<float4>(" : "(";
@@ -1159,6 +1537,12 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                     fmt_src(&s0, 0x8, a1, sizeof(a1));
                     sb_appendf(&sb, "    %s = %st%u.read(uint3(as_type<int3>(%s)), uint(as_type<int>(%s)))).%s;\n",
                                ds, wp, stex.idx[0], a0, a1, proj);
+                } else if (dim == 5) {
+                    fmt_src(&s0, 0x3, a0, sizeof(a0));
+                    fmt_src(&s0, 0x4, a1, sizeof(a1));
+                    fmt_src(&s0, 0x8, a2, sizeof(a2));
+                    sb_appendf(&sb, "    %s = %st%u.read(uint2(as_type<int2>(%s)), uint(as_type<int>(%s)), uint(as_type<int>(%s)))).%s;\n",
+                               ds, wp, stex.idx[0], a0, a1, a2, proj);
                 } else {
                     fmt_src(&s0, 0x3, a0, sizeof(a0));
                     if (opc == 46) {
@@ -1177,6 +1561,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             cur = decode_operand(toks, cur, end, &s0);
             fmt_src(&s0, 0x1, a0, sizeof(a0));
             int nz = (tok0 >> 18) & 1;
+            out->ps_discards = 1;
             sb_appendf(&sb, "    if (as_type<uint>(%s) %s 0u) discard_fragment();\n", a0, nz ? "!=" : "==");
         } else if (opc == 31) { /* IF */
             cur = decode_operand(toks, cur, end, &s0);
@@ -1205,7 +1590,45 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         } else if (opc == 23) { /* ENDSWITCH */
             sb_appendf(&sb, "    }\n");
         } else if (opc == 119 || opc == 190) { /* SYNC */
-            sb_appendf(&sb, "    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+            uint32_t sf = (tok0 >> 11) & 0xFU;
+            if (sf & 0xCU) sb_appendf(&sb, "    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);\n");
+            else           sb_appendf(&sb, "    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        } else if (opc == 61) { /* RESINFO */
+            DxbcOp sres;
+            cur = decode_operand(toks, cur, end, &d);
+            cur = decode_operand(toks, cur, end, &s0);
+            cur = decode_operand(toks, cur, end, &sres);
+            uint32_t m = d.mask ? d.mask : 0xF;
+            uint32_t rmod = (tok0 >> 11) & 3U; /* 0=float, 1=rcpfloat, 2=uint */
+            fmt_dst(&d, ds, sizeof(ds), dm);
+            char tsw[8], proj[8];
+            fmt_swizzle(&sres, tsw);
+            int np = 0;
+            for (int i = 0; i < 4; i++) if (m & (1U << i)) proj[np++] = tsw[i];
+            if (np == 0) strcpy(proj, tsw); else proj[np] = '\0';
+            fmt_src(&s0, 0x1, a0, sizeof(a0));
+            char expr[256] = "uint4(1u, 1u, 1u, 1u)";
+            if (sres.reg_type == 30) {
+                uint32_t ridx = sres.idx[0] & 7U;
+                if (uav_tex_mask & (1U << ridx)) {
+                    if (uav_dim[ridx] == 1) snprintf(expr, sizeof(expr), "uint4(ut%u.get_width(), 0u, 0u, 1u)", ridx);
+                    else if (uav_dim[ridx] == 3) snprintf(expr, sizeof(expr), "uint4(ut%u.get_width(), ut%u.get_height(), ut%u.get_depth(), 1u)", ridx, ridx, ridx);
+                    else if (uav_dim[ridx] == 5) snprintf(expr, sizeof(expr), "uint4(ut%u.get_width(), ut%u.get_height(), ut%u.get_array_size(), 1u)", ridx, ridx, ridx);
+                    else snprintf(expr, sizeof(expr), "uint4(ut%u.get_width(), ut%u.get_height(), 1u, 1u)", ridx, ridx);
+                }
+            } else {
+                uint32_t ridx = sres.idx[0] & 31U;
+                if (tex_mask & (1U << ridx)) {
+                    if (tex_dim[ridx] == 1) snprintf(expr, sizeof(expr), "uint4(t%u.get_width(), 0u, 0u, 1u)", ridx);
+                    else if (tex_dim[ridx] == 3) snprintf(expr, sizeof(expr), "uint4(t%u.get_width(uint(as_type<int>(%s))), t%u.get_height(uint(as_type<int>(%s))), t%u.get_depth(uint(as_type<int>(%s))), t%u.get_num_mip_levels())", ridx, a0, ridx, a0, ridx, a0, ridx);
+                    else if (tex_dim[ridx] == 5 || tex_dim[ridx] == 6) snprintf(expr, sizeof(expr), "uint4(t%u.get_width(uint(as_type<int>(%s))), t%u.get_height(uint(as_type<int>(%s))), t%u.get_array_size(), t%u.get_num_mip_levels())", ridx, a0, ridx, a0, ridx, ridx);
+                    else snprintf(expr, sizeof(expr), "uint4(t%u.get_width(uint(as_type<int>(%s))), t%u.get_height(uint(as_type<int>(%s))), 1u, t%u.get_num_mip_levels())", ridx, a0, ridx, a0, ridx);
+                }
+            }
+            if (rmod == 2U) sb_appendf(&sb, "    %s = (as_type<float4>(%s)).%s;\n", ds, expr, proj);
+            else if (rmod == 1U) sb_appendf(&sb, "    %s = (float4(1.0) / float4(max(%s, uint4(1u)))).%s;\n", ds, expr, proj);
+            else sb_appendf(&sb, "    %s = (float4(%s)).%s;\n", ds, expr, proj);
+            wrote_dst = 1;
         } else if (opc == 163) { /* LD_UAV_TYPED */
             DxbcOp suav;
             cur = decode_operand(toks, cur, end, &d);
@@ -1227,6 +1650,10 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 } else if (uav_dim[ridx] == 3) {
                     fmt_src(&s0, 0x7, a0, sizeof(a0));
                     sb_appendf(&sb, "    %s = %sut%u.read(uint3(as_type<int3>(%s)))).%s;\n", ds, wp, ridx, a0, proj);
+                } else if (uav_dim[ridx] == 5) {
+                    fmt_src(&s0, 0x3, a0, sizeof(a0));
+                    fmt_src(&s0, 0x4, a1, sizeof(a1));
+                    sb_appendf(&sb, "    %s = %sut%u.read(uint2(as_type<int2>(%s)), uint(as_type<int>(%s)))).%s;\n", ds, wp, ridx, a0, a1, proj);
                 } else {
                     fmt_src(&s0, 0x3, a0, sizeof(a0));
                     sb_appendf(&sb, "    %s = %sut%u.read(uint2(as_type<int2>(%s)))).%s;\n", ds, wp, ridx, a0, proj);
@@ -1253,6 +1680,10 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 } else if (uav_dim[ridx] == 3) {
                     fmt_src(&saddr, 0x7, a0, sizeof(a0));
                     sb_appendf(&sb, "    ut%u.write(%s, uint3(as_type<int3>(%s)));\n", ridx, val, a0);
+                } else if (uav_dim[ridx] == 5) {
+                    fmt_src(&saddr, 0x3, a0, sizeof(a0));
+                    fmt_src(&saddr, 0x4, a2, sizeof(a2));
+                    sb_appendf(&sb, "    ut%u.write(%s, uint2(as_type<int2>(%s)), uint(as_type<int>(%s)));\n", ridx, val, a0, a2);
                 } else {
                     fmt_src(&saddr, 0x3, a0, sizeof(a0));
                     sb_appendf(&sb, "    ut%u.write(%s, uint2(as_type<int2>(%s)));\n", ridx, val, a0);
@@ -1265,8 +1696,18 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             if (opc == 167) cur = decode_operand(toks, cur, end, &soff);
             cur = decode_operand(toks, cur, end, &sres);
             uint32_t m = d.mask ? d.mask : 0xF;
-            uint32_t ridx = sres.idx[0] & 7U;
+            uint32_t ridx = (sres.reg_type == 30) ? (sres.idx[0] & 7U) : (sres.reg_type == 31 ? (sres.idx[0] & 31U) : sres.idx[0]);
             const char *bname = (sres.reg_type == 30) ? "u" : (sres.reg_type == 31 ? "g" : "tb");
+            if (bname[0] == 't' && (ridx >= 32 || !(srv_buf_emitted & (1U << ridx)))) {
+                if (getenv("ELF64_D3D11_TRACE"))
+                    fprintf(stderr, "[dxbc] undeclared tb%u (reg_type=%u idx0=%u srv_buf_mask=0x%x tex_mask=0x%x cs=%d)\n",
+                            ridx, sres.reg_type, sres.idx[0], srv_buf_mask, tex_mask, out->is_compute);
+                static const char ch4u[4] = {'x', 'y', 'z', 'w'};
+                for (int i = 0; i < 4; i++)
+                    if (m & (1U << i)) sb_appendf(&sb, "    r%u.%c = 0.0;\n", d.idx[0], ch4u[i]);
+                p = end;
+                continue;
+            }
             fmt_src(&saddr, 0x1, a0, sizeof(a0));
             if (opc == 167) {
                 fmt_src(&soff, 0x1, a1, sizeof(a1));
@@ -1280,7 +1721,10 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             int lane = 0;
             for (int i = 0; i < 4; i++) {
                 if (m & (1U << i)) {
-                    sb_appendf(&sb, " r%u.%c = as_type<float>(%s%u[_bo + %du]);", d.idx[0], ch4[i], bname, ridx, lane);
+                    uint32_t sw = (sres.sel_mode == 1) ? ((sres.swizzle >> (i * 2)) & 3U)
+                                : (sres.sel_mode == 2) ? (sres.select1 & 3U)
+                                : (uint32_t)lane;
+                    sb_appendf(&sb, " r%u.%c = as_type<float>(%s%u[_bo + %uu]);", d.idx[0], ch4[i], bname, ridx, sw);
                     lane++;
                 }
             }
@@ -1292,7 +1736,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             if (opc == 168) cur = decode_operand(toks, cur, end, &soff);
             cur = decode_operand(toks, cur, end, &s0);
             uint32_t m = duav.mask ? duav.mask : 0xF;
-            uint32_t ridx = duav.idx[0] & 7U;
+            uint32_t ridx = (duav.reg_type == 31) ? (duav.idx[0] & 31U) : (duav.idx[0] & 7U);
             const char *bname = (duav.reg_type == 31) ? "g" : "u";
             fmt_src(&saddr, 0x1, a0, sizeof(a0));
             if (opc == 168) {
@@ -1312,36 +1756,70 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 }
             }
             sb_appendf(&sb, " }\n");
-        } else if (opc == 59) { /* RESINFO */
-            DxbcOp stex;
+        } else if (opc == 59) { /* NOT */
+            cur = decode_operand(toks, cur, end, &d);
+            cur = decode_operand(toks, cur, end, &s0);
+            uint32_t m = d.mask ? d.mask : 0xF;
+            int nc = mask_lane_count(m);
+            fmt_dst(&d, ds, sizeof(ds), dm);
+            fmt_src(&s0, m, a0, sizeof(a0));
+            if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(~as_type<uint>(%s));\n", ds, a0);
+            else         sb_appendf(&sb, "    %s = as_type<float%d>(~as_type<uint%d>(%s));\n", ds, nc, nc, a0);
+        } else if (opc == 108) { /* LOD: x = clamped level, y = unclamped */
+            DxbcOp stex, ssamp;
             cur = decode_operand(toks, cur, end, &d);
             cur = decode_operand(toks, cur, end, &s0);
             cur = decode_operand(toks, cur, end, &stex);
+            cur = decode_operand(toks, cur, end, &ssamp);
             uint32_t m = d.mask ? d.mask : 0xF;
-            uint32_t rtype = (tok0 >> 11) & 3U; /* 0=float, 1=rcpfloat, 2=uint */
+            uint8_t sdim = (stex.idx[0] < 32) ? tex_dim[stex.idx[0]] : 0;
             fmt_dst(&d, ds, sizeof(ds), dm);
-            fmt_src(&s0, 0x1, a0, sizeof(a0));
+            fmt_src(&s0, (sdim == 3 || sdim == 4 || sdim == 6) ? 0x7 : 0x3, a0, sizeof(a0));
             char tsw[8], proj[8];
             fmt_swizzle(&stex, tsw);
             int np = 0;
             for (int i = 0; i < 4; i++) if (m & (1U << i)) proj[np++] = tsw[i];
             if (np == 0) strcpy(proj, tsw); else proj[np] = '\0';
-            if (stex.idx[0] < 16 && (tex_mask & (1U << stex.idx[0]))) {
-                uint8_t dim = tex_dim[stex.idx[0]];
-                if (dim == 1) {
-                    sb_appendf(&sb, "    { uint4 _ru = uint4(t%u.get_width(), 1u, 1u, 1u); %s = (%s).%s; }\n",
-                               stex.idx[0], ds, rtype == 2 ? "as_type<float4>(_ru)" : "float4(_ru)", proj);
-                } else if (dim == 3) {
-                    sb_appendf(&sb, "    { uint _ml = uint(as_type<int>(%s)); uint4 _ru = uint4(t%u.get_width(_ml), t%u.get_height(_ml), t%u.get_depth(_ml), t%u.get_num_mip_levels()); %s = (%s).%s; }\n",
-                               a0, stex.idx[0], stex.idx[0], stex.idx[0], stex.idx[0], ds, rtype == 2 ? "as_type<float4>(_ru)" : "float4(_ru)", proj);
-                } else {
-                    sb_appendf(&sb, "    { uint _ml = uint(as_type<int>(%s)); uint4 _ru = uint4(t%u.get_width(_ml), t%u.get_height(_ml), 1u, t%u.get_num_mip_levels()); %s = (%s).%s; }\n",
-                               a0, stex.idx[0], stex.idx[0], stex.idx[0], ds, rtype == 2 ? "as_type<float4>(_ru)" : "float4(_ru)", proj);
+            if (out->is_pixel && sdim >= 2 && sdim <= 6 && ssamp.idx[0] < 16 &&
+                (tex_mask & (1U << stex.idx[0])) && (samp_mask & (1U << ssamp.idx[0])))
+                sb_appendf(&sb, "    %s = (float4(t%u.calculate_clamped_lod(s%u, %s), t%u.calculate_unclamped_lod(s%u, %s), 0.0, 0.0)).%s;\n",
+                           ds, stex.idx[0], ssamp.idx[0], a0, stex.idx[0], ssamp.idx[0], a0, proj);
+            else
+                sb_appendf(&sb, "    %s = (float4(0.0)).%s;\n", ds, proj);
+        } else if (opc == 132 || opc == 133) { /* UADDC / USUBB (dst, carry, s0, s1) */
+            DxbcOp dc;
+            cur = decode_operand(toks, cur, end, &d);
+            cur = decode_operand(toks, cur, end, &dc);
+            cur = decode_operand(toks, cur, end, &s0);
+            cur = decode_operand(toks, cur, end, &s1);
+            sb_appendf(&sb, "    {\n");
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i < 4; i++) {
+                    if (!(((d.reg_type == 13 ? 0 : d.mask) | (dc.reg_type == 13 ? 0 : dc.mask)) & (1U << i))) continue;
+                    if (pass == 0) {
+                        fmt_src(&s0, 1U << i, a0, sizeof(a0));
+                        fmt_src(&s1, 1U << i, a1, sizeof(a1));
+                        sb_appendf(&sb, "    uint _a%d = as_type<uint>(%s), _b%d = as_type<uint>(%s);\n", i, a0, i, a1);
+                        continue;
+                    }
+                    if (d.reg_type != 13 && (d.mask & (1U << i))) {
+                        DxbcOp one = d; one.mask = 1U << i;
+                        fmt_dst(&one, ds, sizeof(ds), dm);
+                        sb_appendf(&sb, "    %s = as_type<float>(_a%d %c _b%d);\n", ds, i, opc == 132 ? '+' : '-', i);
+                    }
+                    if (dc.reg_type != 13 && (dc.mask & (1U << i))) {
+                        DxbcOp one = dc; one.mask = 1U << i;
+                        fmt_dst(&one, ds, sizeof(ds), dm);
+                        if (opc == 132) sb_appendf(&sb, "    %s = as_type<float>(uint(_a%d + _b%d < _a%d));\n", ds, i, i, i);
+                        else            sb_appendf(&sb, "    %s = as_type<float>(uint(_a%d < _b%d));\n", ds, i, i);
+                    }
                 }
-            } else {
-                sb_appendf(&sb, "    %s = (float4(1.0)).%s;\n", ds, proj);
             }
-            wrote_dst = 1;
+            sb_appendf(&sb, "    }\n");
+        } else if (opc == 8) { /* CONTINUEC */
+            cur = decode_operand(toks, cur, end, &s0);
+            fmt_src(&s0, 0x1, a0, sizeof(a0));
+            sb_appendf(&sb, "    if (as_type<uint>(%s) %s 0u) continue;\n", a0, ((tok0 >> 18) & 1) ? "!=" : "==");
         } else if (opc == 7) { /* CONTINUE */
             sb_appendf(&sb, "    continue;\n");
         } else if (opc == 3) { /* BREAKC */
@@ -1376,17 +1854,14 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 sb_appendf(&sb, "    _out.o%u = o%u;\n", r, r);
             }
             if (clip_reg >= 0) sb_appendf(&sb, "    _out._clip = o%d.x;\n", clip_reg);
+            emit_vs_layer(&sb, out);
             sb_appendf(&sb, "    return _out;\n");
-        } else if (ps_rt_count > 1) {
-            sb_appendf(&sb, "    PSOut _pout;\n");
-            for (int i = 0; i < ps_rt_count; i++)
-                sb_appendf(&sb, "    _pout.o%d = o%d;\n", i, i);
-            sb_appendf(&sb, "    return _pout;\n");
         } else {
-            sb_appendf(&sb, "    return o0;\n");
+            emit_ps_return(&sb, ps_rt_count, out->ps_writes_depth);
         }
     }
     if (out->is_compute && cs_skipped_op) {
+        if (getenv("ELF64_D3D11_TRACE")) fprintf(stderr, "[dxbc] CS aborted on skipped opcode %d\n", cs_skipped_op);
         free(sb.data);
         return -3;
     }
@@ -1398,28 +1873,32 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             if (vs_n_stage_in > 0) { sb_appendf(&sb, "VSIn in [[stage_in]]"); fa = 0; }
             if (has_vid) { sb_appendf(&sb, "%suint _vid [[vertex_id]]", fa ? "" : ", "); fa = 0; }
             sb_appendf(&sb, "%suint _iid [[instance_id]]", fa ? "" : ", "); fa = 0;
-            for (uint32_t k = 0; k < 8; k++)
-                if (srv_buf_mask & (1U << k)) sb_appendf(&sb, ", const device uint *tb%u [[buffer(%u)]]", k, 8 + k);
-            for (uint32_t k = 0; k < 14; k++)
-                if (cb_mask & (1U << k)) sb_appendf(&sb, ", constant float4 *cb%u [[buffer(%u)]]", k, 16 + k);
-            for (uint32_t k = 0; k < 16; k++) {
+            for (uint32_t j = 0; j < out->srv_buf_n; j++) {
+                sb_appendf(&sb, ", const device uint *tb%u [[buffer(%u)]]", out->srv_buf_reg[j], out->srv_buf_slot[j]);
+            }
+            for (uint32_t j = 0; j < out->cb_buf_n; j++) {
+                sb_appendf(&sb, ", constant float4 *cb%u [[buffer(%u)]]", out->cb_buf_reg[j], out->cb_buf_slot[j]);
+            }
+            for (uint32_t k = 0; k < 32; k++) {
                 if (tex_mask & (1U << k)) {
-                    const char *td = (tex_dim[k] == 1) ? "texture_buffer" : ((tex_dim[k] == 4) ? "texturecube" : (tex_dim[k] == 3 ? "texture3d" : "texture2d"));
+                    const char *td = msl_tex_type(tex_dim[k]);
                     const char *et = (tex_rtype[k] == 1) ? "uint" : (tex_rtype[k] == 2 ? "int" : "float");
                     sb_appendf(&sb, ", %s<%s> t%u [[texture(%u)]]", td, et, k, k);
                 }
             }
             for (uint32_t k = 0; k < 16; k++)
                 if (samp_mask & (1U << k)) sb_appendf(&sb, ", sampler s%u [[sampler(%u)]]", k, k);
+            if (uses_cmp_samp && out->cmp_samp_slot != 0xFF) sb_appendf(&sb, ", constant uint *_scmp [[buffer(%u)]]", out->cmp_samp_slot);
             sb_appendf(&sb, ") {\n    VSOut _o = _vs_impl(");
             fa = 1;
             if (vs_n_stage_in > 0) { sb_appendf(&sb, "in"); fa = 0; }
             if (has_vid) { sb_appendf(&sb, "%s_vid", fa ? "" : ", "); fa = 0; }
             sb_appendf(&sb, "%s_iid", fa ? "" : ", ");
-            for (uint32_t k = 0; k < 8; k++) if (srv_buf_mask & (1U << k)) sb_appendf(&sb, ", tb%u", k);
+            for (uint32_t j = 0; j < out->srv_buf_n; j++) sb_appendf(&sb, ", tb%u", out->srv_buf_reg[j]);
             for (uint32_t k = 0; k < 14; k++) if (cb_mask & (1U << k)) sb_appendf(&sb, ", cb%u", k);
-            for (uint32_t k = 0; k < 16; k++) if (tex_mask & (1U << k)) sb_appendf(&sb, ", t%u", k);
+            for (uint32_t k = 0; k < 32; k++) if (tex_mask & (1U << k)) sb_appendf(&sb, ", t%u", k);
             for (uint32_t k = 0; k < 16; k++) if (samp_mask & (1U << k)) sb_appendf(&sb, ", s%u", k);
+            if (uses_cmp_samp && out->cmp_samp_slot != 0xFF) sb_appendf(&sb, ", _scmp");
             if (!layered) {
                 sb_appendf(&sb, ");\n    return _o;\n}\n");
             } else {

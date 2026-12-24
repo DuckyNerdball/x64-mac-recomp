@@ -371,56 +371,61 @@ static void steam_invoke_guest_cb_run3(CPU64 *c, uint64_t guest_cb, void *pvPara
 
 /* Valve Steamworks SDK uses #pragma pack(4) on macOS/Linux vs #pragma pack(8) on Win64.
  * Convert macOS callback structs whose uint64 fields shift under pack(8) (e.g. LobbyCreated_t 513). */
-static int steam_cb_mac_size(int32_t cb_id, int win_sz) {
-    if (cb_id == 304 && win_sz == 16) return 12; /* PersonaStateChange_t */
-    if (cb_id == 513 && win_sz == 16) return 12; /* LobbyCreated_t */
-    if (cb_id == 504 && win_sz == 24) return 20; /* LobbyEnter_t */
-    if (cb_id == 505 && win_sz == 24) return 20; /* LobbyDataUpdate_t */
-    if (cb_id == 506 && win_sz == 32) return 28; /* LobbyChatUpdate_t */
-    if (cb_id == 1106 && win_sz == 32) return 28; /* LeaderboardScoreUploaded_t */
-    if (cb_id == 1203 && win_sz == 16) return 12; /* P2PSessionConnectFail_t */
-    if (cb_id == 1307 && win_sz == 280) return 276; /* RemoteStorageFileShareResult_t */
-    return win_sz;
+/* Steamworks structs are pack(4) on macOS and pack(8) on Windows, so any callback with a 64-bit
+ * field after a 32-bit one moves. Field codes: 1/4/8 = scalars, I = CSteamID (8 bytes, align 1),
+ * N = char[260], B = SteamNetConnectionInfo_t (696 bytes, contains int64). */
+static const struct { int32_t id; const char *f; } k_cb_pack[] = {
+    { 152, "481" },     /* MicroTxnAuthorizationResponse_t */
+    { 304, "84" },      /* PersonaStateChange_t */
+    { 504, "8414" },    /* LobbyEnter_t */
+    { 505, "881" },     /* LobbyDataUpdate_t */
+    { 506, "8884" },    /* LobbyChatUpdate_t */
+    { 512, "881" },     /* LobbyKicked_t */
+    { 513, "48" },      /* LobbyCreated_t */
+    { 1101, "84I" },    /* UserStatsReceived_t */
+    { 1102, "84" },     /* UserStatsStored_t */
+    { 1104, "81" },     /* LeaderboardFindResult_t */
+    { 1105, "884" },    /* LeaderboardScoresDownloaded_t */
+    { 1106, "184144" }, /* LeaderboardScoreUploaded_t */
+    { 1221, "4B4" },    /* SteamNetConnectionStatusChangedCallback_t */
+    { 1307, "48N" },    /* RemoteStorageFileShareResult_t */
+    { 3403, "481" },    /* CreateItemResult_t */
+    { 4704, "488" },    /* SteamInventoryStartPurchaseResult_t */
+};
+static const char *steam_cb_fields(int32_t cb_id) {
+    for (size_t i = 0; i < sizeof(k_cb_pack) / sizeof(k_cb_pack[0]); i++) if (k_cb_pack[i].id == cb_id) return k_cb_pack[i].f;
+    return NULL;
 }
-
+/* Lay the fields out with the given packing; copy mac -> win64 along the way when buffers are given. */
+static int steam_cb_layout(const char *f, int pack, const uint8_t *src, uint8_t *dst) {
+    int o = 0, m = 0, maxa = 1;
+    for (; *f; f++) {
+        int sz = *f == '1' ? 1 : *f == '4' ? 4 : *f == 'N' ? 260 : *f == 'B' ? 696 : 8;
+        int al = *f == 'I' || *f == 'N' ? 1 : *f == 'B' ? 8 : sz;
+        int a = al > pack ? pack : al, am = al > 4 ? 4 : al;
+        if (a > maxa) maxa = a;
+        o = (o + a - 1) / a * a;
+        m = (m + am - 1) / am * am;
+        if (src && dst) memcpy(dst + o, src + m, (size_t)sz);
+        o += sz; m += sz;
+    }
+    return (o + maxa - 1) / maxa * maxa;
+}
+static int steam_cb_win_size_if_packed(int32_t cb_id) {
+    const char *f = steam_cb_fields(cb_id);
+    return f ? steam_cb_layout(f, 8, NULL, NULL) : 0;
+}
+static int steam_cb_mac_size(int32_t cb_id, int win_sz) {
+    const char *f = steam_cb_fields(cb_id);
+    return f && win_sz == steam_cb_layout(f, 8, NULL, NULL) ? steam_cb_layout(f, 4, NULL, NULL) : win_sz;
+}
 static void steam_cb_unpack_to_win64(int32_t cb_id, const void *src, void *dst, int win_sz) {
     if (!src || !dst || win_sz <= 0) return;
-    if (cb_id == 513 && win_sz >= 16) {
-        /* LobbyCreated_t: mac (+0 EResult, +4 uint64 lobby) -> win64 (+0 EResult, +8 uint64 lobby) */
-        const uint8_t *s = (const uint8_t *)src;
-        uint8_t *d = (uint8_t *)dst;
-        memset(d, 0, 16);
-        memcpy(d + 0, s + 0, 4);
-        memcpy(d + 8, s + 4, 8);
-        return;
-    }
-    if (cb_id == 1106 && win_sz >= 32) {
-        const uint8_t *s = (const uint8_t *)src;
-        uint8_t *d = (uint8_t *)dst;
-        memset(d, 0, 32);
-        d[0] = s[0];
-        memcpy(d + 8, s + 4, 24);
-        return;
-    }
-    if (cb_id == 1307 && win_sz >= 280) {
-        const uint8_t *s = (const uint8_t *)src;
-        uint8_t *d = (uint8_t *)dst;
-        memset(d, 0, 280);
-        memcpy(d + 0, s + 0, 4);
-        memcpy(d + 8, s + 4, 272);
-        return;
-    }
-    int msz = steam_cb_mac_size(cb_id, win_sz);
-    memset(dst, 0, (size_t)win_sz);
-    memcpy(dst, src, (size_t)(msz < win_sz ? msz : win_sz));
-}
-
-static int steam_cb_win_size_if_packed(int32_t cb_id) {
-    if (cb_id == 304 || cb_id == 513 || cb_id == 1203) return 16;
-    if (cb_id == 504 || cb_id == 505) return 24;
-    if (cb_id == 506 || cb_id == 1106) return 32;
-    if (cb_id == 1307) return 280;
-    return 0;
+    const char *f = steam_cb_fields(cb_id);
+    if (f && win_sz == steam_cb_layout(f, 8, NULL, NULL)) {
+        memset(dst, 0, (size_t)win_sz);
+        steam_cb_layout(f, 8, (const uint8_t *)src, (uint8_t *)dst);
+    } else memcpy(dst, src, (size_t)win_sz);
 }
 
 static void host_cb_run1(HostCallbackProxy *self, void *pvParam) {
@@ -440,7 +445,7 @@ static void host_cb_run1(HostCallbackProxy *self, void *pvParam) {
     if (!self || !g_tls_cpu) return;
     int wsz = steam_cb_win_size_if_packed(self->callback_id);
     if (pvParam && wsz > 0) {
-        uint8_t tmp[320];
+        uint8_t tmp[1024]; /* the largest, SteamNetConnectionStatusChangedCallback_t, takes 712 */
         steam_cb_unpack_to_win64(self->callback_id, pvParam, tmp, wsz);
         steam_invoke_guest_cb_run1(g_tls_cpu, self->guest_cb, tmp);
         return;
@@ -454,7 +459,7 @@ static void host_cb_run3(HostCallbackProxy *self, void *pvParam, bool bIOFail, u
     if (!self || !g_tls_cpu) return;
     int wsz = steam_cb_win_size_if_packed(self->callback_id);
     if (pvParam && wsz > 0) {
-        uint8_t tmp[320];
+        uint8_t tmp[1024]; /* the largest, SteamNetConnectionStatusChangedCallback_t, takes 712 */
         steam_cb_unpack_to_win64(self->callback_id, pvParam, tmp, wsz);
         steam_invoke_guest_cb_run3(g_tls_cpu, self->guest_cb, tmp, bIOFail, hCall);
         return;
@@ -1108,14 +1113,54 @@ static void w_SteamAPI_ManualDispatch_RunFrame(CPU64 *c, void *ud) {
     }
     c->rax = 0;
 }
+/* The next two also stand in for Valve's functions when managed code (Facepunch.Steamworks) P/Invokes them:
+ * its structures have the Windows layout, so payloads must be converted there as well. */
+bool rt_steam_host_next_callback(int32_t pipe, void *msg) {
+    void *dl = steam_dl();
+    typedef bool (*Fn)(int32_t, void *);
+    Fn fn = dl ? (Fn)dlsym(dl, "SteamAPI_ManualDispatch_GetNextCallback") : NULL;
+    if (!fn || !msg || !fn(pipe, msg)) return false;
+    /* CallbackMsg_t itself has the same offsets on both platforms; its payload may not. */
+    static uint8_t repacked[1024]; /* valid until FreeLastCallback, like Steam's own buffer */
+    uint64_t out_msg = (uint64_t)(uintptr_t)msg;
+    int32_t id = (int32_t)R32(out_msg + 4);
+    uint64_t pp = R64(out_msg + 8);
+    int win = steam_cb_win_size_if_packed(id);
+    if (win > 0 && win <= (int)sizeof(repacked) && pp) {
+        steam_cb_unpack_to_win64(id, (const void *)(uintptr_t)pp, repacked, win);
+        W64(out_msg + 8, (uint64_t)(uintptr_t)repacked);
+        W32(out_msg + 16, (uint32_t)win);
+    } else if (id == 703 && pp) { /* SteamAPICallCompleted_t: +8 iCallback, +12 cubParam */
+        int rw = steam_cb_win_size_if_packed((int32_t)R32(pp + 8));
+        if (rw > 0) {
+            memcpy(repacked, (const void *)(uintptr_t)pp, 16);
+            W32((uint64_t)(uintptr_t)repacked + 12, (uint32_t)rw);
+            W64(out_msg + 8, (uint64_t)(uintptr_t)repacked);
+        }
+    }
+    return true;
+}
+bool rt_steam_host_call_result(void *utils, uint64_t call, void *out, int32_t win, int32_t id, bool *failed) {
+    void *dl = steam_dl();
+    typedef bool (*Fn)(void *, uint64_t, void *, int, int, bool *);
+    Fn fn = dl ? (Fn)dlsym(dl, "SteamAPI_ISteamUtils_GetAPICallResult") : NULL;
+    if (!fn) return false;
+    int mac = steam_cb_mac_size(id, win);
+    uint8_t tmp[1024];
+    int conv = mac != win && out && mac <= (int)sizeof(tmp);
+    bool ok = fn(utils, call, conv ? (void *)tmp : out, conv ? mac : win, id, failed);
+    if (ok && conv) steam_cb_unpack_to_win64(id, tmp, out, win);
+    return ok;
+}
 static void w_SteamAPI_ManualDispatch_GetNextCallback(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t out_msg = c->rdx;
     if (g_steam_live) {
         void *dl = steam_dl();
-        typedef bool (*Fn)(int32_t, void *);
-        Fn fn = dl ? (Fn)dlsym(dl, "SteamAPI_ManualDispatch_GetNextCallback") : NULL;
-        if (fn && out_msg) { c->rax = fn((int32_t)c->rcx, (void *)(uintptr_t)out_msg) ? 1 : 0; return; }
+        if (dl && out_msg && dlsym(dl, "SteamAPI_ManualDispatch_GetNextCallback")) {
+            c->rax = rt_steam_host_next_callback((int32_t)c->rcx, (void *)(uintptr_t)out_msg) ? 1 : 0;
+            return;
+        }
     }
     pthread_mutex_lock(&g_steam_mu);
     if (g_evq_head != g_evq_tail && out_msg) {
@@ -1152,8 +1197,13 @@ static void w_SteamAPI_ManualDispatch_GetAPICallResult(CPU64 *c, void *ud) {
         typedef bool (*Fn)(int32_t, uint64_t, void *, int, int, bool *);
         Fn fn = dl ? (Fn)dlsym(dl, "SteamAPI_ManualDispatch_GetAPICallResult") : NULL;
         if (fn) {
-            bool ok = fn((int32_t)c->rcx, c->rdx, (void *)(uintptr_t)c->r8, (int)c->r9,
-                         (int)win64_arg_i(c, 4), (bool *)(uintptr_t)win64_arg_i(c, 5));
+            int32_t id = (int32_t)win64_arg_i(c, 4);
+            int win = (int)c->r9, mac = steam_cb_mac_size(id, win);
+            uint8_t tmp[1024];
+            int conv = mac != win && c->r8 && mac <= (int)sizeof(tmp);
+            bool ok = fn((int32_t)c->rcx, c->rdx, conv ? (void *)tmp : (void *)(uintptr_t)c->r8, conv ? mac : win,
+                         id, (bool *)(uintptr_t)win64_arg_i(c, 5));
+            if (ok && conv) steam_cb_unpack_to_win64(id, tmp, (void *)(uintptr_t)c->r8, win);
             c->rax = ok ? 1 : 0;
             return;
         }
@@ -1267,6 +1317,101 @@ static void w_flat_RS_GetFileSize(CPU64 *c, void *ud)         { (void)ud; steam_
 static void w_flat_US_SetAch(CPU64 *c, void *ud)              { (void)ud; steam_dispatch_slot(c, 7); }
 static void w_flat_US_GetAch(CPU64 *c, void *ud)              { (void)ud; steam_dispatch_slot(c, 6); }
 static void w_flat_US_StoreStats(CPU64 *c, void *ud)          { (void)ud; steam_dispatch_slot(c, 10); }
+
+/* ---- Flat C API forwarder ----
+ * IL2CPP titles resolve SteamAPI_ISteam*_Method through GetProcAddress. While Steam is running, every
+ * such call goes to Valve's macOS library, so ownership, DLC, lobbies and tickets are Steam's answers. */
+typedef struct FlatEntry {
+    struct FlatEntry *next;
+    char      name[128];
+    RTShimFn  local;      /* offline implementation, if one is registered */
+    void     *local_ud;
+    void     *fn;
+    int       tried;
+    const char *floats;   /* per Win64 position: f = float, d = double, i = integer */
+} FlatEntry;
+static FlatEntry *g_flat = NULL;
+static uint64_t flat_float_bits(CPU64 *c, int pos) {
+    return pos < 4 ? c->xmm[pos].q[0] : win64_arg_i(c, pos);
+}
+static void w_steam_flat(CPU64 *c, void *ud) {
+    FlatEntry *e = (FlatEntry *)ud;
+    if (!g_steam_live) {
+        if (e->local) { e->local(c, e->local_ud); return; }
+        if (strncmp(e->name, "SteamAPI_ISteamClient_", 22) == 0 && c->rcx) { steam_local_trampoline(c, (void *)(uintptr_t)4); return; }
+        c->rax = 0;
+        return;
+    }
+    if (!e->tried) {
+        void *dl = steam_dl();
+        e->fn = dl ? dlsym(dl, e->name) : NULL;
+        e->tried = 1;
+        if (!e->fn) fprintf(stderr, "[steam] %s is not in this libsteam_api.dylib\n", e->name);
+    }
+    if (!e->fn) { c->rax = 0; return; }
+    if (strcmp(e->name, "SteamAPI_ISteamUtils_GetAPICallResult") == 0) {
+        c->rax = rt_steam_host_call_result((void *)(uintptr_t)steam_maybe_unwrap_arg(c->rcx), c->rdx, (void *)(uintptr_t)c->r8,
+                                           (int32_t)c->r9, (int32_t)win64_arg_i(c, 4), (bool *)(uintptr_t)win64_arg_i(c, 5));
+        return;
+    }
+    if (strstr(e->name, "_GetAnalogActionData")) {
+        /* 13-byte struct: hidden pointer first on Win64, returned in x0:x1 on arm64. */
+        typedef struct { uint64_t a, b; } R2;
+        R2 r = ((R2 (*)(uint64_t, uint64_t, uint64_t))e->fn)(steam_maybe_unwrap_arg(c->rdx), c->r8, c->r9);
+        if (c->rcx) memcpy((void *)(uintptr_t)c->rcx, &r, 13);
+        c->rax = c->rcx;
+        return;
+    }
+    uint64_t a[12];
+    double d[8] = { 0 };
+    int na = 0, nd = 0;
+    for (int i = 0; i < 12; i++) {
+        char k = e->floats && (size_t)i < strlen(e->floats) ? e->floats[i] : 'i';
+        if (k == 'i') {
+            uint64_t v = i == 0 ? c->rcx : i == 1 ? c->rdx : i == 2 ? c->r8 : i == 3 ? c->r9 : win64_arg_i(c, i);
+            a[na++] = steam_maybe_unwrap_arg(v);
+        } else {
+            uint64_t v = flat_float_bits(c, i); /* a float sits in the low half of d0..d7, as in xmm */
+            memcpy(&d[nd++], &v, 8);
+        }
+    }
+    while (na < 12) a[na++] = 0;
+    typedef uint64_t (*Fn)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                           double, double, double, double, uint64_t, uint64_t, uint64_t, uint64_t);
+    c->rax = ((Fn)e->fn)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], d[0], d[1], d[2], d[3], a[8], a[9], a[10], a[11]);
+    if (getenv("ELF64_STEAM_TRACE"))
+        fprintf(stderr, "[steam] %s(0x%llx, 0x%llx, 0x%llx) -> 0x%llx\n", e->name + 9, (unsigned long long)c->rdx,
+                (unsigned long long)c->r8, (unsigned long long)c->r9, (unsigned long long)c->rax);
+}
+/* Called by GetProcAddress; 0 when `sym` is not a flat Steamworks method. */
+uint64_t win32_steam_flat_proc(const char *sym) {
+    if (strncmp(sym, "SteamAPI_ISteam", 15) != 0 && strncmp(sym, "SteamAPI_SteamNetworking", 24) != 0) return 0;
+    static const struct { const char *n, *f; } fl[] = {
+        { "SteamAPI_ISteamUserStats_SetStatFloat", "iif" }, { "SteamAPI_ISteamUserStats_UpdateAvgRateStat", "iifd" },
+        { "SteamAPI_ISteamMusic_SetVolume", "if" }, { "SteamAPI_ISteamHTMLSurface_SetPageScaleFactor", "iifii" },
+        { "SteamAPI_ISteamNetworkingUtils_SetGlobalConfigValueFloat", "iif" },
+        { "SteamAPI_ISteamNetworkingUtils_SetConnectionConfigValueFloat", "iiif" },
+        { "SteamAPI_ISteamTimeline_SetTimelineTooltip", "iif" },
+        { "SteamAPI_ISteamTimeline_ClearTimelineTooltip", "if" },
+        { "SteamAPI_ISteamTimeline_AddInstantaneousTimelineEvent", "iiiiifi" },
+        { "SteamAPI_ISteamTimeline_AddRangeTimelineEvent", "iiiiiffi" },
+        { "SteamAPI_ISteamTimeline_StartRangeTimelineEvent", "iiiiifi" },
+        { "SteamAPI_ISteamTimeline_EndRangeTimelineEvent", "iif" } };
+    void *lud = NULL;
+    RTShimFn local = rt_find_shim(sym, &lud);
+    pthread_mutex_lock(&g_steam_mu);
+    FlatEntry *e = g_flat;
+    while (e && strcmp(e->name, sym) != 0) e = e->next;
+    if (!e && (e = (FlatEntry *)calloc(1, sizeof(*e)))) {
+        snprintf(e->name, sizeof(e->name), "%s", sym);
+        e->local = local; e->local_ud = lud;
+        for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); i++) if (strcmp(sym, fl[i].n) == 0) e->floats = fl[i].f;
+        e->next = g_flat;
+        g_flat = e;
+    }
+    pthread_mutex_unlock(&g_steam_mu);
+    return e ? rt_alloc_dynamic_thunk(e->name, w_steam_flat, e) : 0;
+}
 
 static const Win32ShimEntry k_win32_steam_shims[] = {
     {"SteamAPI_Init", w_SteamAPI_InitSafe},

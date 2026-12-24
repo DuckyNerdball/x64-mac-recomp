@@ -15,12 +15,15 @@
 #include "runtime64.h"
 #include "win64_abi.h"
 
+#include <stdatomic.h>
+#include <sys/stat.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 
 static void *g_mono_dl = NULL;
@@ -73,12 +76,206 @@ static char g_mono_bcl_dir[512] = "";
 static char g_mono_etc_dir[512] = "";
 static char g_mono_lib_dir[512] = "";
 
+/* ---- Host mscorlib with Unity's List<T> layout ----
+ * Unity's Mono has { _items +0x10, _size +0x18, _version +0x1c }. Upstream adds an instance field
+ * _syncRoot, which moves _size and _version. Unity's engine code and its managed helpers
+ * (NoAllocHelpers) rely on the short layout, so load a cached copy of the host mscorlib in which
+ * _syncRoot is static: ldfld/ldflda accept static fields, and only ICollection.SyncRoot uses it.
+ * The copy gets its own MVID so that Mono rejects AOT images built against the original. */
+static uint32_t cl_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static uint32_t cl_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
+static uint32_t cl_idx(const uint8_t *p, int wide) { return wide ? cl_u32(p) : cl_u16(p); }
+
+/* Edits a CLI image in place. Returns 1 when List<T>._syncRoot is (now) static, 0 otherwise. */
+int rt_mono_patch_corlib_list(uint8_t *b, size_t n) {
+#define CL_NEED(off, len) do { if ((size_t)(off) > n || (size_t)(len) > n - (size_t)(off)) return 0; } while (0)
+    CL_NEED(0, 0x40);
+    size_t pe = cl_u32(b + 0x3c);
+    CL_NEED(pe, 0x18 + 0xf0);
+    if (memcmp(b + pe, "PE\0\0", 4) != 0) return 0;
+    uint32_t nsec = cl_u16(b + pe + 6), optsz = cl_u16(b + pe + 0x14);
+    const uint8_t *opt = b + pe + 0x18;
+    uint32_t cli_rva = cl_u32(opt + (cl_u16(opt) == 0x20b ? 0x70 : 0x60) + 14 * 8);
+    size_t sec = pe + 0x18 + optsz;
+    CL_NEED(sec, (size_t)nsec * 40);
+#define CL_OFF(rva, out) do { \
+        size_t _o = 0; \
+        for (uint32_t _i = 0; _i < nsec; _i++) { \
+            const uint8_t *_s = b + sec + _i * 40; \
+            if ((rva) >= cl_u32(_s + 12) && (rva) - cl_u32(_s + 12) < cl_u32(_s + 16)) \
+                _o = (size_t)(rva) - cl_u32(_s + 12) + cl_u32(_s + 20); \
+        } \
+        if (!_o) return 0; \
+        (out) = _o; \
+    } while (0)
+    size_t cli, md;
+    CL_OFF(cli_rva, cli);
+    CL_NEED(cli, 0x48);
+    uint32_t md_rva = cl_u32(b + cli + 8);
+    CL_OFF(md_rva, md);
+    CL_NEED(md, 20);
+    if (cl_u32(b + md) != 0x424A5342U) return 0;
+    size_t p = md + 16 + cl_u32(b + md + 12);
+    CL_NEED(p, 4);
+    uint32_t nstreams = cl_u16(b + p + 2);
+    size_t tables = 0, strings = 0, guids = 0, strings_len = 0;
+    p += 4;
+    for (uint32_t i = 0; i < nstreams; i++) {
+        CL_NEED(p, 12);
+        size_t off = md + cl_u32(b + p), len = cl_u32(b + p + 4), nm = p + 8, e = nm;
+        while (e < n && b[e]) e++;
+        if (e >= n) return 0;
+        const char *name = (const char *)b + nm;
+        if (!strcmp(name, "#~")) tables = off;
+        else if (!strcmp(name, "#Strings")) { strings = off; strings_len = len; }
+        else if (!strcmp(name, "#GUID")) guids = off;
+        p = nm + (((e - nm) + 4) & ~(size_t)3);
+    }
+    if (!tables || !strings || !guids) return 0;
+    CL_NEED(tables, 24);
+    CL_NEED(strings, strings_len);
+    uint8_t heaps = b[tables + 6];
+    uint64_t valid;
+    memcpy(&valid, b + tables + 8, 8);
+    uint32_t rows[64] = {0};
+    p = tables + 24;
+    for (int i = 0; i < 64; i++) {
+        if (!(valid >> i & 1)) continue;
+        CL_NEED(p, 4);
+        rows[i] = cl_u32(b + p);
+        p += 4;
+    }
+    if (rows[3] || rows[5]) return 0; /* FieldPtr/MethodPtr: uncompressed metadata */
+    int sw = heaps & 1, gw = heaps >> 1 & 1, bw = heaps >> 2 & 1;
+    size_t ss = sw ? 4 : 2, gs = gw ? 4 : 2, bs = bw ? 4 : 2;
+    int scopew = rows[0] >= 0x4000 || rows[0x1a] >= 0x4000 || rows[0x23] >= 0x4000 || rows[1] >= 0x4000;
+    int extw = rows[2] >= 0x4000 || rows[1] >= 0x4000 || rows[0x1b] >= 0x4000;
+    int fw = rows[4] >= 0x10000, mw = rows[6] >= 0x10000;
+    size_t t_mod = p, t_ref = t_mod + rows[0] * (2 + ss + 3 * gs);
+    size_t t_def = t_ref + rows[1] * ((scopew ? 4U : 2U) + 2 * ss);
+    size_t dsz = 4 + 2 * ss + (extw ? 4U : 2U) + (fw ? 4U : 2U) + (mw ? 4U : 2U), fsz = 2 + ss + bs;
+    size_t t_fld = t_def + rows[2] * dsz;
+    CL_NEED(t_fld, rows[4] * fsz);
+    if (!rows[0]) return 0;
+#define CL_STR(off, lit) ((size_t)(off) + sizeof(lit) <= strings_len && !memcmp(b + strings + (off), lit, sizeof(lit)))
+    for (uint32_t i = 0; i < rows[2]; i++) {
+        const uint8_t *r = b + t_def + i * dsz;
+        if (!CL_STR(cl_idx(r + 4, sw), "List`1") || !CL_STR(cl_idx(r + 4 + ss, sw), "System.Collections.Generic")) continue;
+        size_t fo = 4 + 2 * ss + (extw ? 4U : 2U);
+        uint32_t f0 = cl_idx(r + fo, fw), f1 = i + 1 < rows[2] ? cl_idx(r + dsz + fo, fw) : rows[4] + 1;
+        for (uint32_t f = f0; f >= 1 && f < f1 && f <= rows[4]; f++) {
+            uint8_t *fr = b + t_fld + (f - 1) * fsz;
+            if (!CL_STR(cl_idx(fr + 2, sw), "_syncRoot")) continue;
+            if (fr[0] & 0x10) return 1;
+            uint32_t mvid = cl_idx(b + t_mod + 2 + ss, gw);
+            if (!mvid) return 0;
+            CL_NEED(guids + (mvid - 1) * 16ULL, 16);
+            fr[0] |= 0x10; /* fdStatic */
+            b[guids + (mvid - 1) * 16ULL + 15] ^= 0x5a;
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+#undef CL_STR
+#undef CL_OFF
+#undef CL_NEED
+}
+
+/* Directory holding the adapted mscorlib.dll, or "" when it is unavailable. Refreshed when the host file changes. */
+static const char *mono_unity_corlib_dir(void) {
+    static char dir[768];
+    static int done;
+    if (done) return dir;
+    done = 1;
+    const char *home = getenv("HOME");
+    char src[600], dst[800], tmp[832];
+    struct stat st;
+    snprintf(src, sizeof(src), "%s/mscorlib.dll", g_mono_bcl_dir);
+    if (!g_mono_bcl_dir[0] || !home || !*home || stat(src, &st) != 0 || st.st_size <= 0) return dir;
+    char want[768];
+    int n = snprintf(want, sizeof(want), "%s/Library/Caches", home);
+    mkdir(want, 0755);
+    n += snprintf(want + n, sizeof(want) - (size_t)n, "/x64-mac-recomp");
+    mkdir(want, 0755);
+    n += snprintf(want + n, sizeof(want) - (size_t)n, "/mono-corlib-%llx-%llx", (unsigned long long)st.st_size,
+                  (unsigned long long)st.st_mtimespec.tv_sec);
+    mkdir(want, 0755);
+    snprintf(dst, sizeof(dst), "%s/mscorlib.dll", want);
+    struct stat dt;
+    if (stat(dst, &dt) != 0 || dt.st_size != st.st_size) {
+        uint8_t *buf = malloc((size_t)st.st_size);
+        FILE *f = buf ? fopen(src, "rb") : NULL;
+        int ok = f && fread(buf, 1, (size_t)st.st_size, f) == (size_t)st.st_size;
+        if (f) fclose(f);
+        ok = ok && rt_mono_patch_corlib_list(buf, (size_t)st.st_size);
+        if (ok) {
+            snprintf(tmp, sizeof(tmp), "%s.%d", dst, (int)getpid());
+            f = fopen(tmp, "wb");
+            ok = f && fwrite(buf, 1, (size_t)st.st_size, f) == (size_t)st.st_size;
+            if (f && fclose(f) != 0) ok = 0;
+            if (!ok || rename(tmp, dst) != 0) { unlink(tmp); ok = 0; }
+        }
+        free(buf);
+        if (!ok) {
+            fprintf(stderr, "mono_bridge64: cannot prepare the Unity-compatible mscorlib in %s\n", want);
+            return dir;
+        }
+    }
+    snprintf(dir, sizeof(dir), "%s", want);
+    return dir;
+}
+
 static void mono_sanitize_gc_params(void) {
     /* Unity sets MONO_GC_PARAMS=incremental=3 for BDWGC; override for SGen so
      * nursery collections do not move raw MonoObject* pointers held by Unity C++. */
     const char *gcp = getenv("MONO_GC_PARAMS");
     if (!gcp || strstr(gcp, "incremental") != NULL) {
         setenv("MONO_GC_PARAMS", "nursery-size=256m,evacuation-threshold=0,no-dynamic-nursery", 1);
+    }
+}
+
+typedef void (*DllMapFn)(void *, const char *, const char *, const char *, const char *);
+
+/* Managed Steam wrappers (Facepunch.Steamworks) are built for one SDK release and for Windows structures.
+ * Redirect the few imports for which Valve's macOS library differs; all others go straight to it. */
+static void mono_map_steam_fn(DllMapFn dmap, const char *name, const char *lib, const char *target) {
+    dmap(NULL, "steam_api64", name, lib, target);
+    dmap(NULL, "steam_api64.dll", name, lib, target);
+}
+static void mono_map_steam_compat(DllMapFn dmap, const char *path) {
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) return;
+    mono_map_steam_fn(dmap, "SteamAPI_ManualDispatch_GetNextCallback", "__Internal", "rt_steam_host_next_callback");
+    mono_map_steam_fn(dmap, "SteamAPI_ISteamUtils_GetAPICallResult", "__Internal", "rt_steam_host_call_result");
+    /* Since SDK 1.58 SteamAPI_Init is an inline wrapper in Valve's headers and no longer exported. */
+    if (!dlsym(h, "SteamAPI_Init") && dlsym(h, "SteamAPI_InitSafe"))
+        mono_map_steam_fn(dmap, "SteamAPI_Init", path, "SteamAPI_InitSafe");
+    /* Interface accessors carry a version (SteamAPI_SteamInput_v001). The flat methods of a library only match
+     * its own version of the interface, so an older request gets the accessor this library has. */
+    static const char *const ifaces[] = {
+        "AppList", "Apps", "Controller", "Friends", "GameSearch", "GameServer", "GameServerApps", "GameServerHTTP",
+        "GameServerInventory", "GameServerNetworking", "GameServerNetworkingMessages", "GameServerNetworkingSockets",
+        "GameServerStats", "GameServerUGC", "GameServerUtils", "HTMLSurface", "HTTP", "Input", "Inventory",
+        "Matchmaking", "MatchmakingServers", "Music", "MusicRemote", "Networking", "NetworkingMessages",
+        "NetworkingSockets", "NetworkingUtils", "ParentalSettings", "Parties", "RemotePlay", "RemoteStorage",
+        "Screenshots", "TV", "UGC", "User", "UserStats", "Utils", "Video",
+    };
+    for (size_t i = 0; i < sizeof(ifaces) / sizeof(ifaces[0]); i++) {
+        char have[96] = "", want[96];
+        int v = 40;
+        for (; v > 1; v--) {
+            snprintf(have, sizeof(have), "SteamAPI_Steam%s_v%03d", ifaces[i], v);
+            if (dlsym(h, have)) break;
+            snprintf(have, sizeof(have), "SteamAPI_Steam%s_SteamAPI_v%03d", ifaces[i], v); /* networking interfaces */
+            if (dlsym(h, have)) break;
+        }
+        for (int old = 1; v > 1 && old < v; old++) {
+            snprintf(want, sizeof(want), "SteamAPI_Steam%s_v%03d", ifaces[i], old);
+            if (!dlsym(h, want)) mono_map_steam_fn(dmap, want, path, have);
+            snprintf(want, sizeof(want), "SteamAPI_Steam%s_SteamAPI_v%03d", ifaces[i], old);
+            if (strstr(have, "_SteamAPI_v") && !dlsym(h, want)) mono_map_steam_fn(dmap, want, path, have);
+        }
     }
 }
 
@@ -114,7 +311,6 @@ static void *mono_load_lib(void) {
             if (getenv("ELF64_IO_LOG") || getenv("ELF64_TRACE"))
                 fprintf(stderr, "[mono] loaded native ARM64 Mono: %s\n", cands[i]);
             /* Map Windows P/Invoke steam_api64 -> Valve's native macOS libsteam_api.dylib */
-            typedef void (*DllMapFn)(void *, const char *, const char *, const char *, const char *);
             DllMapFn dmap = (DllMapFn)dlsym(h, "mono_dllmap_insert");
             const char *home = getenv("HOME");
             const char *steam_path = getenv("ELF64_STEAM_DYLIB");
@@ -128,6 +324,7 @@ static void *mono_load_lib(void) {
             if (dmap && steam_path && *steam_path && access(steam_path, R_OK) == 0) {
                 dmap(NULL, "steam_api64", NULL, steam_path, NULL);
                 dmap(NULL, "steam_api64.dll", NULL, steam_path, NULL);
+                mono_map_steam_compat(dmap, steam_path);
             }
             /* Optional generic DLL remap list: "name=/abs/path.dylib;name2=/abs/path2.dylib" */
             const char *extra_map = getenv("ELF64_DLLMAP");
@@ -147,9 +344,28 @@ static void *mono_load_lib(void) {
     return NULL;
 }
 
+/* Bridged Mono calls resolve their target every time and some run thousands of times per frame, so lookups
+ * are cached by the caller's string. The stored copy guards against a reused buffer holding another name. */
+typedef struct { const char *key; void *sym; char name[]; } MonoSymEntry;
+static _Atomic(MonoSymEntry *) g_mono_syms[1024];
+
 static void *mono_sym(const char *name) {
+    _Atomic(MonoSymEntry *) *slot = &g_mono_syms[(((uintptr_t)name * 0x9E3779B97F4A7C15ULL) >> 54) & 1023U];
+    MonoSymEntry *e = atomic_load_explicit(slot, memory_order_acquire);
+    if (e && e->key == name && strcmp(e->name, name) == 0) return e->sym;
     void *h = mono_load_lib();
-    return h ? dlsym(h, name) : NULL;
+    void *sym = h ? dlsym(h, name) : NULL;
+    if (sym && !e) { /* first come keeps the slot, so entries never have to be freed */
+        size_t n = strlen(name) + 1;
+        MonoSymEntry *fresh = (MonoSymEntry *)malloc(sizeof(*fresh) + n), *none = NULL;
+        if (fresh) {
+            fresh->key = name;
+            fresh->sym = sym;
+            memcpy(fresh->name, name, n);
+            if (!atomic_compare_exchange_strong(slot, &none, fresh)) free(fresh);
+        }
+    }
+    return sym;
 }
 
 static void mono_addressables_loaded(void *assembly, void *userdata) {
@@ -358,33 +574,174 @@ static void icall_find_in_asm(void *assembly, void *ud) {
     typedef void *(*DescNewFn)(const char *, int);
     typedef void *(*DescSearchFn)(void *, void *);
     typedef void  (*DescFreeFn)(void *);
+    typedef void *(*MethClassFn)(void *);
+    typedef const char *(*MethNameFn)(void *);
+    typedef void *(*ClsMethsFn)(void *, void **);
+    typedef uint32_t (*MethFlagsFn)(void *, uint32_t *);
     GetImgFn get_img = (GetImgFn)mono_sym("mono_assembly_get_image");
     DescNewFn dnew = (DescNewFn)mono_sym("mono_method_desc_new");
     DescSearchFn dsearch = (DescSearchFn)mono_sym("mono_method_desc_search_in_image");
     DescFreeFn dfree = (DescFreeFn)mono_sym("mono_method_desc_free");
+    MethClassFn mcls = (MethClassFn)mono_sym("mono_method_get_class");
+    MethNameFn mname = (MethNameFn)mono_sym("mono_method_get_name");
+    ClsMethsFn cmeths = (ClsMethsFn)mono_sym("mono_class_get_methods");
+    MethFlagsFn mflags = (MethFlagsFn)mono_sym("mono_method_get_flags");
     if (!get_img || !dnew || !dsearch || !dfree) return;
     void *img = get_img(assembly);
     if (!img) return;
     void *desc = dnew(ctx->desc_name, 1);
     if (!desc) return;
-    ctx->method = dsearch(desc, img);
+    void *hit = dsearch(desc, img);
     dfree(desc);
+    if (!hit) return;
+    /* When overloaded, prefer the internalcall method (iflags & 0x1000) over managed wrappers. */
+    if (!strchr(ctx->desc_name, '(') && mcls && mname && cmeths && mflags) {
+        uint32_t iflags = 0;
+        mflags(hit, &iflags);
+        if (!(iflags & 0x1000U)) {
+            const char *target = mname(hit);
+            void *klass = mcls(hit);
+            void *iter = NULL, *m = NULL;
+            while (klass && target && (m = cmeths(klass, &iter)) != NULL) {
+                const char *mn = mname(m);
+                if (!mn || strcmp(mn, target) != 0) continue;
+                uint32_t mi = 0;
+                mflags(m, &mi);
+                if (mi & 0x1000U) { hit = m; break; }
+            }
+        }
+    }
+    ctx->method = hit;
 }
 
-static void mono_icall_resolve_sig(MonoIcallSlot *sl) {
-    sl->sig_checked = 1;
-    if (!sl->name) return;
-    typedef void  (*AsmForEachFn)(void (*)(void *, void *), void *);
+static void mono_slot_set_signature(MonoIcallSlot *sl, void *method, int pinvoke) {
     typedef void *(*MethodSigFn)(void *);
     typedef int   (*SigHasThisFn)(void *);
     typedef void *(*SigGetParamsFn)(void *, void **);
     typedef void *(*SigGetRetFn)(void *);
-    AsmForEachFn foreach_asm = (AsmForEachFn)mono_sym("mono_assembly_foreach");
     MethodSigFn get_sig = (MethodSigFn)mono_sym("mono_method_signature");
     SigHasThisFn has_this = (SigHasThisFn)mono_sym("mono_signature_is_instance");
     SigGetParamsFn get_params = (SigGetParamsFn)mono_sym("mono_signature_get_params");
     SigGetRetFn get_ret = (SigGetRetFn)mono_sym("mono_signature_get_return_type");
-    if (!foreach_asm || !get_sig || !get_params) return;
+    int (*type_enum)(void *) = (int (*)(void *))mono_sym("mono_type_get_type");
+    void *sig = (get_sig && get_params) ? get_sig(method) : NULL;
+    if (!sig) return;
+    sl->result = mono_classify_type(get_ret ? get_ret(sig) : NULL);
+    int idx = 0;
+    if (has_this && has_this(sig)) {
+        sl->has_this = 1;
+        sl->args[idx++] = mono_classify_type(NULL);
+    }
+    void *iter = NULL;
+    void *pt = NULL;
+    while (idx < MONO_MAX_ICALL_ARGS && (pt = get_params(sig, &iter)) != NULL) {
+        MonoIcallType t = mono_classify_type(pt);
+        if (pinvoke && t.kind == IC_INT && t.size < 4 && type_enum && type_enum(pt) == 0x02)
+            t = (MonoIcallType){ IC_INT, 4, 4, 4 }; /* bool is marshalled as a Win32 BOOL */
+        sl->args[idx++] = t;
+    }
+    sl->nparams = idx;
+}
+
+static const void *mono_icall_tramp_ptr(size_t slot);
+
+/* ---- [DllImport] of a lifted plugin DLL ----
+ * The host Mono cannot dlopen a Windows DLL, so answer its loader fallback with the lifted module and
+ * hand out the same trampolines as internal calls, using the signature from the image's ImplMap table. */
+typedef struct { const char *module, *symbol; void *method; } PinvokeFindCtx;
+
+static int pinvoke_module_matches(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b);
+    if (la > 4 && !strcasecmp(a + la - 4, ".dll")) la -= 4;
+    if (lb > 4 && !strcasecmp(b + lb - 4, ".dll")) lb -= 4;
+    return la == lb && !strncasecmp(a, b, la);
+}
+
+static void pinvoke_find_in_asm(void *assembly, void *ud) {
+    PinvokeFindCtx *ctx = (PinvokeFindCtx *)ud;
+    typedef void *(*GetImgFn)(void *);
+    typedef const void *(*TableFn)(void *, int);
+    typedef int (*RowsFn)(const void *);
+    typedef void (*DecodeFn)(const void *, int, uint32_t *, int);
+    typedef const char *(*StringFn)(void *, uint32_t);
+    typedef void *(*GetMethodFn)(void *, uint32_t, void *);
+    GetImgFn get_img = (GetImgFn)mono_sym("mono_assembly_get_image");
+    TableFn table = (TableFn)mono_sym("mono_image_get_table_info");
+    RowsFn rows = (RowsFn)mono_sym("mono_table_info_get_rows");
+    DecodeFn decode = (DecodeFn)mono_sym("mono_metadata_decode_row");
+    StringFn str = (StringFn)mono_sym("mono_metadata_string_heap");
+    GetMethodFn get_method = (GetMethodFn)mono_sym("mono_get_method");
+    void *img = (!ctx->method && get_img) ? get_img(assembly) : NULL;
+    if (!img || !table || !rows || !decode || !str || !get_method) return;
+    const void *implmap = table(img, 0x1c), *modref = table(img, 0x1a);
+    int n = implmap ? rows(implmap) : 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t col[4], mod[1]; /* flags, member forwarded, import name, import scope */
+        decode(implmap, i, col, 4);
+        if (strcmp(str(img, col[2]), ctx->symbol) != 0 || !(col[1] & 1) || !col[3]) continue;
+        decode(modref, (int)col[3] - 1, mod, 1);
+        if (!pinvoke_module_matches(str(img, mod[0]), ctx->module)) continue;
+        ctx->method = get_method(img, 0x06000000U | (col[1] >> 1), NULL);
+        if (ctx->method) return;
+    }
+}
+
+static void *pinvoke_load(const char *name, int flags, char **err, void *ud) {
+    (void)flags; (void)err; (void)ud;
+    if (!name) return NULL;
+    const char *base = name;
+    for (const char *q = name; *q; q++) if (*q == '/' || *q == '\\') base = q + 1;
+    for (size_t i = 0; i < g_rt_module_count; i++)
+        if (pinvoke_module_matches(base, g_rt_modules[i].name)) return (void *)&g_rt_modules[i];
+    return NULL;
+}
+
+static void *pinvoke_symbol(void *handle, const char *name, char **err, void *ud) {
+    (void)err; (void)ud;
+    size_t mi = 0;
+    while (mi < g_rt_module_count && (void *)&g_rt_modules[mi] != handle) mi++;
+    if (mi == g_rt_module_count || !name) return NULL;
+    uint64_t target = rt_lookup_export_in_module(g_rt_modules[mi].map_addr, name);
+    if (!target || !rt_is_lifted_code(target)) return NULL;
+    char key[320];
+    snprintf(key, sizeof(key), "%s!%s", g_rt_modules[mi].name, name);
+    pthread_mutex_lock(&g_mono_mu);
+    for (size_t i = 0; i < g_mono_icall_count; i++) {
+        if (g_mono_icalls[i].target == target && g_mono_icalls[i].name && !strcmp(g_mono_icalls[i].name, key)) {
+            pthread_mutex_unlock(&g_mono_mu);
+            return (void *)(uintptr_t)mono_icall_tramp_ptr(i);
+        }
+    }
+    pthread_mutex_unlock(&g_mono_mu);
+
+    typedef void  (*AsmForEachFn)(void (*)(void *, void *), void *);
+    AsmForEachFn foreach_asm = (AsmForEachFn)mono_sym("mono_assembly_foreach");
+    PinvokeFindCtx ctx = { g_rt_modules[mi].name, name, NULL };
+    if (foreach_asm) foreach_asm(pinvoke_find_in_asm, &ctx);
+    if (!ctx.method) return NULL;
+    MonoIcallSlot sl = { .target = target, .name = strdup(key), .sig_checked = 1 };
+    mono_slot_set_signature(&sl, ctx.method, 1);
+    pthread_mutex_lock(&g_mono_mu);
+    size_t slot = g_mono_icall_count;
+    if (slot < MONO_MAX_ICALLS) { g_mono_icalls[slot] = sl; g_mono_icall_count++; }
+    pthread_mutex_unlock(&g_mono_mu);
+    return slot < MONO_MAX_ICALLS ? (void *)(uintptr_t)mono_icall_tramp_ptr(slot) : NULL;
+}
+
+static void mono_register_pinvoke_loader(void) {
+    static int done;
+    typedef void *(*RegFn)(void *(*)(const char *, int, char **, void *), void *(*)(void *, const char *, char **, void *),
+                           void *(*)(void *, void *), void *);
+    RegFn reg = done ? NULL : (RegFn)mono_sym("mono_dl_fallback_register");
+    done = 1;
+    if (reg) reg(pinvoke_load, pinvoke_symbol, NULL, NULL);
+}
+
+static void mono_icall_find_sig(MonoIcallSlot *sl) {
+    if (!sl->name) return;
+    typedef void  (*AsmForEachFn)(void (*)(void *, void *), void *);
+    AsmForEachFn foreach_asm = (AsmForEachFn)mono_sym("mono_assembly_foreach");
+    if (!foreach_asm) return;
 
     /* mono_add_internal_call uses "Ns.Type::Method"; mono_method_desc_new expects single ':'. */
     char dbuf[512];
@@ -400,21 +757,22 @@ static void mono_icall_resolve_sig(MonoIcallSlot *sl) {
 
     IcallFindCtx ctx = { dbuf, NULL };
     foreach_asm(icall_find_in_asm, &ctx);
-    if (!ctx.method) return;
-    void *sig = get_sig(ctx.method);
-    if (!sig) return;
-    sl->result = mono_classify_type(get_ret ? get_ret(sig) : NULL);
-    int idx = 0;
-    if (has_this && has_this(sig)) {
-        sl->has_this = 1;
-        sl->args[idx++] = mono_classify_type(NULL);
+    if (ctx.method) mono_slot_set_signature(sl, ctx.method, 0);
+}
+/* Job workers can make the first call of an internal call at the same moment, so the signature is built aside
+ * and sig_checked is only set once the slot holds all of it. */
+static void mono_icall_resolve_sig(MonoIcallSlot *sl) {
+    MonoIcallSlot full = { .target = sl->target, .name = sl->name };
+    mono_icall_find_sig(&full);
+    pthread_mutex_lock(&g_mono_mu);
+    if (!sl->sig_checked) {
+        sl->has_this = full.has_this;
+        sl->nparams = full.nparams;
+        sl->result = full.result;
+        memcpy(sl->args, full.args, sizeof(sl->args));
+        __atomic_store_n(&sl->sig_checked, 1, __ATOMIC_RELEASE);
     }
-    void *iter = NULL;
-    void *pt = NULL;
-    while (idx < MONO_MAX_ICALL_ARGS && (pt = get_params(sig, &iter)) != NULL) {
-        sl->args[idx++] = mono_classify_type(pt);
-    }
-    sl->nparams = idx;
+    pthread_mutex_unlock(&g_mono_mu);
 }
 
 static inline void w64_put_slot(CPU64 *c, uint64_t frame_rsp, int slot, uint64_t val, int is_xmm, Xmm128 fv) {
@@ -446,7 +804,7 @@ void mono_icall_bridge_call(uint64_t slot, const uint64_t *gprs, const Xmm128 *f
     if (slot >= MONO_MAX_ICALLS) return;
     MonoIcallSlot *sl = &g_mono_icalls[slot];
     if (!sl->target) return;
-    if (!sl->sig_checked) mono_icall_resolve_sig(sl);
+    if (!__atomic_load_n(&sl->sig_checked, __ATOMIC_ACQUIRE)) mono_icall_resolve_sig(sl);
 
 
     CPU64 *c = g_mono_tls_cpu;
@@ -556,20 +914,44 @@ void mono_icall_bridge_call(uint64_t slot, const uint64_t *gprs, const Xmm128 *f
     push64(c, 0xDEADBEEFULL);
     rt_call(c, sl->target);
 
-    /* Unity 6 Application.get_*Path_Injected returns "C:/..." UTF-16 in out ManagedSpanWrapper;
-     * strip "C:" in-place so POSIX Mono File/Directory APIs open the real macOS path cleanly. */
+    /* Unity 2022/6 Application.get_*Path[_Injected] returns "C:/..." UTF-16;
+     * strip "C:" so POSIX Mono File/Directory APIs open the real macOS path cleanly. */
     if (sl->name && strncmp(sl->name, "UnityEngine.Application::get_", 29) == 0 &&
-        strstr(sl->name, "Path_Injected") != NULL && gprs[0]) {
-        uint64_t sw = gprs[0];
-        uint64_t beg = R64(sw);
-        uint32_t len = R32(sw + 8ULL);
-        if (beg && len >= 3 && len < 4096) {
-            uint16_t *u = (uint16_t *)(uintptr_t)beg;
-            if (((u[0] == 'C' || u[0] == 'c') && u[1] == ':') && (u[2] == '/' || u[2] == '\\')) {
-                memmove(u, u + 2, (size_t)(len - 2) * sizeof(uint16_t));
-                len -= 2;
-                for (uint32_t i = 0; i < len; i++) if (u[i] == '\\') u[i] = '/';
-                W32(sw + 8ULL, len);
+        strstr(sl->name, "Path") != NULL) {
+        if (strstr(sl->name, "Path_Injected") != NULL && gprs[0]) {
+            uint64_t sw = gprs[0];
+            uint64_t beg = R64(sw);
+            uint32_t len = R32(sw + 8ULL);
+            if (beg && len >= 3 && len < 4096) {
+                uint16_t *u = (uint16_t *)(uintptr_t)beg;
+                if (((u[0] == 'C' || u[0] == 'c') && u[1] == ':') && (u[2] == '/' || u[2] == '\\')) {
+                    memmove(u, u + 2, (size_t)(len - 2) * sizeof(uint16_t));
+                    len -= 2;
+                    for (uint32_t i = 0; i < len; i++) if (u[i] == '\\') u[i] = '/';
+                    W32(sw + 8ULL, len);
+                }
+            }
+        } else if (c->rax && rk == IC_INT) {
+            typedef void *(*StrNew16Fn)(void *, const uint16_t *, int32_t);
+            typedef void *(*DomGetFn)(void);
+            typedef uint16_t *(*StrCharsFn)(void *);
+            typedef int32_t (*StrLenFn)(void *);
+            StrNew16Fn snew = (StrNew16Fn)mono_sym("mono_string_new_utf16");
+            DomGetFn dget = (DomGetFn)mono_sym("mono_domain_get");
+            StrCharsFn schars = (StrCharsFn)mono_sym("mono_string_chars");
+            StrLenFn slen = (StrLenFn)mono_sym("mono_string_length");
+            void *ms = (void *)(uintptr_t)c->rax;
+            if (snew && dget && schars && slen) {
+                uint16_t *u = schars(ms);
+                int32_t len = slen(ms);
+                if (u && len >= 3 && len < 4096 &&
+                    ((u[0] == 'C' || u[0] == 'c') && u[1] == ':') && (u[2] == '/' || u[2] == '\\')) {
+                    uint16_t tmp[4096];
+                    int32_t nlen = len - 2;
+                    for (int32_t i = 0; i < nlen; i++) tmp[i] = (u[i + 2] == '\\') ? '/' : u[i + 2];
+                    void *fixed = snew(dget(), tmp, nlen);
+                    if (fixed) c->rax = (uint64_t)(uintptr_t)fixed;
+                }
             }
         }
     }
@@ -673,8 +1055,13 @@ static void m_jit_init_version(CPU64 *c, void *ud) {
     if (!fn) { c->rax = 0; return; }
     mono_sanitize_gc_params();
     g_mono_tls_cpu = c;
+    const char *trace = getenv("ELF64_MONO_TRACE"); /* e.g. "M:Namespace.Class:Method" (mono --trace syntax) */
+    typedef int (*TraceFn)(const char *);
+    TraceFn set_trace = (trace && *trace) ? (TraceFn)mono_sym("mono_jit_set_trace_options") : NULL;
+    if (set_trace && !set_trace(trace)) fprintf(stderr, "mono_bridge64: bad ELF64_MONO_TRACE\n");
     c->rax = fn((const char *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx);
     mono_register_compat_icalls();
+    mono_register_pinvoke_loader();
 }
 static void m_init_sanitize(CPU64 *c, void *ud) {
     mono_sanitize_gc_params();
@@ -702,7 +1089,8 @@ static void m_set_dirs(CPU64 *c, void *ud) {
 
 static size_t mono_prepend_host_bcl(char *out, size_t out_sz) {
     if (!g_mono_bcl_dir[0]) return 0;
-    int n = snprintf(out, out_sz, "%s:%s/Facades", g_mono_bcl_dir, g_mono_bcl_dir);
+    const char *corlib = mono_unity_corlib_dir();
+    int n = snprintf(out, out_sz, "%s%s%s:%s/Facades", corlib, *corlib ? ":" : "", g_mono_bcl_dir, g_mono_bcl_dir);
     return (n > 0 && (size_t)n < out_sz) ? (size_t)n : 0;
 }
 
@@ -1226,11 +1614,14 @@ static void m_unity_type_is_pointer(CPU64 *c, void *ud) {
     Fn fn = (Fn)mono_sym("mono_type_get_type");
     c->rax = (fn && c->rcx && fn((void *)(uintptr_t)c->rcx) == 0x0F) ? 1ULL : 0ULL;
 }
-static void m_unity_type_is_static(CPU64 *c, void *ud) {
+static void m_type_get_attrs(CPU64 *c, void *ud) {
     (void)ud;
-    typedef int (*Fn)(void *);
-    Fn fn = (Fn)mono_sym("mono_type_get_attrs");
-    c->rax = (fn && c->rcx && (fn((void *)(uintptr_t)c->rcx) & 0x0010)) ? 1ULL : 0ULL;
+    /* In Mono 6.14 MonoType, attrs occupies the low 16 bits at +0x8 (type byte is +0xa). */
+    c->rax = c->rcx ? (uint64_t)*(const uint16_t *)(uintptr_t)(c->rcx + 8ULL) : 0ULL;
+}
+static void m_unity_type_is_static(CPU64 *c, void *ud) {
+    m_type_get_attrs(c, ud);
+    c->rax = (c->rax & 0x0010ULL) ? 1ULL : 0ULL;
 }
 static void m_custom_attrs_get_attrs(CPU64 *c, void *ud) {
     (void)ud;
@@ -1334,7 +1725,8 @@ void rt_register_mono_bridge64(void) {
     REG("unity_mono_method_is_generic", m_unity_method_is_generic, NULL);
     REG("unity_mono_method_is_inflated", m_unity_method_is_inflated, NULL);
     REG("unity_mono_reflection_method_get_method", m_unity_reflection_method_get_method, NULL);
-    ALIAS("mono_unity_jit_cleanup", "mono_jit_cleanup");
+    /* shortcut: skip Unity jit cleanup under SGen because mono_jit_cleanup forces a full major GC over unbarriered C++ writes */
+    REG("mono_unity_jit_cleanup", m_ret0, NULL);
     ALIAS("mono_unity_class_get", "mono_class_get");
     REG("mono_unity_class_get_checked", m_unity_class_get_checked, NULL);
     ALIAS("mono_unity_class_get_data_size", "mono_class_data_size");
@@ -1393,6 +1785,7 @@ void rt_register_mono_bridge64(void) {
     REG("mono_unity_managed_callstack", m_ret0, NULL);
     REG("mono_unity_type_get_name_full_chunked", m_ret0, NULL);
     REG("mono_unity_type_is_pointer_type", m_unity_type_is_pointer, NULL);
+    REG("mono_type_get_attrs", m_type_get_attrs, NULL);
     REG("mono_unity_type_is_static", m_unity_type_is_static, NULL);
     REG("mono_unity_assembly_mempool_chunk_foreach", m_ret0, NULL);
     REG("mono_unity_domain_mempool_chunk_foreach", m_ret0, NULL);
@@ -1416,6 +1809,8 @@ void rt_register_mono_bridge64(void) {
     REG("mono_gchandle_free_v2", m_gchandle_free_v2, NULL);
     REG("mono_gchandle_is_in_domain_v2", m_ret1, NULL);
     REG("mono_set_find_plugin_callback", m_ret0, NULL);
+    REG("mono_dl_fallback_register", m_ret0, NULL);
+    REG("mono_dl_fallback_unregister", m_ret0, NULL);
     REG("mono_thread_has_sufficient_execution_stack", m_ret1, NULL);
     REG("mono_thread_pool_cleanup", m_ret0, NULL);
     REG("mono_thread_pop_appdomain_ref", m_ret0, NULL);

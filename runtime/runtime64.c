@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include "runtime64.h"
 
 #include <dlfcn.h>
@@ -272,8 +273,18 @@ typedef struct {
     sigjmp_buf *jb;
     uint64_t    rbx, rsp, rbp, rsi, rdi, r12, r13, r14, r15;
     uint32_t    mxcsr;
+    int         seh_cnt; /* guest functions with a handler active at the setjmp */
     Xmm128      xmm[10]; /* xmm6..xmm15 */
 } RTJmpSlot;
+
+typedef struct {
+    uint64_t    fn_addr;
+    uint64_t    rsp_entry;
+    sigjmp_buf *jb;
+} RTSehFrame;
+#define RT_MAX_SEH 256
+static _Thread_local RTSehFrame tls_seh[RT_MAX_SEH];
+static _Thread_local int        tls_seh_cnt = 0;
 
 #define RT_MAX_JMPS 64
 static __thread RTJmpSlot tls_jmps[RT_MAX_JMPS];
@@ -295,6 +306,7 @@ void rt_setjmp_save(uint64_t jmpbuf_va, sigjmp_buf *jb, const CPU64 *c) {
     s->rsi = c->rsi; s->rdi = c->rdi;
     s->r12 = c->r12; s->r13 = c->r13; s->r14 = c->r14; s->r15 = c->r15;
     s->mxcsr = c->mxcsr;
+    s->seh_cnt = tls_seh_cnt;
     for (int k = 0; k < 10; k++) s->xmm[k] = c->xmm[6 + k];
 }
 
@@ -306,6 +318,7 @@ int rt_longjmp_unwind(CPU64 *c, uint64_t jmpbuf_va, uint64_t val) {
             c->rsi = s.rsi; c->rdi = s.rdi;
             c->r12 = s.r12; c->r13 = s.r13; c->r14 = s.r14; c->r15 = s.r15;
             c->mxcsr = s.mxcsr;
+            if (s.seh_cnt < tls_seh_cnt) tls_seh_cnt = s.seh_cnt; /* the frames jumped over are gone */
             for (int k = 0; k < 10; k++) c->xmm[6 + k] = s.xmm[k];
             siglongjmp(*s.jb, val ? (int)val : 1);
         }
@@ -313,14 +326,6 @@ int rt_longjmp_unwind(CPU64 *c, uint64_t jmpbuf_va, uint64_t val) {
     return 0;
 }
 
-typedef struct {
-    uint64_t    fn_addr;
-    uint64_t    rsp_entry;
-    sigjmp_buf *jb;
-} RTSehFrame;
-#define RT_MAX_SEH 256
-static _Thread_local RTSehFrame tls_seh[RT_MAX_SEH];
-static _Thread_local int        tls_seh_cnt = 0;
 
 int rt_seh_push(uint64_t fn_addr, uint64_t rsp_entry, sigjmp_buf *jb) {
     if (tls_seh_cnt >= RT_MAX_SEH) return -1;
@@ -502,6 +507,41 @@ static void init_data_imports(char **argv, char **envp) {
 }
 #endif
 
+/* Guest stacks, so VirtualQuery can describe them. Lock-free: a garbage collector looks them up
+ * while every other thread is suspended. */
+#define GUEST_STACK_MAX 4096
+static struct { _Atomic uint64_t lo; _Atomic uint64_t size; } g_guest_stacks[GUEST_STACK_MAX];
+static void guest_stack_add(uint64_t lo, uint64_t size) {
+    for (size_t i = 0; i < GUEST_STACK_MAX; i++) {
+        uint64_t none = 0;
+        if (atomic_compare_exchange_strong(&g_guest_stacks[i].lo, &none, lo)) {
+            atomic_store(&g_guest_stacks[i].size, size);
+            return;
+        }
+    }
+}
+/* Stacks that recently went away, to name them when something still reads one. */
+static struct { uint64_t lo, size; } g_dead_stacks[64];
+static _Atomic uint32_t g_dead_stack_n;
+static void guest_stack_remove(uint64_t lo) {
+    uint32_t dead = atomic_fetch_add(&g_dead_stack_n, 1) % 64U;
+    uint64_t dead_size = 0;
+    if (rt_find_guest_stack(lo, &g_dead_stacks[dead].lo, &dead_size)) g_dead_stacks[dead].size = dead_size - lo;
+    for (size_t i = 0; lo && i < GUEST_STACK_MAX; i++) {
+        if (atomic_load(&g_guest_stacks[i].lo) != lo) continue;
+        atomic_store(&g_guest_stacks[i].size, 0);
+        atomic_store(&g_guest_stacks[i].lo, 0);
+        return;
+    }
+}
+int rt_find_guest_stack(uint64_t addr, uint64_t *lo, uint64_t *hi) {
+    for (size_t i = 0; i < GUEST_STACK_MAX; i++) {
+        uint64_t b = atomic_load(&g_guest_stacks[i].lo), n = atomic_load(&g_guest_stacks[i].size);
+        if (b && addr >= b && addr - b < n) { *lo = b; *hi = b + n; return 1; }
+    }
+    return 0;
+}
+
 typedef struct {
     void     *stack_base;
     size_t    stack_size;
@@ -548,6 +588,7 @@ void rt_init_thread_cpu(CPU64 *c, size_t stack_size) {
     if (!ta) abort();
     ta->stack_base = stk;
     ta->stack_size = stack_size;
+    guest_stack_add((uint64_t)(uintptr_t)stk, stack_size);
 
     /* Allocate Variant II TLS block: [static_tls_bytes][TCB (>= 0x100 bytes)]. */
     size_t tls_sz = (size_t)((g_rt_total_tls_size + 63ULL) & ~63ULL);
@@ -642,6 +683,7 @@ void rt_destroy_thread_cpu(CPU64 *c) {
     free(ta->peb);
     free(ta->teb);
     free(ta->tls_mem);
+    guest_stack_remove((uint64_t)(uintptr_t)ta->stack_base);
     if (ta->stack_base && ta->stack_size) munmap(ta->stack_base, ta->stack_size);
     free(ta);
 }
@@ -653,8 +695,52 @@ __attribute__((weak)) void rt_register_mono_bridge64(void) {}
 
 static int g_trace = 0;
 
+_Atomic size_t g_rt_dlls_attached;
+
+__attribute__((weak)) int rt_seh_memory_fault(CPU64 *c, uint64_t fn_va, uint64_t fault_va, int is_write) {
+    (void)c; (void)fn_va; (void)fault_va; (void)is_write;
+    return 0;
+}
+
+/* Guest address of the lifted function that contains a host pc, or 0 when the pc is in the runtime. */
+static uint64_t lifted_fn_at_host_pc(uint64_t pc) {
+    Dl_info di;
+    if (!dladdr((void *)(uintptr_t)pc, &di) || !di.dli_saddr) return 0;
+    for (size_t i = 0; i < g_rt_func_count; i++)
+        if ((uint64_t)(uintptr_t)g_rt_funcs[i].fn == (uint64_t)(uintptr_t)di.dli_saddr) return g_rt_funcs[i].addr;
+    return 0;
+}
+
+static int fault_to_guest_exception(int sig, const siginfo_t *info, const ucontext_t *uc) {
+#if defined(__aarch64__) && defined(__APPLE__)
+    CPU64 *c = g_tls_cpu;
+    if ((sig != SIGSEGV && sig != SIGBUS) || !c || !info || !uc || !g_rt_is_win64) return 0;
+    uint64_t fn_va = lifted_fn_at_host_pc((uint64_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss));
+    if (!fn_va) return 0;
+    /* A handler that takes the exception leaves by siglongjmp: the signal must not stay blocked. */
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGSEGV);
+    sigaddset(&set, SIGBUS);
+    pthread_sigmask(SIG_UNBLOCK, &set, NULL);
+    static _Atomic int reported;
+    if (atomic_fetch_add(&reported, 1) < 4) {
+        uint64_t va = (uint64_t)(uintptr_t)info->si_addr;
+        const char *what = "";
+        for (int i = 0; i < 64; i++)
+            if (va - g_dead_stacks[i].lo < g_dead_stacks[i].size) what = " (stack of a finished thread)";
+        fprintf(stderr, "x64-mac-recomp: memory fault at 0x%llx in guest function 0x%llx%s, offered to its handlers\n",
+                (unsigned long long)va, (unsigned long long)fn_va, what);
+    }
+    return rt_seh_memory_fault(c, fn_va, (uint64_t)(uintptr_t)info->si_addr, (uc->uc_mcontext->__es.__esr & 0x40U) != 0);
+#else
+    (void)sig; (void)info; (void)uc;
+    return 0;
+#endif
+}
+
 static void rt_crash_handler(int sig, siginfo_t *info, void *uctx) {
-    (void)uctx;
+    if (fault_to_guest_exception(sig, info, (const ucontext_t *)uctx)) return;
     fprintf(stderr, "\n=== x64-mac-recomp CRASH sig=%d fault_addr=%p ===\n",
             sig, info ? info->si_addr : NULL);
     CPU64 *c = g_tls_cpu;

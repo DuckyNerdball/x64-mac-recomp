@@ -208,6 +208,7 @@ static void w_GetTimeZoneInformation(CPU64 *c, void *ud) {
 #define MAX_WIN_FLS 128
 static pthread_key_t   g_fls_keys[MAX_WIN_FLS];
 static int             g_fls_used[MAX_WIN_FLS];
+static uint64_t        g_fls_callback[MAX_WIN_FLS]; /* run with the thread's value when the thread ends */
 static pthread_mutex_t g_fls_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void w_FlsAlloc(CPU64 *c, void *ud) {
@@ -216,6 +217,7 @@ static void w_FlsAlloc(CPU64 *c, void *ud) {
     for (int i = 0; i < MAX_WIN_FLS; i++) {
         if (!g_fls_used[i]) {
             g_fls_used[i] = 1;
+            g_fls_callback[i] = c->rcx;
             pthread_key_create(&g_fls_keys[i], NULL);
             pthread_mutex_unlock(&g_fls_mu);
             c->rax = (uint64_t)i;
@@ -245,8 +247,67 @@ static void w_FlsFree(CPU64 *c, void *ud) {
     if (idx < MAX_WIN_FLS && g_fls_used[idx]) {
         pthread_key_delete(g_fls_keys[idx]);
         g_fls_used[idx] = 0;
+        g_fls_callback[idx] = 0;
         c->rax = 1;
     } else c->rax = 0;
+}
+/* End of a guest thread: hand each FLS value to its callback, as Windows does. IL2CPP relies on it to
+ * unregister the thread from the garbage collector before its stack goes away. */
+static void run_fls_callbacks(CPU64 *c) {
+    int halted = c->halted;
+    c->halted = 0;
+    for (int i = 0; i < MAX_WIN_FLS; i++) {
+        pthread_mutex_lock(&g_fls_mu);
+        uint64_t cb = g_fls_used[i] ? g_fls_callback[i] : 0;
+        uint64_t value = cb ? (uint64_t)(uintptr_t)pthread_getspecific(g_fls_keys[i]) : 0;
+        if (value) pthread_setspecific(g_fls_keys[i], NULL);
+        pthread_mutex_unlock(&g_fls_mu);
+        if (value) rt_invoke_win64(c, cb, value, 0, 0, 0, 0, 0);
+    }
+    c->halted = halted;
+}
+
+/* DLL_THREAD_ATTACH / DLL_THREAD_DETACH for guest libraries: the PE TLS callbacks of a module (C++ thread_local
+ * constructors and destructors), then its DllMain. */
+static pthread_mutex_t g_loader_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER; /* Windows serialises these calls too */
+static uint8_t         g_thread_calls_off[256];                           /* DisableThreadLibraryCalls */
+
+static void dll_thread_notify(CPU64 *c, size_t i, uint32_t reason) {
+    if (i < sizeof(g_thread_calls_off) && g_thread_calls_off[i]) return;
+    uint64_t mod = g_rt_dll_inits[i].hmodule, size = 0;
+    for (size_t m = 0; m < g_rt_module_count; m++)
+        if (g_rt_modules[m].map_addr == mod) size = g_rt_modules[m].mem_size;
+    for (size_t t = 0; t < g_rt_init_array_count; t++)
+        if (g_rt_init_array[t] - mod < size) rt_invoke_win64(c, g_rt_init_array[t], mod, reason, 0, 0, 0, 0);
+    rt_invoke_win64(c, g_rt_dll_inits[i].entry, mod, reason, 0, 0, 0, 0);
+}
+
+size_t win32_guest_thread_attach(CPU64 *c) {
+    pthread_mutex_lock(&g_loader_mu);
+    size_t n = g_rt_dlls_attached; /* a library still being initialised must not hear about threads */
+    for (size_t i = 0; i < n; i++) dll_thread_notify(c, i, 2);
+    pthread_mutex_unlock(&g_loader_mu);
+    return n;
+}
+
+void win32_guest_thread_detach(CPU64 *c, size_t attached) {
+    int halted = c->halted; /* set when the thread ended through ExitThread */
+    c->halted = 0;
+    run_fls_callbacks(c);
+    pthread_mutex_lock(&g_loader_mu);
+    for (size_t i = attached; i-- > 0;) dll_thread_notify(c, i, 3);
+    pthread_mutex_unlock(&g_loader_mu);
+    c->halted = halted;
+}
+
+static void w_DisableThreadLibraryCalls(CPU64 *c, void *ud) {
+    (void)ud;
+    c->rax = 0;
+    for (size_t i = 0; i < g_rt_dll_init_count && i < sizeof(g_thread_calls_off); i++) {
+        if (g_rt_dll_inits[i].hmodule != c->rcx) continue;
+        g_thread_calls_off[i] = 1;
+        c->rax = 1;
+    }
 }
 
 /* ---- SRWLock, ConditionVariable, InitOnce, SList (lock-free fast lookup) ---- */
@@ -363,6 +424,33 @@ static void w_WakeConditionVariable(CPU64 *c, void *ud)      { (void)ud; pthread
 static void w_WakeAllConditionVariable(CPU64 *c, void *ud)   { (void)ud; pthread_cond_broadcast(get_cv(c->rcx)); }
 extern pthread_mutex_t *win32_lookup_cs(uint64_t addr);
 extern void win32_set_last_error(uint32_t err);
+/* Record why a file call on `px` failed. .NET reads GetLastError()==0 after a failed
+ * GetFileAttributesEx as "the file exists", so every failure path must report something. */
+static void fs_fail(const char *px) {
+    int e = errno;
+    uint32_t w;
+    switch (e) {
+    case EACCES: case EPERM: case EISDIR: w = 5U; break; /* ERROR_ACCESS_DENIED */
+    case EEXIST:       w = 183U; break; /* ERROR_ALREADY_EXISTS */
+    case ENOTEMPTY:    w = 145U; break; /* ERROR_DIR_NOT_EMPTY */
+    case ENOSPC:       w = 112U; break; /* ERROR_DISK_FULL */
+    case ENAMETOOLONG: w = 206U; break; /* ERROR_FILENAME_EXCED_RANGE */
+    case ENOTDIR:      w = 3U; break;
+    case ENOENT: {     /* a missing leaf is FILE_NOT_FOUND, a missing directory PATH_NOT_FOUND */
+        char dir[1024];
+        struct stat st;
+        snprintf(dir, sizeof(dir), "%s", px ? px : "");
+        size_t n = strlen(dir);
+        while (n > 1 && dir[n - 1] == '/') dir[--n] = 0;
+        char *sl = strrchr(dir, '/');
+        if (sl && sl != dir) *sl = 0;
+        w = (!sl || sl == dir || stat(dir, &st) == 0) ? 2U : 3U;
+        break;
+    }
+    default: w = 2U; break;
+    }
+    win32_set_last_error(w);
+}
 static void sleep_cv_with_mutex(CPU64 *c, pthread_mutex_t *mu) {
     uint32_t ms = (uint32_t)c->r8;
     int rc;
@@ -521,7 +609,6 @@ static void w_GetStartupInfoW(CPU64 *c, void *ud) {
 static void w_GetCurrentProcess(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)-1LL; }
 static void w_GetCurrentThread(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)-2LL; }
 static void w_GetCurrentProcessorNumber(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
-static void w_GetThreadId(CPU64 *c, void *ud) { (void)ud; c->rax = c->rcx ? (uint32_t)c->rcx : 1U; }
 static void w_EncodePointer(CPU64 *c, void *ud)     { (void)ud; c->rax = c->rcx; }
 static void w_DecodePointer(CPU64 *c, void *ud)     { (void)ud; c->rax = c->rcx; }
 static void w_IsDebuggerPresent(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
@@ -613,11 +700,11 @@ static void w_SwitchToThread(CPU64 *c, void *ud) { (void)ud; sched_yield(); c->r
 static void w_SleepEx(CPU64 *c, void *ud) { (void)ud; usleep((useconds_t)c->rcx * 1000U); c->rax = 0; }
 static void w_TerminateProcess(CPU64 *c, void *ud) {
     (void)ud;
-    if (getenv("ELF64_TRACE")) {
+    if (getenv("ELF64_TRACE") || getenv("ELF64_EXIT_TRACE")) {
         fprintf(stderr, "[win32] TerminateProcess(code=%d) caller=0x%llx\n",
                 (int)c->rdx, (unsigned long long)R64(c->rsp));
-        void *bt[16];
-        int n = backtrace(bt, 16);
+        void *bt[64];
+        int n = backtrace(bt, 64);
         backtrace_symbols_fd(bt, n, 2);
     }
     c->exit_code = (int)c->rdx; c->halted = 1; c->rax = 1;
@@ -670,7 +757,7 @@ static uint32_t posix_stat_attrs(const char *path) {
     char px[1024];
     win_path_to_posix(path, px, sizeof(px));
     struct stat st;
-    if (stat(px, &st) != 0) return 0xFFFFFFFFU;
+    if (stat(px, &st) != 0) { fs_fail(px); return 0xFFFFFFFFU; }
     return S_ISDIR(st.st_mode) ? 0x10U : 0x80U;
 }
 static void w_GetFileAttributesA(CPU64 *c, void *ud) {
@@ -690,39 +777,38 @@ static void w_PathFileExistsW(CPU64 *c, void *ud) {
     w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     c->rax = (posix_stat_attrs(u8) != 0xFFFFFFFFU) ? 1U : 0U;
 }
+/* WIN32_FILE_ATTRIBUTE_DATA */
+static uint64_t fill_attribute_data(const char *px, uint64_t out) {
+    struct stat st;
+    if (stat(px, &st) != 0) { fs_fail(px); return 0; }
+    if (out) {
+        W32(out + 0, S_ISDIR(st.st_mode) ? 0x10U : 0x80U);
+        W64(out + 4, unix_to_filetime(st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec));
+        W64(out + 12, unix_to_filetime(st.st_atimespec.tv_sec, st.st_atimespec.tv_nsec));
+        W64(out + 20, unix_to_filetime(st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec));
+        W32(out + 28, S_ISDIR(st.st_mode) ? 0U : (uint32_t)((uint64_t)st.st_size >> 32));
+        W32(out + 32, S_ISDIR(st.st_mode) ? 0U : (uint32_t)st.st_size);
+    }
+    return 1;
+}
 static void w_GetFileAttributesExA(CPU64 *c, void *ud) {
     (void)ud;
     char px[1024];
     win_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
-    struct stat st;
-    if (stat(px, &st) != 0) { c->rax = 0; return; }
-    if (c->r8) {
-        memset((void *)(uintptr_t)c->r8, 0, 36);
-        W32(c->r8 + 0, S_ISDIR(st.st_mode) ? 0x10U : 0x80U);
-        W32(c->r8 + 28, (uint32_t)((uint64_t)st.st_size >> 32));
-        W32(c->r8 + 32, (uint32_t)st.st_size);
-    }
-    c->rax = 1;
+    c->rax = fill_attribute_data(px, c->r8);
 }
 static void w_GetFileAttributesExW(CPU64 *c, void *ud) {
     (void)ud;
     char u8[1024], px[1024];
     w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     win_path_to_posix(u8, px, sizeof(px));
-    struct stat st;
-    if (stat(px, &st) != 0) { c->rax = 0; return; }
-    if (c->r8) {
-        memset((void *)(uintptr_t)c->r8, 0, 36);
-        W32(c->r8 + 0, S_ISDIR(st.st_mode) ? 0x10U : 0x80U);
-        W32(c->r8 + 28, (uint32_t)((uint64_t)st.st_size >> 32));
-        W32(c->r8 + 32, (uint32_t)st.st_size);
-    }
-    c->rax = 1;
+    c->rax = fill_attribute_data(px, c->r8);
 }
 static void w_CreateDirectoryA(CPU64 *c, void *ud) {
     (void)ud;
     char px[1024]; win_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
     c->rax = (mkdir(px, 0755) == 0 || errno == EEXIST) ? 1 : 0;
+    if (!c->rax) fs_fail(px);
 }
 static void w_CreateDirectoryW(CPU64 *c, void *ud) {
     (void)ud;
@@ -732,6 +818,7 @@ static void w_CreateDirectoryW(CPU64 *c, void *ud) {
         if (*p == '/') { *p = '\0'; mkdir(px, 0755); *p = '/'; }
     }
     c->rax = (mkdir(px, 0755) == 0 || errno == EEXIST) ? 1 : 0;
+    if (!c->rax) fs_fail(px);
 }
 static void w_GetTempPathA(CPU64 *c, void *ud) {
     (void)ud;
@@ -760,7 +847,7 @@ static uint64_t open_win_file(const char *path, uint32_t access, uint32_t disp) 
     if (getenv("ELF64_TRACE")) {
         fprintf(stderr, "[fs] open('%s', flags=0x%x) -> fd=%d\n", px, flags, fd);
     }
-    if (fd < 0) { win32_set_last_error((errno == EACCES) ? 5U : 2U); return WIN32_INVALID_HANDLE; }
+    if (fd < 0) { if (errno == EEXIST) win32_set_last_error(80U /* ERROR_FILE_EXISTS */); else fs_fail(px); return WIN32_INVALID_HANDLE; }
     win32_set_last_error(0);
     return win32_fd_to_handle(fd);
 }
@@ -1024,7 +1111,7 @@ static uint64_t start_find(const char *win_spec, uint64_t data_va, int is_wide) 
         snprintf(pat, sizeof(pat), "%s", px);
     }
     DIR *d = opendir(dirp);
-    if (!d) return (uint64_t)-1LL;
+    if (!d) { win32_set_last_error(3U /* ERROR_PATH_NOT_FOUND */); return (uint64_t)-1LL; }
     WinFindObj *fo = (WinFindObj *)calloc(1, sizeof(WinFindObj));
     fo->dir = d;
     snprintf(fo->dir_path, sizeof(fo->dir_path), "%s", dirp);
@@ -1032,6 +1119,7 @@ static uint64_t start_find(const char *win_spec, uint64_t data_va, int is_wide) 
     if (!fill_find_next(fo, data_va, is_wide)) {
         if (getenv("ELF64_FS_LOG")) fprintf(stderr, "[fs] FindFirstFile('%s') dir='%s' pat='%s' -> EMPTY\n", win_spec, dirp, pat);
         closedir(d); free(fo);
+        win32_set_last_error(2U /* ERROR_FILE_NOT_FOUND */);
         return (uint64_t)-1LL;
     }
     if (getenv("ELF64_FS_LOG")) fprintf(stderr, "[fs] FindFirstFile('%s') dir='%s' pat='%s' -> HIT\n", win_spec, dirp, pat);
@@ -1061,12 +1149,14 @@ static void w_FindNextFileA(CPU64 *c, void *ud) {
     if (c->rcx < WIN32_HANDLE_FIND_BASE || c->rcx >= WIN32_HANDLE_FIND_BASE + WIN32_HANDLE_FIND_MAX) { c->rax = 0; return; }
     WinFindObj *fo = g_finds[c->rcx - WIN32_HANDLE_FIND_BASE];
     c->rax = fo ? (uint64_t)fill_find_next(fo, c->rdx, 0) : 0;
+    if (!c->rax) win32_set_last_error(18U /* ERROR_NO_MORE_FILES */);
 }
 static void w_FindNextFileW(CPU64 *c, void *ud) {
     (void)ud;
     if (c->rcx < WIN32_HANDLE_FIND_BASE || c->rcx >= WIN32_HANDLE_FIND_BASE + WIN32_HANDLE_FIND_MAX) { c->rax = 0; return; }
     WinFindObj *fo = g_finds[c->rcx - WIN32_HANDLE_FIND_BASE];
     c->rax = fo ? (uint64_t)fill_find_next(fo, c->rdx, 1) : 0;
+    if (!c->rax) win32_set_last_error(18U /* ERROR_NO_MORE_FILES */);
 }
 static void w_FindClose(CPU64 *c, void *ud) {
     (void)ud;
@@ -1116,16 +1206,58 @@ static void w_GetFileInformationByHandle(CPU64 *c, void *ud) {
     W32(c->rdx + 40, 1);
     c->rax = 1;
 }
+static void w_GetFileInformationByHandleEx(CPU64 *c, void *ud) {
+    (void)ud;
+    int fd = win32_handle_to_fd(c->rcx);
+    uint32_t cls = (uint32_t)c->rdx;
+    uint64_t buf = c->r8;
+    uint32_t sz = (uint32_t)c->r9;
+    struct stat st;
+    if (fd < 0 || !buf || fstat(fd, &st) != 0) { win32_set_last_error(6); c->rax = 0; return; }
+    if (cls == 0U /* FileBasicInfo */ && sz >= 40U) {
+        uint64_t ct = unix_to_filetime(st.st_birthtimespec.tv_sec, st.st_birthtimespec.tv_nsec);
+        uint64_t at = unix_to_filetime(st.st_atimespec.tv_sec, st.st_atimespec.tv_nsec);
+        uint64_t mt = unix_to_filetime(st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec);
+        uint64_t ch = unix_to_filetime(st.st_ctimespec.tv_sec, st.st_ctimespec.tv_nsec);
+        W64(buf + 0, ct); W64(buf + 8, at); W64(buf + 16, mt); W64(buf + 24, ch);
+        W32(buf + 32, S_ISDIR(st.st_mode) ? 0x10U : 0x80U);
+        W32(buf + 36, 0);
+        c->rax = 1;
+        return;
+    }
+    if (cls == 1U /* FileStandardInfo */ && sz >= 24U) {
+        uint64_t fsz = (uint64_t)(st.st_size > 0 ? st.st_size : 0);
+        uint64_t alloc = (fsz + 4095ULL) & ~4095ULL;
+        memset((void *)(uintptr_t)buf, 0, 24);
+        W64(buf + 0, alloc);
+        W64(buf + 8, fsz);
+        W32(buf + 16, st.st_nlink ? (uint32_t)st.st_nlink : 1U);
+        W8(buf + 20, 0);
+        W8(buf + 21, S_ISDIR(st.st_mode) ? 1U : 0U);
+        c->rax = 1;
+        return;
+    }
+    if (cls == 9U /* FileAttributeTagInfo */ && sz >= 8U) {
+        W32(buf + 0, S_ISDIR(st.st_mode) ? 0x10U : 0x80U);
+        W32(buf + 4, 0);
+        c->rax = 1;
+        return;
+    }
+    win32_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
+    c->rax = 0;
+}
 static void w_DeleteFileA(CPU64 *c, void *ud) {
     (void)ud;
     char px[1024]; win_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
     c->rax = (unlink(px) == 0) ? 1 : 0;
+    if (!c->rax) fs_fail(px);
 }
 static void w_DeleteFileW(CPU64 *c, void *ud) {
     (void)ud;
     char u8[1024], px[1024]; w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     win_path_to_posix(u8, px, sizeof(px));
     c->rax = (unlink(px) == 0) ? 1 : 0;
+    if (!c->rax) fs_fail(px);
 }
 static void w_CryptAcquireContextA(CPU64 *c, void *ud) {
     (void)ud;
@@ -1383,20 +1515,78 @@ static void w_K32GetProcessMemoryInfo(CPU64 *c, void *ud) {
     }
     c->rax = 1;
 }
+extern int win32_vm_region(uint64_t addr, uint64_t *base, uint64_t *size);
+static void put_mbi(uint64_t out, uint64_t base, uint64_t alloc, uint64_t end, uint32_t prot) {
+    W64(out + 0, base);          /* BaseAddress */
+    W64(out + 8, alloc);         /* AllocationBase */
+    W32(out + 16, 0x04);         /* AllocationProtect = PAGE_READWRITE */
+    W64(out + 24, end - base);   /* RegionSize */
+    W32(out + 32, 0x1000);       /* MEM_COMMIT */
+    W32(out + 36, prot);
+    W32(out + 40, 0x20000);      /* MEM_PRIVATE */
+}
 static void w_VirtualQuery(CPU64 *c, void *ud) {
     (void)ud;
-    uint64_t addr = c->rcx & ~0xFFFULL;
+    uint64_t qaddr = c->rcx;
     uint64_t out = c->rdx;
     size_t len = (size_t)c->r8;
     if (!out || len < 48) { c->rax = 0; return; }
     memset((void *)(uintptr_t)out, 0, 48);
-    W64(out + 0, addr);        /* BaseAddress */
-    W64(out + 8, addr);        /* AllocationBase */
-    W32(out + 16, 0x04);       /* PAGE_READWRITE */
-    W64(out + 24, 0x10000ULL); /* RegionSize */
-    W32(out + 32, 0x1000);     /* MEM_COMMIT */
-    W32(out + 36, 0x04);       /* PAGE_READWRITE */
-    W32(out + 40, 0x20000);    /* MEM_PRIVATE */
+    /* BaseAddress is the queried page and RegionSize counts from there, not from the start of the region:
+     * Boehm GC takes page + RegionSize as the top of a stack. */
+    uint64_t page = qaddr & ~0xFFFULL;
+    uint64_t lo = 0, hi = 0;
+    if (rt_find_guest_stack(qaddr, &lo, &hi)) {
+        /* Windows stacks end in a guard page; Boehm GC walks down until it finds it. */
+        uint64_t guard_end = lo + 0x4000ULL;
+        if (qaddr < guard_end) put_mbi(out, page, lo, guard_end, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
+        else put_mbi(out, page, lo, hi, 0x04);
+        c->rax = 48;
+        return;
+    }
+    if (win32_vm_region(qaddr, &lo, &hi)) { /* hi = size */
+        put_mbi(out, page, lo, lo + hi, 0x04);
+        c->rax = 48;
+        return;
+    }
+    vm_address_t raddr = (vm_address_t)qaddr;
+    vm_size_t rsize = 0;
+    vm_region_submap_info_data_64_t info;
+    natural_t depth = 0;
+    kern_return_t kr;
+    for (;;) { /* descend into submaps: the shared cache is one region at depth 0 */
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        raddr = (vm_address_t)qaddr;
+        kr = vm_region_recurse_64(mach_task_self(), &raddr, &rsize, &depth, (vm_region_recurse_info_t)&info, &count);
+        if (kr != KERN_SUCCESS || !info.is_submap) break;
+        depth++;
+    }
+    if (kr != KERN_SUCCESS || (uint64_t)raddr > qaddr) {
+        uint64_t span = (kr == KERN_SUCCESS && (uint64_t)raddr > page) ? ((uint64_t)raddr - page) : 0x10000ULL;
+        W64(out + 0, page);        /* BaseAddress */
+        W64(out + 8, 0);           /* AllocationBase */
+        W32(out + 16, 0x01);       /* PAGE_NOACCESS */
+        W64(out + 24, span);       /* RegionSize */
+        W32(out + 32, 0x10000);    /* MEM_FREE */
+        W32(out + 36, 0x01);       /* PAGE_NOACCESS */
+        W32(out + 40, 0);
+        c->rax = 48;
+        return;
+    }
+    vm_prot_t p = info.protection;
+    uint32_t wprot = 0x01; /* PAGE_NOACCESS */
+    if ((p & (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) == (VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE)) wprot = 0x40;
+    else if ((p & (VM_PROT_READ | VM_PROT_EXECUTE)) == (VM_PROT_READ | VM_PROT_EXECUTE)) wprot = 0x20;
+    else if (p & VM_PROT_EXECUTE) wprot = 0x10;
+    else if ((p & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)) wprot = 0x04;
+    else if (p & VM_PROT_READ) wprot = 0x02;
+    W64(out + 0, page);             /* BaseAddress */
+    W64(out + 8, (uint64_t)raddr);  /* AllocationBase */
+    W32(out + 16, wprot);
+    W64(out + 24, (uint64_t)raddr + rsize - page); /* RegionSize */
+    W32(out + 32, 0x1000);          /* MEM_COMMIT */
+    W32(out + 36, wprot);
+    W32(out + 40, 0x20000);         /* MEM_PRIVATE */
     c->rax = 48;
 }
 static void w_RemoveDirectoryW(CPU64 *c, void *ud) {
@@ -1405,6 +1595,7 @@ static void w_RemoveDirectoryW(CPU64 *c, void *ud) {
     w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, u8, sizeof(u8));
     win_path_to_posix(u8, p, sizeof(p));
     c->rax = (rmdir(p) == 0) ? 1 : 0;
+    if (!c->rax) fs_fail(p);
 }
 static void w_MoveFileW(CPU64 *c, void *ud) {
     (void)ud;
@@ -1413,7 +1604,9 @@ static void w_MoveFileW(CPU64 *c, void *ud) {
     w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, b8, sizeof(b8));
     win_path_to_posix(a8, pa, sizeof(pa));
     win_path_to_posix(b8, pb, sizeof(pb));
-    c->rax = (rename(pa, pb) == 0) ? 1 : 0;
+    /* MoveFile never replaces an existing target. */
+    c->rax = (renamex_np(pa, pb, RENAME_EXCL) == 0) ? 1 : 0;
+    if (!c->rax) fs_fail(errno == EEXIST ? pb : pa);
 }
 static void w_CopyFileW(CPU64 *c, void *ud) {
     (void)ud;
@@ -1423,9 +1616,12 @@ static void w_CopyFileW(CPU64 *c, void *ud) {
     win_path_to_posix(a8, pa, sizeof(pa));
     win_path_to_posix(b8, pb, sizeof(pb));
     int in = open(pa, O_RDONLY);
-    if (in < 0) { c->rax = 0; return; }
-    int out = open(pb, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (out < 0) { close(in); c->rax = 0; return; }
+    if (in < 0) { fs_fail(pa); c->rax = 0; return; }
+    int out = open(pb, O_WRONLY | O_CREAT | ((uint32_t)c->r8 ? O_EXCL : O_TRUNC), 0644);
+    if (out < 0) {
+        if (errno == EEXIST) win32_set_last_error(80U); else fs_fail(pb);
+        close(in); c->rax = 0; return;
+    }
     char buf[8192]; ssize_t n;
     while ((n = read(in, buf, sizeof(buf))) > 0) { if (write(out, buf, (size_t)n) != n) break; }
     close(in); close(out);
@@ -2272,9 +2468,9 @@ static void w_CopyFileA(CPU64 *c, void *ud) {
     win_path_to_posix((const char *)(uintptr_t)c->rcx, sp, sizeof(sp));
     win_path_to_posix((const char *)(uintptr_t)c->rdx, dp, sizeof(dp));
     int sfd = open(sp, O_RDONLY);
-    if (sfd < 0) { c->rax = 0; return; }
+    if (sfd < 0) { fs_fail(sp); c->rax = 0; return; }
     int dfd = open(dp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (dfd < 0) { close(sfd); c->rax = 0; return; }
+    if (dfd < 0) { fs_fail(dp); close(sfd); c->rax = 0; return; }
     char buf[8192];
     ssize_t n;
     while ((n = read(sfd, buf, sizeof(buf))) > 0) (void)write(dfd, buf, (size_t)n);
@@ -2287,6 +2483,7 @@ static void w_MoveFileExA(CPU64 *c, void *ud) {
     win_path_to_posix((const char *)(uintptr_t)c->rcx, sp, sizeof(sp));
     win_path_to_posix((const char *)(uintptr_t)c->rdx, dp, sizeof(dp));
     c->rax = (rename(sp, dp) == 0) ? 1 : 0;
+    if (!c->rax) fs_fail(sp);
 }
 static void w_MoveFileExW(CPU64 *c, void *ud) {
     if (!c->rcx || !c->rdx) { c->rax = 0; return; }
@@ -2405,18 +2602,68 @@ static void w_GetModuleHandleExA(CPU64 *c, void *ud) {
     if (c->r8) W64(c->r8, base);
     c->rax = base ? 1 : 0;
 }
+/* Processor topology. Engines size their worker pools from it. Each Mac core is one logical processor. */
+static uint32_t sysctl_u32(const char *name) {
+    uint32_t v = 0;
+    size_t n = sizeof(v);
+    return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : 0;
+}
+static uint32_t cpu_count(uint32_t *perf) {
+    uint32_t n = (uint32_t)sysconf(_SC_NPROCESSORS_ONLN), p = sysctl_u32("hw.perflevel0.logicalcpu");
+    if (n < 1) n = 1;
+    if (n > 63) n = 63;
+    *perf = p && p < n ? p : n;
+    return n;
+}
 static void w_GetLogicalProcessorInformation(CPU64 *c, void *ud) {
     (void)ud;
-    if (!c->rdx) { c->rax = 0; return; }
+    uint32_t perf, n = cpu_count(&perf), need = n * 32U;
+    c->rax = 0;
+    if (!c->rdx) { win32_set_last_error(87); return; }
     uint32_t cap = R32(c->rdx);
-    W32(c->rdx, 32);
-    if (!c->rcx || cap < 32) { c->rax = 0; return; }
-    long n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n < 1) n = 4;
-    if (n > 63) n = 63;
-    memset((void *)(uintptr_t)c->rcx, 0, 32);
-    W64(c->rcx + 0, (1ULL << n) - 1ULL);
-    W32(c->rcx + 8, 0 /* RelationProcessorCore */);
+    W32(c->rdx, need);
+    if (!c->rcx || cap < need) { win32_set_last_error(122); return; } /* ERROR_INSUFFICIENT_BUFFER */
+    memset((void *)(uintptr_t)c->rcx, 0, need);
+    for (uint32_t i = 0; i < n; i++) W64(c->rcx + i * 32ULL, 1ULL << i); /* Relationship 0 = RelationProcessorCore */
+    c->rax = 1;
+}
+/* Appends one SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX of `size` bytes when it fits; always advances *at. */
+static uint64_t lpi_ex_record(uint64_t buf, uint32_t cap, uint32_t *at, uint32_t relation, uint32_t size) {
+    uint64_t e = buf && *at + size <= cap ? buf + *at : 0;
+    *at += size;
+    if (!e) return 0;
+    memset((void *)(uintptr_t)e, 0, size);
+    W32(e, relation);
+    W32(e + 4, size);
+    return e;
+}
+static void w_GetLogicalProcessorInformationEx(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t want = (uint32_t)c->rcx, perf, n = cpu_count(&perf), at = 0;
+    uint64_t buf = c->rdx, len_p = c->r8, all = (1ULL << n) - 1, e;
+    c->rax = 0;
+    if (!len_p) { win32_set_last_error(87); return; }
+    uint32_t cap = R32(len_p);
+    int any = want == 0xFFFF; /* RelationAll */
+    if (any || want == 0) /* RelationProcessorCore: Flags, EfficiencyClass (higher = faster), GroupCount, GROUP_AFFINITY */
+        for (uint32_t i = 0; i < n; i++)
+            if ((e = lpi_ex_record(buf, cap, &at, 0, 48))) { W8(e + 9, perf < n && i < perf); W16(e + 30, 1); W64(e + 32, 1ULL << i); }
+    if (any || want == 1) /* RelationNumaNode */
+        if ((e = lpi_ex_record(buf, cap, &at, 1, 48))) { W16(e + 30, 1); W64(e + 32, all); }
+    if (any || want == 2) /* RelationCache: one unified L2 per kind of core */
+        for (int k = 0; k < (perf < n ? 2 : 1); k++)
+            if ((e = lpi_ex_record(buf, cap, &at, 2, 56))) {
+                uint32_t sz = sysctl_u32(k ? "hw.perflevel1.l2cachesize" : "hw.perflevel0.l2cachesize");
+                W8(e + 8, 2); W8(e + 9, 8); W16(e + 10, 64); W32(e + 12, sz ? sz : 4U << 20); W16(e + 38, 1);
+                W64(e + 40, k ? all & ~((1ULL << perf) - 1) : (1ULL << perf) - 1);
+            }
+    if (any || want == 3) /* RelationProcessorPackage */
+        if ((e = lpi_ex_record(buf, cap, &at, 3, 48))) { W16(e + 30, 1); W64(e + 32, all); }
+    if (any || want == 4) /* RelationGroup: one group holding every processor */
+        if ((e = lpi_ex_record(buf, cap, &at, 4, 80))) { W16(e + 8, 1); W16(e + 10, 1); W8(e + 32, (uint8_t)n); W8(e + 33, (uint8_t)n); W64(e + 72, all); }
+    if (!at) { win32_set_last_error(87); return; }
+    W32(len_p, at);
+    if (!buf || cap < at) { win32_set_last_error(122); return; }
     c->rax = 1;
 }
 static void w_GlobalMemoryStatus(CPU64 *c, void *ud) {
@@ -2939,6 +3186,7 @@ void rt_register_win32_extra(void) {
     REG("SystemTimeToTzSpecificLocalTime", w_SystemTimeToTzSpecificLocalTime);
     REG("GetTimeZoneInformation", w_GetTimeZoneInformation);
     /* FLS / Sync / SList / InitOnce */
+    REG("DisableThreadLibraryCalls", w_DisableThreadLibraryCalls);
     REG("FlsAlloc", w_FlsAlloc); REG("FlsGetValue", w_FlsGetValue);
     REG("FlsSetValue", w_FlsSetValue); REG("FlsFree", w_FlsFree);
     REG("InitializeCriticalSectionEx", w_ret_1);
@@ -2967,9 +3215,6 @@ void rt_register_win32_extra(void) {
     REG("SetEnvironmentVariableA", w_SetEnvironmentVariableA); REG("SetEnvironmentVariableW", w_SetEnvironmentVariableW);
     REG("GetStartupInfoW", w_GetStartupInfoW);
     REG("GetCurrentProcess", w_GetCurrentProcess); REG("GetCurrentThread", w_GetCurrentThread);
-    REG("GetThreadId", w_GetThreadId);
-    REG("SuspendThread", w_ret_0);
-    REG("DuplicateHandle", w_ret_1);
     REG("GetCurrentProcessorNumber", w_GetCurrentProcessorNumber);
     REG("EncodePointer", w_EncodePointer); REG("DecodePointer", w_DecodePointer);
     REG("IsDebuggerPresent", w_IsDebuggerPresent); REG("IsProcessorFeaturePresent", w_IsProcessorFeaturePresent);
@@ -3019,7 +3264,7 @@ void rt_register_win32_extra(void) {
     REG("FindClose", w_FindClose);
     REG("GetFileSize", w_GetFileSize); REG("SetFilePointer", w_SetFilePointer);
     REG("SetEndOfFile", w_SetEndOfFile); REG("GetFileInformationByHandle", w_GetFileInformationByHandle);
-    REG("GetFileInformationByHandleEx", w_ret_0);
+    REG("GetFileInformationByHandleEx", w_GetFileInformationByHandleEx);
     REG("DeleteFileA", w_DeleteFileA); REG("DeleteFileW", w_DeleteFileW);
     REG("MoveFileExW", w_MoveFileExW); REG("SetFileAttributesW", w_ret_1);
     REG("AreFileApisANSI", w_ret_1); REG("GetDriveTypeW", w_ret_1);
@@ -3064,8 +3309,8 @@ void rt_register_win32_extra(void) {
     REG("OpenMutexA", w_ret_0); REG("SetThreadPriorityBoost", w_ret_1);
     REG("EnumSystemLocalesW", w_ret_1); REG("GetDateFormatW", w_ret_0); REG("GetTimeFormatW", w_ret_0);
     REG("GetBinaryTypeW", w_ret_0); REG("CreateProcessA", w_ret_0); REG("CreateProcessW", w_ret_0);
-    REG("GetExitCodeProcess", w_ret_0); REG("OpenProcess", w_ret_0); REG("OpenThread", w_ret_0);
-    REG("TerminateThread", w_ret_0); REG("GetThreadContext", w_ret_0); REG("SetThreadContext", w_ret_0);
+    REG("GetExitCodeProcess", w_ret_0); REG("OpenProcess", w_ret_0);
+    REG("TerminateThread", w_ret_0); REG("SetThreadContext", w_ret_0);
     REG("CreateToolhelp32Snapshot", w_ret_inv); REG("Module32FirstW", w_ret_0); REG("Module32NextW", w_ret_0);
     /* RPCRT4 */
     REG("UuidCreate", w_UuidCreate); REG("UuidToStringA", w_UuidToStringA);
@@ -3155,7 +3400,7 @@ void rt_register_win32_extra(void) {
     REG("CompareStringEx", w_CompareStringEx);
     REG("GetAsyncKeyState", w_GetKeyState); REG("GetKeyboardState", w_GetKeyboardState);
     REG("GetWindowInfo", w_GetWindowInfo); REG("MapVirtualKeyW", w_MapVirtualKey);
-    REG("PostQuitMessage", w_ret_0); REG("SendInput", w_ret_0); REG("ToUnicodeEx", w_ret_0);
+    REG("SendInput", w_ret_0); REG("ToUnicodeEx", w_ret_0);
     REG("ImmAssociateContextEx", w_ret_1); REG("ImmGetIMEFileNameA", w_ret_0);
     REG("ImmGetOpenStatus", w_ret_0); REG("ImmGetVirtualKey", w_ret_0);
     REG("ImmIsUIMessageW", w_ret_0); REG("ImmSetCompositionStringW", w_ret_0);
@@ -3215,6 +3460,7 @@ void rt_register_win32_extra(void) {
     REG("GetEnvironmentVariableW", w_GetEnvironmentVariableW);
     REG("GetModuleHandleExA", w_GetModuleHandleExA);
     REG("GetLogicalProcessorInformation", w_GetLogicalProcessorInformation);
+    REG("GetLogicalProcessorInformationEx", w_GetLogicalProcessorInformationEx);
     REG("GlobalMemoryStatus", w_GlobalMemoryStatus);
     REG("GetTempFileNameA", w_GetTempFileNameA);
     REG("FileTimeToLocalFileTime", w_FileTimeToLocalFileTime);

@@ -1,3 +1,5 @@
+#include <execinfo.h>
+#include <stdlib.h>
 #include "win32_common.h"
 #include "win64_abi.h"
 
@@ -324,7 +326,13 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
         if (is_target) {
             W32(exc_rec + 4, orig_flags | SEH_EXC_UNWINDING | SEH_EXC_TARGET_UNWIND);
             W64(ctx_va + 0x78, retval);
-            if (handler && rt_is_lifted_code(handler)) {
+            if (popped_raise && g_seh_raise_depth > 0) { g_seh_raise_depth--; popped_raise = 0; }
+            if (R32(exc_rec) == 0x80000029U /* STATUS_UNWIND_CONSOLIDATE */ && R32(exc_rec + 24) >= 1U) {
+                uint64_t cb = R64(exc_rec + 32);
+                if (cb && rt_is_lifted_code(cb)) {
+                    target_ip = rt_invoke_win64(c, cb, exc_rec, 0, 0, 0, 0, 0);
+                }
+            } else if (handler && rt_is_lifted_code(handler)) {
                 uint64_t disp_ctx[10] = {
                     lookup_pc, img_base, rf, est_frame, target_ip,
                     ctx_va, handler, hdata, hist_va, 0
@@ -456,6 +464,8 @@ static void w_RemoveVectoredExceptionHandler(CPU64 *c, void *ud) {
     c->rax = (uint64_t)removed;
 }
 
+static int seh_dispatch(CPU64 *c, uint8_t *exc_rec, const uint8_t *ctx_buf);
+
 static void w_RaiseException(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t code = (uint32_t)c->rcx;
@@ -463,6 +473,14 @@ static void w_RaiseException(CPU64 *c, void *ud) {
     uint32_t nargs = (uint32_t)c->r8;
     uint64_t args_va = c->r9;
     if (code == SEH_STATUS_MS_VC_NAME) return;
+    static int trace = -1;
+    if (trace < 0) trace = getenv("ELF64_THROW_TRACE") != NULL;
+    if (trace) { /* who raises it: the frames are named after the guest functions */
+        void *bt[24];
+        int n = backtrace(bt, 24);
+        fprintf(stderr, "[seh] RaiseException 0x%x from:\n", code);
+        backtrace_symbols_fd(bt + 1, n - 1, 2);
+    }
     if (nargs > 15) nargs = 15;
     uint8_t exc_rec[152], ctx_buf[SEH_CONTEXT_SIZE];
     memset(exc_rec, 0, sizeof(exc_rec));
@@ -489,6 +507,13 @@ static void w_RaiseException(CPU64 *c, void *ud) {
         }
     }
 
+    if (seh_dispatch(c, exc_rec, ctx_buf)) { c->skip_ret_pop = 1; return; }
+    fprintf(stderr, "x64-mac-recomp: unhandled guest RaiseException code=0x%x flags=0x%x\n", code, flags);
+}
+
+/* Offer an exception to the handlers of every frame from ctx_buf outwards. A handler that takes it does not
+ * return here (its frame is resumed); 1 means "continue execution", 0 that nobody wanted it. */
+static int seh_dispatch(CPU64 *c, uint8_t *exc_rec, const uint8_t *ctx_buf) {
     int saved_depth = g_seh_raise_depth;
     if (g_seh_raise_depth < SEH_MAX_RAISE_DEPTH) {
         memcpy(g_seh_raise_ctx[g_seh_raise_depth], ctx_buf, SEH_CONTEXT_SIZE);
@@ -532,14 +557,83 @@ static void w_RaiseException(CPU64 *c, void *ud) {
             if ((uint32_t)d == 0U /* ExceptionContinueExecution */) {
                 g_seh_raise_depth = saved_depth;
                 seh_apply_context(c, (uint64_t)(uintptr_t)walk_ctx);
-                c->skip_ret_pop = 1;
-                return;
+                return 1;
             }
         }
         memcpy(walk_ctx, next_ctx, sizeof(walk_ctx));
     }
     g_seh_raise_depth = saved_depth;
-    fprintf(stderr, "x64-mac-recomp: unhandled guest RaiseException code=0x%x flags=0x%x\n", code, flags);
+    return 0;
+}
+
+/* ---- Memory faults in lifted code ---- */
+
+/* Does ret_va follow a call that can have entered fn_va? */
+static int seh_return_follows_call(uint64_t ret_va, uint64_t fn_va) {
+    const RTModuleSpec *m = seh_find_module(ret_va);
+    if (!m || ret_va - m->map_addr < 7) return 0;
+    if (R8(ret_va - 5) == 0xE8U) {
+        uint64_t t = ret_va + (uint64_t)(int64_t)(int32_t)R32(ret_va - 4);
+        for (int hop = 0; hop < 4 && t != fn_va; hop++) { /* incremental-link and import thunks */
+            const RTModuleSpec *tm = seh_find_module(t);
+            if (!tm || !seh_mod_range(tm, t, 5) || R8(t) != 0xE9U) break;
+            t += 5ULL + (uint64_t)(int64_t)(int32_t)R32(t + 1);
+        }
+        return t == fn_va;
+    }
+    /* call r/m64: FF /2 with 0, 1 or 4 bytes of displacement, optionally a SIB byte */
+    for (uint64_t n = 2; n <= 7; n++)
+        if (R8(ret_va - n) == 0xFFU && ((R8(ret_va - n + 1) >> 3) & 7U) == 2U) return 1;
+    return 0;
+}
+
+/* Unwind the faulting function itself. The exact guest pc is unknown (lifted code does not track it), so each
+ * .pdata range of the function is tried as if its prologue had run; the return address tells which one fits. */
+static int seh_unwind_leaf(uint64_t fn_va, uint64_t ctx_va) {
+    uint64_t base = 0;
+    uint64_t rf = seh_lookup_pdata(fn_va, &base);
+    if (!rf) {
+        uint64_t sp = R64(ctx_va + 0x98);
+        if (!seh_return_follows_call(R64(sp), fn_va)) return 0;
+        W64(ctx_va + 0xF8, R64(sp));
+        W64(ctx_va + 0x98, sp + 8ULL);
+        return 1;
+    }
+    const RTModuleSpec *m = seh_find_module(base);
+    uint32_t pe = R32(base + 0x3C);
+    uint64_t tbl = base + R32(base + pe + 24 + 112 + 3 * 8);
+    uint64_t tbl_end = tbl + (R32(base + pe + 24 + 112 + 3 * 8 + 4) / 12U) * 12ULL;
+    uint8_t saved[SEH_CONTEXT_SIZE];
+    memcpy(saved, (const void *)(uintptr_t)ctx_va, sizeof(saved));
+    for (uint64_t e = rf; e < tbl_end && e < rf + 32 * 12ULL; e += 12) {
+        if (seh_root_fn_addr(m, base, e) != fn_va) continue;
+        seh_virtual_unwind_step(m, 0, base, base + R32(e + 4) - 1ULL, e, ctx_va, NULL, NULL);
+        if (seh_return_follows_call(R64(ctx_va + 0xF8), fn_va)) return 1;
+        memcpy((void *)(uintptr_t)ctx_va, saved, sizeof(saved));
+    }
+    return 0;
+}
+
+/* Called from the signal handler when lifted function fn_va touched memory it may not. On Windows that is an
+ * exception the program can catch (Boehm's marker relies on it while threads and mappings come and go). Does
+ * not return when a handler takes it; 1 = retry the access, 0 = not handled. */
+int rt_seh_memory_fault(CPU64 *c, uint64_t fn_va, uint64_t fault_va, int is_write) {
+    uint8_t exc_rec[152], ctx_buf[SEH_CONTEXT_SIZE];
+    CPU64 saved = *c;
+    uint64_t ctx_va = (uint64_t)(uintptr_t)ctx_buf;
+    memset(exc_rec, 0, sizeof(exc_rec));
+    W32((uint64_t)(uintptr_t)exc_rec + 0, 0xC0000005U);
+    W64((uint64_t)(uintptr_t)exc_rec + 16, fn_va);
+    W32((uint64_t)(uintptr_t)exc_rec + 24, 2);
+    W64((uint64_t)(uintptr_t)exc_rec + 32, is_write ? 1U : 0U);
+    W64((uint64_t)(uintptr_t)exc_rec + 40, fault_va);
+    seh_capture_context(c, ctx_va);
+    W64(ctx_va + 0x98, c->rsp); /* no return address has been pushed for this "call" */
+    if (!seh_unwind_leaf(fn_va, ctx_va)) return 0;
+    c->rsp = (c->rsp - 0x100ULL) & ~15ULL;
+    int retry = seh_dispatch(c, exc_rec, ctx_buf);
+    *c = saved;
+    return retry;
 }
 
 static void w___C_specific_handler(CPU64 *c, void *ud) {

@@ -20,21 +20,20 @@ typedef struct {
 } DxilSB;
 
 static void dsb_appendf(DxilSB *sb, const char *fmt, ...) {
-    va_list ap;
+    va_list ap, again;
     va_start(ap, fmt);
-    char tmp[1024];
-    int n = vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_copy(again, ap);
+    int n = vsnprintf(sb->data ? sb->data + sb->len : NULL, sb->cap - sb->len, fmt, ap);
     va_end(ap);
-    if (n <= 0) return;
-    if (sb->len + (size_t)n + 1 > sb->cap) {
+    if (n > 0 && sb->len + (size_t)n + 1 > sb->cap) {
         size_t ncap = sb->cap ? sb->cap * 2 : 4096;
         while (ncap < sb->len + (size_t)n + 1) ncap *= 2;
         sb->data = (char *)realloc(sb->data, ncap);
         sb->cap = ncap;
+        vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, again);
     }
-    memcpy(sb->data + sb->len, tmp, (size_t)n);
-    sb->len += (size_t)n;
-    sb->data[sb->len] = '\0';
+    va_end(again);
+    if (n > 0) sb->len += (size_t)n;
 }
 
 static uint32_t d_rd32(const uint8_t *p) {

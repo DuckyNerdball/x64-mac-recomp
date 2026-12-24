@@ -66,6 +66,7 @@ int main(int argc, char **argv, char **envp) {
             rt_invoke_win64(&cpu, g_rt_dll_inits[i].entry,
                             g_rt_dll_inits[i].hmodule, 1, 0, 0, 0, 0);
             if (cpu.halted) return cpu.exit_code;
+            g_rt_dlls_attached = i + 1;
         }
         uint64_t target = g_rt_main_addr ? g_rt_main_addr : g_rt_entry_addr;
         if (!target) {

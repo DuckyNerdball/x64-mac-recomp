@@ -138,7 +138,7 @@ def test_win_smoke64(tmp: str) -> None:
         "QueryPerformanceFrequency", "QueryPerformanceCounter",
         "TlsAlloc", "TlsSetValue", "TlsGetValue", "TlsFree",
         "InitializeCriticalSection", "EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection",
-        "CreateThread", "WaitForSingleObject", "CloseHandle",
+        "CreateThread", "OpenThread", "GetThreadId", "Sleep", "WaitForSingleObject", "CloseHandle",
         "GetModuleHandleA", "GetProcAddress", "ExitProcess",
     ])
     ucrt_lib = make_import_lib(tmp, "ucrtbase.dll", ["printf", "puts", "qsort", "memset"])
@@ -176,6 +176,7 @@ def test_win_smoke64(tmp: str) -> None:
     # Real Windows x64 .pdata SEH (__try / __finally / __except) multi-frame unwinding via host __C_specific_handler!
     seh_k32 = make_import_lib(tmp, "seh_k32.dll", [
         "ExitProcess", "GetStdHandle", "WriteFile", "RaiseException", "RtlUnwindEx",
+        "CreateThread", "WaitForSingleObject", "CloseHandle", "FlsAlloc", "FlsSetValue", "VirtualQuery",
     ])
     seh_crt = make_import_lib(tmp, "seh_crt.dll", ["__C_specific_handler"])
     seh_src = os.path.join(tmp, "win64_seh_e2e.c")
@@ -194,12 +195,56 @@ __attribute__((noinline)) static uint64_t outer(uint64_t s) {
     volatile uint64_t k = s + 100;
     __try { mid(0xBEEFULL); return 0; } __except (1) { g_val = k; return k + 7; }
 }
+/* A real memory fault several frames below the handler; the values live across it must survive. */
+extern unsigned long _exception_code(void);
+__attribute__((noinline)) static uint64_t sum(const volatile uint64_t *p, uint64_t n) {
+    uint64_t t = 0;
+    for (uint64_t i = 0; i < n; i++) t = t * 3 + p[i];
+    return t;
+}
+__attribute__((noinline)) static uint64_t sum_twice(const volatile uint64_t *p, uint64_t n) {
+    uint64_t a = sum(p, n), b = sum(p, n / 2);
+    return a ^ (b << 1) ^ n;
+}
+__attribute__((noinline)) static uint64_t guarded(const volatile uint64_t *p, uint64_t n) {
+    __try { return sum_twice(p, n); } __except (_exception_code() == 0xC0000005UL) { return 77; }
+}
+__attribute__((noinline)) static int faults(uint64_t a, uint64_t b, uint64_t d) {
+    static const uint64_t good[4] = { 1, 2, 3, 4 };
+    uint64_t ok = guarded(good, 4), n = 0;
+    for (int i = 0; i < 3; i++) n += guarded((const volatile uint64_t *)(uintptr_t)(0x1000 + i * 8), 4);
+    return ok == ((((1*3+2)*3+3)*3+4) ^ ((1*3+2) << 1) ^ 4) && n == 231 && a * 100 + b * 10 + d == 123;
+}
+/* FLS callbacks run on the ending thread. */
+__declspec(dllimport) void *CreateThread(void *sa, uint64_t stk, void *fn, void *arg, uint32_t fl, uint32_t *tid);
+__declspec(dllimport) uint32_t WaitForSingleObject(void *h, uint32_t ms);
+__declspec(dllimport) int CloseHandle(void *h);
+__declspec(dllimport) uint32_t FlsAlloc(void *cb);
+__declspec(dllimport) int FlsSetValue(uint32_t i, void *v);
+static volatile uint64_t g_fls_seen = 0;
+static void fls_done(void *v) { g_fls_seen += (uint64_t)v; }
+static uint32_t worker(void *arg) { FlsSetValue((uint32_t)(uintptr_t)arg, (void *)42); return 0; }
+static int fls(void) {
+    void *h = CreateThread(0, 0, (void *)worker, (void *)(uintptr_t)FlsAlloc((void *)fls_done), 0, 0);
+    WaitForSingleObject(h, 0xFFFFFFFFU);
+    CloseHandle(h);
+    return g_fls_seen == 42;
+}
+/* The top of the stack, the way Boehm GC finds it. */
+__declspec(dllimport) uint64_t VirtualQuery(const void *p, void *mbi, uint64_t len);
+static int stack_top(void) {
+    uint64_t mbi[6], page = (uint64_t)&mbi & ~4095ULL, top;
+    __asm__ volatile("movq %%gs:8, %0" : "=r"(top));
+    return VirtualQuery(mbi, mbi, sizeof(mbi)) == 48 && mbi[0] == page && page + mbi[3] == top;
+}
 void mainCRTStartup(void) {
     uint64_t r = outer(315);
-    const char *msg = (r == 422 && g_fin == 1 && g_val == 415) ? "WIN64_SEH PASS\n" : "WIN64_SEH FAIL\n";
+    int ok = r == 422 && g_fin == 1 && g_val == 415;
+    int ok_fault = faults(1, 2, 3), ok_fls = fls(), ok_top = stack_top();
+    const char *msg = !ok ? "WIN64_SEH FAIL\n" : !ok_fault ? "SEH FAULT FAIL\n" : !ok_fls ? "FLS CB    FAIL\n" : !ok_top ? "STACK TOP FAIL\n" : "WIN64_SEH PASS\n";
     uint32_t wr = 0;
     WriteFile(GetStdHandle((uint32_t)-11), msg, 15, &wr, 0);
-    ExitProcess(r == 422 && g_fin == 1 && g_val == 415 ? 0 : 1);
+    ExitProcess(ok && ok_fault && ok_fls && ok_top ? 0 : 1);
 }
 ''')
     seh_o = os.path.join(tmp, "win64_seh_e2e.obj")

@@ -1,9 +1,11 @@
+#include <stdatomic.h>
 #include "win32_common.h"
 #include "win64_abi.h"
 
 #include <SDL.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -14,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 
+extern uint64_t win32_steam_flat_proc(const char *sym);
 static _Thread_local uint32_t g_last_error = 0;
 
 uint32_t win32_get_last_error(void) { return g_last_error; }
@@ -100,16 +103,21 @@ typedef enum {
     WH_SEMAPHORE = 4,
 } WinHandleKind;
 
-typedef struct {
+typedef struct WinHandleObj {
     WinHandleKind  kind;
+    struct WinHandleObj *next_thread; /* g_threads list, for OpenThread */
+    uint32_t       ostid;
     pthread_t      tid;
     pthread_cond_t ev_cv;
     int            joined;
     int            finished;
     int            detached;
     int            suspended;
+    int            mach_suspended;
+    CPU64         *cpu;
     int            waiters;
-    int            closed;
+    int            closed;     /* every handle to the object was closed */
+    int            handles;    /* open handles (DuplicateHandle adds one) */
     int            ev_signaled;
     int            ev_manual;
     int            fd;
@@ -122,31 +130,41 @@ static pthread_cond_t  g_wh_cv = PTHREAD_COND_INITIALIZER;
 static int             g_wh_multi_waiters = 0;
 static WinHandleObj   *g_wh_slots[8192];
 static uint32_t        g_wh_next = 0;
+static WinHandleObj   *g_threads;      /* every live thread object, its handles closed or not */
+
+static void thread_unlist_locked(const WinHandleObj *ho) {
+    for (WinHandleObj **pp = &g_threads; *pp; pp = &(*pp)->next_thread)
+        if (*pp == ho) { *pp = ho->next_thread; return; }
+}
 
 static void wh_free_locked(WinHandleObj *ho) {
     if (!ho || !ho->closed || ho->waiters > 0) return;
     if (ho->kind == WH_THREAD && !ho->finished) return;
+    if (ho->kind == WH_THREAD) thread_unlist_locked(ho);
     pthread_cond_destroy(&ho->ev_cv);
     free(ho);
 }
 
-static uint64_t wh_alloc(WinHandleObj *obj) {
-    pthread_cond_init(&obj->ev_cv, NULL);
-    pthread_mutex_lock(&g_wh_mu);
+static uint64_t wh_add_handle_locked(WinHandleObj *obj) {
     for (uint32_t i = 0; i < 8192; i++) {
         uint32_t idx = (g_wh_next + i) & 8191;
         if (!g_wh_slots[idx]) {
             g_wh_slots[idx] = obj;
             g_wh_next = idx + 1;
-            pthread_mutex_unlock(&g_wh_mu);
+            obj->handles++;
             return (uint64_t)(idx + 0x100);
         }
     }
-    pthread_mutex_unlock(&g_wh_mu);
-    pthread_cond_destroy(&obj->ev_cv);
     return 0;
 }
-
+static uint64_t wh_alloc(WinHandleObj *obj) {
+    pthread_cond_init(&obj->ev_cv, NULL);
+    pthread_mutex_lock(&g_wh_mu);
+    uint64_t h = wh_add_handle_locked(obj);
+    pthread_mutex_unlock(&g_wh_mu);
+    if (!h) pthread_cond_destroy(&obj->ev_cv);
+    return h;
+}
 static WinHandleObj *wh_get(uint64_t h) {
     if (h < 0x100 || h >= 0x100 + 8192) return NULL;
     return g_wh_slots[h - 0x100];
@@ -267,6 +285,37 @@ static void vm_track_add(uint64_t base, size_t size) {
     pthread_mutex_unlock(&g_vm_mu);
 }
 
+int win32_vm_region(uint64_t addr, uint64_t *base, uint64_t *size) {
+    int hit = 0;
+    pthread_mutex_lock(&g_vm_mu);
+    for (size_t i = 0; i < g_vm_n && !hit; i++) {
+        if (addr >= g_vm_regs[i].base && addr - g_vm_regs[i].base < g_vm_regs[i].size) {
+            *base = g_vm_regs[i].base;
+            *size = g_vm_regs[i].size;
+            hit = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_vm_mu);
+    return hit;
+}
+
+/* Decommitted pages read back as zero once committed again; garbage collectors rely on it. */
+static void vm_decommit(uint64_t addr, uint64_t size) {
+    uint64_t base = 0, len = 0;
+    if (!win32_vm_region(addr, &base, &len)) return;
+    uint64_t lo = addr & ~0xFFFULL;
+    uint64_t hi = size ? (addr + size + 0xFFFULL) & ~0xFFFULL : base + len;
+    if (hi > base + len) hi = base + len;
+    uint64_t plo = (lo + 0x3FFFULL) & ~0x3FFFULL, phi = hi & ~0x3FFFULL; /* whole 16 KiB host pages */
+    if (plo >= phi || mmap((void *)(uintptr_t)plo, (size_t)(phi - plo), PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        memset((void *)(uintptr_t)lo, 0, (size_t)(hi - lo));
+        return;
+    }
+    memset((void *)(uintptr_t)lo, 0, (size_t)(plo - lo));
+    memset((void *)(uintptr_t)phi, 0, (size_t)(hi - phi));
+}
+
 static int vm_contains(uint64_t addr) {
     pthread_mutex_lock(&g_vm_mu);
     for (size_t i = 0; i < g_vm_n; i++) {
@@ -303,7 +352,7 @@ static void w_VirtualAlloc(CPU64 *c, void *ud) {
 
     /* MEM_COMMIT (0x1000) without MEM_RESERVE (0x2000) inside an already-reserved region. */
     if ((fl_type & 0x1000) && !(fl_type & 0x2000) && req_addr && vm_contains(req_addr)) {
-        c->rax = req_addr & ~0x3FFFULL;
+        c->rax = req_addr & ~0xFFFULL; /* guest pages are 4 KiB: callers check they got what they asked */
         return;
     }
 
@@ -335,6 +384,8 @@ static void w_VirtualFree(CPU64 *c, void *ud) {
         if (tracked) munmap((void *)(uintptr_t)addr, tracked);
         else if (sz) munmap((void *)(uintptr_t)addr, sz);
         dyn_x86_invalidate();
+    } else if ((fl & 0x4000 /* MEM_DECOMMIT */) && addr) {
+        vm_decommit(addr, sz);
     }
     c->rax = 1;
 }
@@ -362,7 +413,7 @@ static int is_host_system_dll(const char *name) {
         "opengl32", "glu32", "d3d12", "psapi", "setupapi", "comdlg32", "comctl32",
         "msvcp140", "vcruntime140_1", "dinput8", "d3dcompiler_47",
         "xaudio2_9", "xaudio2_9redist", "xaudio2_8", "xaudio2_7", "x3daudio1_7", "xapofx1_5", "openal32", "wlanapi", "netapi32",
-        "secur32", "powrprof", "wtsapi32", "pdh", "propsys", "mfplat", "mfreadwrite",
+        "secur32", "security", "powrprof", "wtsapi32", "pdh", "propsys", "mfplat", "mfreadwrite",
         "ncrypt", "normaliz", "mswsock", "dnsapi", "cryptsp", "rsaenh", "userenv",
         "libfreetype-6", "libfontconfig-1", "libfbxsdk",
         "ucrtbase", "msvcrt", "vcruntime140", "steam_api64",
@@ -395,6 +446,17 @@ uint64_t win32_host_hmodule(void) {
     return (uint64_t)(uintptr_t)pe;
 }
 
+/* GetModuleHandle reports loaded modules only. The Mono runtime is loaded on demand: before the game
+ * calls LoadLibrary on it (never, in an IL2CPP title) the truthful answer is "not loaded". */
+static atomic_int g_mono_requested;
+static int is_unloaded_mono(const char *name) {
+    const char *base = name;
+    for (const char *p = name; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+    return strncasecmp(base, "mono", 4) == 0 && !atomic_load(&g_mono_requested);
+}
+static void note_mono_load(const char *name) {
+    if (name && is_unloaded_mono(name)) atomic_store(&g_mono_requested, 1);
+}
 static void w_GetModuleHandleA(CPU64 *c, void *ud) {
     (void)ud;
     const char *name = (const char *)(uintptr_t)c->rcx;
@@ -403,7 +465,7 @@ static void w_GetModuleHandleA(CPU64 *c, void *ud) {
     if (!base && name && strstr(name, "d3d9")) base = rt_find_module_base("dxvk_d3d9.dll");
     if (name && strstr(name, "shaderapidx9") && rt_find_module_base("shaderapivk.dll"))
         base = rt_find_module_base("shaderapivk.dll");
-    if (!base && name && is_host_system_dll(name)) base = win32_host_hmodule();
+    if (!base && name && is_host_system_dll(name) && !is_unloaded_mono(name)) base = win32_host_hmodule();
     if (!base && name && getenv("ELF64_TRACE")) {
         fprintf(stderr, "[win32] LoadLibrary/GetModuleHandle('%s') -> NULL (not loaded)\n", name);
     }
@@ -417,14 +479,22 @@ static void w_GetModuleHandleW(CPU64 *c, void *ud) {
     if (!base && c->rcx && strstr(buf, "d3d9")) base = rt_find_module_base("dxvk_d3d9.dll");
     if (c->rcx && strstr(buf, "shaderapidx9") && rt_find_module_base("shaderapivk.dll"))
         base = rt_find_module_base("shaderapivk.dll");
-    if (!base && c->rcx && is_host_system_dll(buf)) base = win32_host_hmodule();
+    if (!base && c->rcx && is_host_system_dll(buf) && !is_unloaded_mono(buf)) base = win32_host_hmodule();
     if (!base && c->rcx && getenv("ELF64_TRACE")) {
         fprintf(stderr, "[win32] LoadLibraryW/GetModuleHandleW('%s') -> NULL (not loaded)\n", buf);
     }
     c->rax = base;
 }
-static void w_LoadLibraryA(CPU64 *c, void *ud) { w_GetModuleHandleA(c, ud); }
-static void w_LoadLibraryW(CPU64 *c, void *ud) { w_GetModuleHandleW(c, ud); }
+static void w_LoadLibraryA(CPU64 *c, void *ud) {
+    note_mono_load((const char *)(uintptr_t)c->rcx);
+    w_GetModuleHandleA(c, ud);
+}
+static void w_LoadLibraryW(CPU64 *c, void *ud) {
+    char buf[1024];
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, buf, sizeof(buf));
+    if (c->rcx) note_mono_load(buf);
+    w_GetModuleHandleW(c, ud);
+}
 static void w_FreeLibrary(CPU64 *c, void *ud)  { (void)ud; c->rax = 1; }
 
 static void w_SearchPathW(CPU64 *c, void *ud) {
@@ -463,6 +533,10 @@ static void w_GetProcAddress(CPU64 *c, void *ud) {
     const char *sym = (const char *)(uintptr_t)c->rdx;
     if (!sym || (uintptr_t)sym < 0x10000) { c->rax = 0; return; }
     uint64_t host_hm = win32_host_hmodule();
+    if (sym[0] == 'S' && (!c->rcx || c->rcx == host_hm)) {
+        uint64_t st = win32_steam_flat_proc(sym);
+        if (st) { c->rax = st; return; }
+    }
     if (c->rcx && c->rcx != host_hm) {
         uint64_t mod_exp = rt_lookup_export_in_module(c->rcx, sym);
         if (mod_exp) { c->rax = mod_exp; return; }
@@ -609,24 +683,71 @@ static void w_DeleteCriticalSection(CPU64 *c, void *ud)   { (void)ud; (void)c; }
 /* Threads & Events */
 typedef struct { uint64_t fn; uint64_t param; WinHandleObj *ho; } WinThreadStart;
 
+/* The object behind GetCurrentThread(). Duplicates share it, so they see the thread finish. */
+static _Thread_local WinHandleObj *g_cur_thread_ho;
+static pthread_key_t  g_foreign_thread_key;
+static pthread_once_t g_foreign_thread_once = PTHREAD_ONCE_INIT;
+static void foreign_thread_exit(void *p) { /* a thread the guest did not create */
+    WinHandleObj *ho = (WinHandleObj *)p;
+    pthread_mutex_lock(&g_wh_mu);
+    ho->finished = 1;
+    ho->cpu = NULL;
+    pthread_cond_broadcast(&ho->ev_cv);
+    if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
+    wh_free_locked(ho);
+    pthread_mutex_unlock(&g_wh_mu);
+}
+static void foreign_thread_key_init(void) { pthread_key_create(&g_foreign_thread_key, foreign_thread_exit); }
+static WinHandleObj *current_thread_object(void) {
+    if (g_cur_thread_ho) return g_cur_thread_ho;
+    WinHandleObj *ho = (WinHandleObj *)calloc(1, sizeof(WinHandleObj));
+    if (!ho) return NULL;
+    ho->kind = WH_THREAD;
+    ho->tid = pthread_self();
+    ho->detached = 1;
+    ho->joined = 1; /* not ours to join */
+    ho->closed = 1; /* no handle yet */
+    ho->cpu = g_tls_cpu;
+    pthread_cond_init(&ho->ev_cv, NULL);
+    pthread_once(&g_foreign_thread_once, foreign_thread_key_init);
+    pthread_setspecific(g_foreign_thread_key, ho);
+    ho->ostid = win32_current_tid();
+    pthread_mutex_lock(&g_wh_mu);
+    ho->next_thread = g_threads;
+    g_threads = ho;
+    pthread_mutex_unlock(&g_wh_mu);
+    g_cur_thread_ho = ho;
+    return ho;
+}
+
 static void *win_thread_tramp(void *p) {
     WinThreadStart st = *(WinThreadStart *)p;
     free(p);
     pthread_mutex_lock(&g_wh_mu);
+    st.ho->ostid = win32_current_tid();
     while (st.ho->suspended > 0) {
         pthread_cond_wait(&st.ho->ev_cv, &g_wh_mu);
     }
     pthread_mutex_unlock(&g_wh_mu);
     CPU64 cpu;
     rt_init_thread_cpu(&cpu, 4 * 1024 * 1024);
-    uint64_t r = rt_invoke_win64(&cpu, st.fn, st.param, 0, 0, 0, 0, 0);
-    rt_destroy_thread_cpu(&cpu);
     pthread_mutex_lock(&g_wh_mu);
+    st.ho->cpu = &cpu;
+    pthread_mutex_unlock(&g_wh_mu);
+    g_cur_thread_ho = st.ho;
+    size_t attached = win32_guest_thread_attach(&cpu);
+    uint64_t r = rt_invoke_win64(&cpu, st.fn, st.param, 0, 0, 0, 0, 0);
+    win32_guest_thread_detach(&cpu, attached);
+    pthread_mutex_lock(&g_wh_mu);
+    /* Finished and context-less at once: a collector must never see an active thread without a stack. */
+    st.ho->cpu = NULL;
     st.ho->finished = 1;
+    g_cur_thread_ho = NULL;
     pthread_cond_broadcast(&st.ho->ev_cv);
     if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
     wh_free_locked(st.ho);
     pthread_mutex_unlock(&g_wh_mu);
+    rt_destroy_thread_cpu(&cpu);
     return (void *)(uintptr_t)r;
 }
 
@@ -642,34 +763,147 @@ static void w_CreateThread(CPU64 *c, void *ud) {
     st->param = c->r9;
     st->ho = ho;
     uint64_t handle = wh_alloc(ho);
+    pthread_mutex_lock(&g_wh_mu);
+    ho->next_thread = g_threads;
+    g_threads = ho;
+    pthread_mutex_unlock(&g_wh_mu);
     if (!handle || pthread_create(&ho->tid, NULL, win_thread_tramp, st) != 0) {
-        if (handle) {
-            pthread_mutex_lock(&g_wh_mu);
-            g_wh_slots[handle - 0x100] = NULL;
-            pthread_mutex_unlock(&g_wh_mu);
-            pthread_cond_destroy(&ho->ev_cv);
-        }
+        pthread_mutex_lock(&g_wh_mu);
+        thread_unlist_locked(ho);
+        if (handle) g_wh_slots[handle - 0x100] = NULL;
+        pthread_mutex_unlock(&g_wh_mu);
+        if (handle) pthread_cond_destroy(&ho->ev_cv);
         free(st); free(ho); c->rax = 0; return;
     }
-    if (tid_out) {
-        uint64_t tid = 0;
-        pthread_threadid_np(ho->tid, &tid);
-        W32(tid_out, (uint32_t)tid);
-    }
+    uint64_t tid = 0;
+    pthread_threadid_np(ho->tid, &tid);
+    pthread_mutex_lock(&g_wh_mu);
+    ho->ostid = (uint32_t)tid;
+    pthread_mutex_unlock(&g_wh_mu);
+    if (tid_out) W32(tid_out, (uint32_t)tid);
     c->rax = handle;
+}
+static void w_SuspendThread(CPU64 *c, void *ud) {
+    (void)ud;
+    pthread_mutex_lock(&g_wh_mu);
+    WinHandleObj *ho = wh_get(c->rcx);
+    if (!ho || ho->kind != WH_THREAD || ho->finished) {
+        pthread_mutex_unlock(&g_wh_mu);
+        c->rax = 0xFFFFFFFFU;
+        return;
+    }
+    uint32_t prev = (uint32_t)ho->suspended;
+    int need_mach = (ho->suspended == 0 && ho->cpu != NULL && !pthread_equal(ho->tid, pthread_self()));
+    mach_port_t mt = need_mach ? pthread_mach_thread_np(ho->tid) : MACH_PORT_NULL;
+    ho->suspended++;
+    if (need_mach && mt != MACH_PORT_NULL) ho->mach_suspended = 1;
+    /* Suspend while holding the locks a collector needs next (GetThreadContext, VirtualQuery,
+     * VirtualAlloc), so the target can never be frozen with one of them taken. */
+    pthread_mutex_lock(&g_vm_mu);
+    int failed = need_mach && mt != MACH_PORT_NULL && thread_suspend(mt) != KERN_SUCCESS;
+    pthread_mutex_unlock(&g_vm_mu);
+    if (failed) {
+        ho->mach_suspended = 0;
+        if (ho->suspended > 0) ho->suspended--;
+    }
+    pthread_mutex_unlock(&g_wh_mu);
+    c->rax = failed ? 0xFFFFFFFFU : prev;
 }
 static void w_ResumeThread(CPU64 *c, void *ud) {
     (void)ud;
+    mach_port_t mt = MACH_PORT_NULL;
     pthread_mutex_lock(&g_wh_mu);
     WinHandleObj *ho = wh_get(c->rcx);
     uint32_t prev = 0;
     if (ho && ho->kind == WH_THREAD && ho->suspended > 0) {
         prev = (uint32_t)ho->suspended;
         ho->suspended--;
-        if (ho->suspended == 0) pthread_cond_broadcast(&ho->ev_cv);
+        if (ho->suspended == 0) {
+            pthread_cond_broadcast(&ho->ev_cv);
+            if (ho->mach_suspended) {
+                ho->mach_suspended = 0;
+                mt = pthread_mach_thread_np(ho->tid);
+            }
+        }
     }
     pthread_mutex_unlock(&g_wh_mu);
+    if (mt != MACH_PORT_NULL) thread_resume(mt);
     c->rax = prev;
+}
+static void w_DuplicateHandle(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t src = c->rdx;
+    uint64_t dst_ptr = c->r9;
+    if (!dst_ptr) { c->rax = 0; return; }
+    if (src == (uint64_t)-1ULL /* GetCurrentProcess() */) { W64(dst_ptr, src); c->rax = 1; return; }
+    WinHandleObj *cur = src == (uint64_t)-2ULL /* GetCurrentThread() */ ? current_thread_object() : NULL;
+    pthread_mutex_lock(&g_wh_mu);
+    WinHandleObj *ho = cur ? cur : wh_get(src);
+    uint64_t h = ho ? wh_add_handle_locked(ho) : src; /* files and mappings keep their handle value */
+    if (ho && h) ho->closed = 0;
+    if (ho && h && ((uint32_t)win64_arg_i(c, 6) & 1U) && !cur) { /* DUPLICATE_CLOSE_SOURCE */
+        g_wh_slots[src - 0x100] = NULL;
+        ho->handles--;
+    }
+    pthread_mutex_unlock(&g_wh_mu);
+    if (!h) { c->rax = 0; return; }
+    W64(dst_ptr, h);
+    c->rax = 1;
+}
+/* Callers that keep only a thread id reopen the thread to wait for it, often after closing the creation handle. */
+static void w_OpenThread(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t want = (uint32_t)c->r8;
+    WinHandleObj *ho = want == win32_current_tid() ? current_thread_object() : NULL;
+    uint64_t h = 0;
+    pthread_mutex_lock(&g_wh_mu);
+    if (!ho) for (ho = g_threads; ho && ho->ostid != want; ho = ho->next_thread) { }
+    if (ho && want) h = wh_add_handle_locked(ho);
+    if (h) ho->closed = 0;
+    pthread_mutex_unlock(&g_wh_mu);
+    if (!h) win32_set_last_error(87U); /* ERROR_INVALID_PARAMETER: no such thread */
+    c->rax = h;
+}
+static void w_GetThreadId(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx == (uint64_t)-2ULL) { c->rax = win32_current_tid(); return; }
+    pthread_mutex_lock(&g_wh_mu);
+    WinHandleObj *ho = wh_get(c->rcx);
+    c->rax = ho && ho->kind == WH_THREAD ? ho->ostid : 0U;
+    pthread_mutex_unlock(&g_wh_mu);
+}
+static void w_GetThreadContext(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t ctx = c->rdx;
+    if (!ctx) { c->rax = 0; return; }
+    CPU64 *tcpu = NULL;
+    if (c->rcx == (uint64_t)-2ULL) {
+        tcpu = g_tls_cpu;
+    } else {
+        pthread_mutex_lock(&g_wh_mu);
+        WinHandleObj *ho = wh_get(c->rcx);
+        if (ho && ho->kind == WH_THREAD && !ho->finished) tcpu = ho->cpu;
+        pthread_mutex_unlock(&g_wh_mu);
+    }
+    if (!tcpu) { c->rax = 0; return; }
+    W64(ctx + 0x78, tcpu->rax);
+    W64(ctx + 0x80, tcpu->rcx);
+    W64(ctx + 0x88, tcpu->rdx);
+    W64(ctx + 0x90, tcpu->rbx);
+    W64(ctx + 0x98, tcpu->rsp);
+    W64(ctx + 0xa0, tcpu->rbp);
+    W64(ctx + 0xa8, tcpu->rsi);
+    W64(ctx + 0xb0, tcpu->rdi);
+    W64(ctx + 0xb8, tcpu->r8);
+    W64(ctx + 0xc0, tcpu->r9);
+    W64(ctx + 0xc8, tcpu->r10);
+    W64(ctx + 0xd0, tcpu->r11);
+    W64(ctx + 0xd8, tcpu->r12);
+    W64(ctx + 0xe0, tcpu->r13);
+    W64(ctx + 0xe8, tcpu->r14);
+    W64(ctx + 0xf0, tcpu->r15);
+    W64(ctx + 0xf8, tcpu->rip);
+    c->rax = 1;
 }
 
 static void w_CreateEventA(CPU64 *c, void *ud) {
@@ -746,9 +980,11 @@ static int wh_is_signaled_locked(uint64_t h) {
     return 1;
 }
 
+static __thread int g_tls_waited_thread; /* the satisfied wait was on a thread, which then has to be joined */
 static void wh_consume_locked(uint64_t h) {
     WinHandleObj *ho = wh_get(h);
     if (!ho) return;
+    if (ho->kind == WH_THREAD) g_tls_waited_thread = 1;
     if (ho->kind == WH_EVENT && !ho->ev_manual) ho->ev_signaled = 0;
     else if (ho->kind == WH_SEMAPHORE && ho->sem_count > 0) ho->sem_count--;
 }
@@ -820,13 +1056,14 @@ static void w_WaitForSingleObject(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t h = c->rcx;
     uint32_t ms = (uint32_t)c->rdx;
+    g_tls_waited_thread = 0;
     uint32_t r = wait_handles_impl(&h, 1, 0, ms);
-    if (r == 0) {
+    if (r == 0 && g_tls_waited_thread) {
         pthread_t to_join = 0;
         int do_join = 0;
         pthread_mutex_lock(&g_wh_mu);
         WinHandleObj *ho = wh_get(h);
-        if (ho && ho->kind == WH_THREAD && !ho->joined) {
+        if (ho && ho->kind == WH_THREAD && !ho->joined && !ho->detached) {
             ho->joined = 1;
             to_join = ho->tid;
             do_join = 1;
@@ -870,6 +1107,7 @@ static void w_CloseHandle(CPU64 *c, void *ud) {
     WinHandleObj *ho = wh_get(c->rcx);
     if (!ho) { pthread_mutex_unlock(&g_wh_mu); c->rax = 1; return; }
     g_wh_slots[c->rcx - 0x100] = NULL;
+    if (--ho->handles > 0) { pthread_mutex_unlock(&g_wh_mu); c->rax = 1; return; }
     ho->closed = 1;
     int fd_to_close = (ho->kind == WH_FILE && ho->fd >= 0) ? ho->fd : -1;
     if (ho->kind == WH_THREAD && !ho->joined && !ho->detached) {
@@ -1174,6 +1412,7 @@ static uint64_t     g_next_timer_id = 100;
 static int          g_cursor_count = 0;
 static int          g_cursor_clipped = 0;
 static int          g_cursor_locked = 0;
+static int          g_clip_rect[4]; /* ClipCursor rectangle, screen coordinates */
 static int          g_raw_mouse_reg = 0;
 static int          g_raw_kbd_reg = 0;
 static int          g_bb_w = 0, g_bb_h = 0;
@@ -1490,13 +1729,30 @@ static void scale_sdl_mouse(Uint32 win_id, int sx, int sy, int *ox, int *oy) {
     *ox = sx; *oy = sy;
 }
 
-void win32_set_mouse_xy(int x, int y) { g_mouse_x = x; g_mouse_y = y; }
+static void mouse_post_move(uint64_t h);
+/* Windows never lets the pointer leave the ClipCursor rectangle. A game that locks the pointer clips it to one
+ * pixel at the centre and then aims its UI ray from the pointer position, so relative motion must not move it. */
+static void mouse_clamp(void) {
+    if (!g_cursor_clipped) return;
+    int ox = 0, oy = 0;
+    win32_get_hwnd_pos(win32_primary_hwnd(), &ox, &oy);
+    int l = g_clip_rect[0] - ox, t = g_clip_rect[1] - oy, rr = g_clip_rect[2] - ox - 1, b = g_clip_rect[3] - oy - 1;
+    if (g_mouse_x > rr) g_mouse_x = rr;
+    if (g_mouse_y > b) g_mouse_y = b;
+    if (g_mouse_x < l) g_mouse_x = l;
+    if (g_mouse_y < t) g_mouse_y = t;
+}
+void win32_set_mouse_xy(int x, int y) { g_mouse_x = x; g_mouse_y = y; mouse_clamp(); }
 void win32_set_raw_mouse_registered(int reg) { g_raw_mouse_reg = reg ? 1 : 0; }
 void win32_set_raw_kbd_registered(int reg) { g_raw_kbd_reg = reg ? 1 : 0; }
 
-void win32_clip_cursor(int clipped, int locked) {
-    g_cursor_clipped = clipped ? 1 : 0;
+void win32_clip_cursor(const int *rect, int locked) {
+    int was_locked = g_cursor_locked, ox = g_mouse_x, oy = g_mouse_y;
+    if (rect) memcpy(g_clip_rect, rect, sizeof(g_clip_rect));
+    g_cursor_clipped = rect ? 1 : 0;
     g_cursor_locked = locked ? 1 : 0;
+    mouse_clamp();
+    if (locked && (!was_locked || ox != g_mouse_x || oy != g_mouse_y)) mouse_post_move(win32_primary_hwnd());
     if (!getenv("ELF64_HEADLESS")) {
         SDL_Window *w = win32_hwnd_to_sdl(win32_primary_hwnd());
         if (w) SDL_SetWindowMouseGrab(w, g_cursor_clipped ? SDL_TRUE : SDL_FALSE);
@@ -1519,6 +1775,11 @@ static uint32_t raw_rec_size(const uint8_t *p) {
     uint32_t sz = 0;
     memcpy(&sz, p + 4, 4);
     return (sz >= 24U && sz <= 48U) ? sz : 48U;
+}
+
+void win32_get_clip_rect(int out[4]) {
+    if (g_cursor_clipped) { memcpy(out, g_clip_rect, sizeof(g_clip_rect)); return; }
+    out[0] = out[1] = 0; out[2] = 1920; out[3] = 1080;
 }
 
 uint32_t win32_get_raw_input_data(uint64_t hraw, uint32_t cmd, uint64_t pdata, uint64_t pcb_va) {
@@ -1979,7 +2240,171 @@ static void pump_timers_to_msgq(void) {
     }
 }
 
+static volatile uint32_t g_script_frame = 0;
+
+void win32_script_input_tick(uint32_t frame) {
+    __atomic_store_n(&g_script_frame, frame, __ATOMIC_RELEASE);
+}
+
+/* Test hook: ELF64_CONTROL_FILE names a file that a test driver appends commands to, one per line:
+ * move X Y | look DX DY | down [BTN] | up [BTN] | click X Y | keydown VK | keyup VK | dump PATH | quit */
+static char g_ctl_dump[1024];
+static char g_ctl_frame[1024];
+static atomic_int g_ctl_dump_ready, g_ctl_frame_ready, g_ctl_quit;
+const char *win32_control_take_frame(void) {
+    return atomic_exchange(&g_ctl_frame_ready, 0) ? g_ctl_frame : NULL;
+}
+const char *win32_control_take_dump(void) {
+    return atomic_exchange(&g_ctl_dump_ready, 0) ? g_ctl_dump : NULL;
+}
+int win32_control_quit(void) { return atomic_load(&g_ctl_quit); }
+
+static uint16_t control_vk_to_scan(int vk) {
+    static const char letters[] = "\x1e\x30\x2e\x20\x12\x21\x22\x23\x17\x24\x25\x26\x32\x31\x18\x19\x10\x13\x1f\x14\x16\x2f\x11\x2d\x15\x2c";
+    if (vk >= 'A' && vk <= 'Z') return (uint8_t)letters[vk - 'A'];
+    if (vk >= '1' && vk <= '9') return (uint16_t)(vk - '1' + 2);
+    if (vk >= 0x70 && vk <= 0x79) return (uint16_t)(vk - 0x70 + 0x3B); /* F1-F10 */
+    switch (vk) {
+        case '0': return 0x0B; case 0x08: return 0x0E; case 0x09: return 0x0F; case 0x0D: return 0x1C;
+        case 0x10: case 0xA0: return 0x2A; case 0x11: case 0xA2: return 0x1D; case 0x1B: return 0x01;
+        case 0x20: return 0x39; default: return 0;
+    }
+}
+static void mouse_post_move(uint64_t h) {
+    msg_push(h, 0x0245 /* WM_POINTERUPDATE */, pointer_wparam(), pointer_screen_lp(h));
+    msg_push(h, 0x0200 /* WM_MOUSEMOVE */, mouse_mk_flags(), ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x);
+}
+static void control_move(uint64_t h, int x, int y) {
+    int dx = x - g_mouse_x, dy = y - g_mouse_y;
+    g_mouse_x = x; g_mouse_y = y;
+    mouse_clamp();
+    if (g_raw_mouse_reg && (dx || dy)) msg_push(h, 0x00FF, 0, push_raw_mouse(dx, dy, 0, 0));
+    mouse_post_move(h);
+}
+static void control_button(uint64_t h, int right, int dn) {
+    g_vk_down[right ? 0x02 : 0x01] = (uint8_t)dn;
+    if (g_raw_mouse_reg) msg_push(h, 0x00FF, 0, push_raw_mouse(0, 0, (uint16_t)((dn ? 1 : 2) << (right ? 2 : 0)), 0));
+    uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
+    msg_push(h, dn ? 0x0246U : 0x0247U, pointer_wparam(), pointer_screen_lp(h));
+    msg_push(h, (dn ? 0x0201U : 0x0202U) + (right ? 3U : 0U), mouse_mk_flags(), lp);
+}
+static void control_wheel(uint64_t h, int notches) {
+    uint16_t delta = (uint16_t)(int16_t)(notches * 120);
+    if (g_raw_mouse_reg) msg_push(h, 0x00FF, 0, push_raw_mouse(0, 0, 0x0400 /* RI_MOUSE_WHEEL */, delta));
+    msg_push(h, 0x024E /* WM_POINTERWHEEL */, 1ULL | ((uint64_t)delta << 16), pointer_screen_lp(h));
+    msg_push(h, 0x020A /* WM_MOUSEWHEEL */, mouse_mk_flags() | ((uint64_t)delta << 16), pointer_screen_lp(h));
+}
+static void control_key(uint64_t h, int vk, int dn) {
+    if (vk <= 0 || vk >= 256) return;
+    uint16_t sc = control_vk_to_scan(vk);
+    uint32_t wm = dn ? 0x0100U : 0x0101U;
+    g_vk_down[vk] = (uint8_t)dn;
+    if (g_raw_kbd_reg) msg_push(h, 0x00FF, 0, push_raw_keyboard((uint16_t)vk, sc, 0, dn, wm));
+    msg_push(h, wm, (uint64_t)vk, 1ULL | ((uint64_t)sc << 16) | (dn ? 0ULL : (3ULL << 30)));
+}
+static void win32_control_file_drain(void) {
+    static const char *path;
+    static int init, clicking;
+    static long pos;
+    static uint32_t next_at;
+    if (!init) { init = 1; path = getenv("ELF64_CONTROL_FILE"); }
+    if (!path || !*path) return;
+    uint32_t frame = __atomic_load_n(&g_script_frame, __ATOMIC_ACQUIRE);
+    if (frame < next_at) return;
+    uint64_t h = win32_primary_hwnd();
+    if (clicking == 1) { control_button(h, 0, 1); clicking = 2; next_at = frame + 6; return; }
+    if (clicking == 2) { control_button(h, 0, 0); clicking = 0; next_at = frame + 2; return; }
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    fseek(f, pos, SEEK_SET);
+    char ln[1100], op[16];
+    int a = 0, b = 0;
+    if (fgets(ln, sizeof(ln), f) && strchr(ln, '\n')) { /* one command per call, complete lines only */
+        pos = ftell(f);
+        ln[strcspn(ln, "\n")] = 0;
+        if (sscanf(ln, "%15s %i %i", op, &a, &b) >= 1) {
+            if (strcmp(op, "move") == 0) control_move(h, a, b);
+            else if (strcmp(op, "look") == 0) { if (g_raw_mouse_reg) msg_push(h, 0x00FF, 0, push_raw_mouse(a, b, 0, 0)); }
+            else if (strcmp(op, "click") == 0) { control_move(h, a, b); clicking = 1; next_at = frame + 10; }
+            else if (strcmp(op, "down") == 0) control_button(h, a, 1);
+            else if (strcmp(op, "up") == 0) control_button(h, a, 0);
+            else if (strcmp(op, "wheel") == 0) control_wheel(h, a);
+            else if (strcmp(op, "keydown") == 0) control_key(h, a, 1);
+            else if (strcmp(op, "keyup") == 0) control_key(h, a, 0);
+            else if (strcmp(op, "quit") == 0) atomic_store(&g_ctl_quit, 1);
+            else if (strcmp(op, "dump") == 0 && strlen(ln) > 5) {
+                snprintf(g_ctl_dump, sizeof(g_ctl_dump), "%s", ln + 5);
+                atomic_store(&g_ctl_dump_ready, 1);
+            } else if (strcmp(op, "frame") == 0 && strlen(ln) > 6) {
+                snprintf(g_ctl_frame, sizeof(g_ctl_frame), "%s", ln + 6);
+                atomic_store(&g_ctl_frame_ready, 1);
+            }
+        }
+    }
+    fclose(f);
+}
+
+static void win32_script_input_drain(void) {
+    win32_control_file_drain();
+    static int parsed = 0;
+    static struct { uint32_t f; int kind, a, b, done; } evs[64];
+    static int nevs = 0;
+    if (!parsed) {
+        parsed = 1;
+        const char *spec = getenv("ELF64_INPUT_SCRIPT");
+        if (spec && *spec) {
+            char buf[1024];
+            snprintf(buf, sizeof(buf), "%s", spec);
+            for (char *sv = NULL, *tok = strtok_r(buf, ",", &sv); tok && nevs < 60; tok = strtok_r(NULL, ",", &sv)) {
+                unsigned f = 0; int x = 0, y = 0; char op[16] = {0};
+                if (sscanf(tok, "%u:%15[^:]:%d:%d", &f, op, &x, &y) >= 3) {
+                    if (strcmp(op, "move") == 0) {
+                        evs[nevs++] = (typeof(evs[0])){ f, 0, x, y, 0 };
+                    } else if (strcmp(op, "click") == 0) {
+                        evs[nevs++] = (typeof(evs[0])){ f, 0, x, y, 0 };
+                        evs[nevs++] = (typeof(evs[0])){ f + 3, 1, 1, 0, 0 };
+                        evs[nevs++] = (typeof(evs[0])){ f + 8, 1, 0, 0, 0 };
+                    } else if (strcmp(op, "key") == 0) {
+                        evs[nevs++] = (typeof(evs[0])){ f, 2, x, 1, 0 };
+                        evs[nevs++] = (typeof(evs[0])){ f + 4, 2, x, 0, 0 };
+                    }
+                }
+            }
+        }
+    }
+    if (!nevs) return;
+    uint32_t frame = __atomic_load_n(&g_script_frame, __ATOMIC_ACQUIRE);
+    uint64_t h = win32_primary_hwnd();
+    for (int i = 0; i < nevs; i++) {
+        if (evs[i].done || evs[i].f > frame) continue;
+        evs[i].done = 1;
+        if (evs[i].kind == 0) {
+            int dx = evs[i].a - g_mouse_x, dy = evs[i].b - g_mouse_y;
+            g_mouse_x = evs[i].a; g_mouse_y = evs[i].b;
+            mouse_clamp();
+            if (g_raw_mouse_reg && (dx || dy)) msg_push(h, 0x00FF, 0, push_raw_mouse(dx, dy, 0, 0));
+            uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
+            msg_push(h, 0x0245, pointer_wparam(), pointer_screen_lp(h));
+            msg_push(h, 0x0200, mouse_mk_flags(), lp);
+        } else if (evs[i].kind == 1) {
+            int dn = evs[i].a;
+            g_vk_down[0x01] = (uint8_t)dn;
+            if (g_raw_mouse_reg) msg_push(h, 0x00FF, 0, push_raw_mouse(0, 0, dn ? 0x0001 : 0x0002, 0));
+            uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
+            msg_push(h, dn ? 0x0246U : 0x0247U, pointer_wparam(), pointer_screen_lp(h));
+            msg_push(h, dn ? 0x0201U : 0x0202U, mouse_mk_flags(), lp);
+        } else if (evs[i].kind == 2) {
+            int vk = evs[i].a, dn = evs[i].b;
+            if (vk > 0 && vk < 256) g_vk_down[vk] = (uint8_t)dn;
+            uint32_t wm = dn ? 0x0100U : 0x0101U;
+            if (g_raw_kbd_reg) msg_push(h, 0x00FF, 0, push_raw_keyboard((uint16_t)vk, 0, 0, dn, wm));
+            msg_push(h, wm, (uint64_t)vk, 1ULL | (dn ? 0ULL : (3ULL << 30)));
+        }
+    }
+}
+
 static void pump_sdl_to_msgq(void) {
+    win32_script_input_drain();
     pump_timers_to_msgq();
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
@@ -1995,6 +2420,7 @@ static void pump_sdl_to_msgq(void) {
             } else {
                 scale_sdl_mouse(ev.motion.windowID, ev.motion.x, ev.motion.y, &g_mouse_x, &g_mouse_y);
             }
+            mouse_clamp();
             if (g_raw_mouse_reg && (ev.motion.xrel || ev.motion.yrel)) {
                 if (io_log_enabled() && rel)
                     fprintf(stderr, "[io] sdl_motion rel=1 d=(%d,%d)\n", ev.motion.xrel, ev.motion.yrel);
@@ -2015,6 +2441,7 @@ static void pump_sdl_to_msgq(void) {
             int was_down = pointer_any_btn();
             if (!SDL_GetRelativeMouseMode())
                 scale_sdl_mouse(ev.button.windowID, ev.button.x, ev.button.y, &g_mouse_x, &g_mouse_y);
+            mouse_clamp();
             uint64_t lp = ((uint64_t)(uint16_t)g_mouse_y << 16) | (uint16_t)g_mouse_x;
             uint32_t wm = 0;
             uint16_t ri_btn = 0;
@@ -2158,6 +2585,11 @@ static void w_PeekMessageA(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 static void w_TranslateMessage(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
+static void w_PostQuitMessage(CPU64 *c, void *ud) {
+    (void)ud;
+    msg_push(win32_primary_hwnd(), 0x0012 /* WM_QUIT */, (uint64_t)(int64_t)(int32_t)c->rcx, 0);
+    c->rax = 0;
+}
 static void w_DispatchMessageA(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t msg_va = c->rcx;
@@ -2239,7 +2671,11 @@ static const Win32ShimEntry k_win32_64_shims[] = {
     { "DeleteCriticalSection",                w_DeleteCriticalSection },
     { "CreateThread",                         w_CreateThread },
     { "_beginthreadex",                       w_CreateThread },
+    { "SuspendThread",                        w_SuspendThread },
     { "ResumeThread",                         w_ResumeThread },
+    { "OpenThread", w_OpenThread }, { "GetThreadId", w_GetThreadId },
+    { "DuplicateHandle",                      w_DuplicateHandle },
+    { "GetThreadContext",                     w_GetThreadContext },
     { "CreateEventA",                         w_CreateEventA },
     { "CreateEventW",                         w_CreateEventA },
     { "CreateEventExA",                       w_CreateEventExA },
@@ -2275,7 +2711,7 @@ static const Win32ShimEntry k_win32_64_shims[] = {
     { "memset",    w_memset },    { "memcmp",   w_memcmp },
     { "strlen",    w_strlen },    { "strcmp",   w_strcmp },
     { "strncmp",   w_strncmp },   { "_stricmp", w_stricmp },
-    { "puts",      w_puts },      { "printf",   w_printf },
+    { "puts",      w_puts },      { "printf",   w_printf },   { "_cprintf", w_printf },
     { "snprintf",  w_snprintf },  { "_snprintf",w_snprintf },
     { "qsort",     w_qsort },     { "exit",     w_ExitProcess },
     { "_exit",     w_ExitProcess },
@@ -2288,6 +2724,7 @@ static const Win32ShimEntry k_win32_64_shims[] = {
     { "GetClientRect",     w_GetClientRect },
     { "PeekMessageA",      w_PeekMessageA },     { "PeekMessageW",     w_PeekMessageA },
     { "TranslateMessage",  w_TranslateMessage },
+    { "PostQuitMessage",   w_PostQuitMessage },
     { "DispatchMessageA",  w_DispatchMessageA }, { "DispatchMessageW", w_DispatchMessageA },
     { "DefWindowProcA",    w_DefWindowProcA },   { "DefWindowProcW",   w_DefWindowProcA },
     { "CallWindowProcA",   w_CallWindowProc },   { "CallWindowProcW",  w_CallWindowProc },

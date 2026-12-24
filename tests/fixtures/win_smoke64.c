@@ -3,6 +3,7 @@
 int _fltused = 1;
 
 __declspec(dllimport) int     win_dll_attached(void);
+__declspec(dllimport) int     win_dll_threads(void);
 __declspec(dllimport) int64_t win_sum6(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f);
 __declspec(dllimport) double  win_lerp(double a, double b, double t);
 
@@ -29,6 +30,12 @@ static DWORD win_worker(void *param) {
         __sync_fetch_and_add(&ctx->atomic_sum, 1);
     }
     return (TlsGetValue(ctx->tls_idx) == (void *)0xBEEF) ? 0 : 1;
+}
+
+static DWORD slow_worker(void *param) {
+    Sleep(150);
+    *(volatile DWORD *)param = 1;
+    return 0;
 }
 
 /* Read Windows TEB self-pointer via gs:[0x30]. */
@@ -120,6 +127,23 @@ int main(void) {
         printf("FAIL: threads cs=%lld atomic=%lld\n", ctx.cs_sum, ctx.atomic_sum);
         ExitProcess(11);
     }
+    if (win_dll_threads() != 404) {
+        printf("FAIL: DllMain thread notifications=%d\n", win_dll_threads());
+        ExitProcess(12);
+    }
+
+    /* Reopen a thread by id after its creation handle is closed, then wait for it */
+    volatile DWORD slow_done = 0;
+    DWORD slow_tid = 0;
+    HANDLE slow = CreateThread(NULL, 0, slow_worker, (void *)&slow_done, 0, &slow_tid);
+    CloseHandle(slow);
+    slow = OpenThread(0x00100000 /* SYNCHRONIZE */, 0, slow_tid);
+    if (!slow || WaitForSingleObject(slow, INFINITE) != 0 || !slow_done || GetThreadId(slow) != slow_tid) {
+        printf("FAIL: OpenThread\n");
+        ExitProcess(13);
+    }
+    CloseHandle(slow);
+    if (OpenThread(0x00100000, 0, 0xFFFFFFF0u)) { printf("FAIL: OpenThread of no thread\n"); ExitProcess(14); }
 
     printf("WIN_SMOKE64 PASS dll=%d sum6=%lld lerp=%.2f teb=0x%llx threads=%lld/%lld\n",
            win_dll_attached(), s6, lr, (unsigned long long)teb, ctx.cs_sum, ctx.atomic_sum);

@@ -1,7 +1,12 @@
 #include "runtime64.h"
+#include "win32_common.h"
 #include "win64_abi.h"
 
+#include <CommonCrypto/CommonCrypto.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
 #include <ctype.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -490,19 +495,17 @@ typedef struct {
 static void *tp_worker_main(void *arg) {
     WinTpTaskArg *ta = (WinTpTaskArg *)arg;
     CPU64 sub;
-    memset(&sub, 0, sizeof(sub));
-    uint8_t *stk = (uint8_t *)calloc(1, 512 * 1024);
-    if (stk) {
-        sub.rsp = ((uint64_t)(uintptr_t)(stk + 512 * 1024 - 64)) & ~15ULL;
-        if (ta->is_tp) {
-            /* PTP_WORK_CALLBACK(Instance, Context, Work) */
-            rt_invoke_win64(&sub, ta->fn_va, 0, ta->ctx_va, (uint64_t)(uintptr_t)ta->work, 0, 0, 0);
-        } else {
-            /* LPTHREAD_START_ROUTINE(Context) */
-            rt_invoke_win64(&sub, ta->fn_va, ta->ctx_va, 0, 0, 0, 0, 0);
-        }
-        free(stk);
+    rt_init_thread_cpu(&sub, 1024 * 1024);
+    size_t attached = win32_guest_thread_attach(&sub);
+    if (ta->is_tp) {
+        /* PTP_WORK_CALLBACK(Instance, Context, Work) */
+        rt_invoke_win64(&sub, ta->fn_va, 0, ta->ctx_va, (uint64_t)(uintptr_t)ta->work, 0, 0, 0);
+    } else {
+        /* LPTHREAD_START_ROUTINE(Context) */
+        rt_invoke_win64(&sub, ta->fn_va, ta->ctx_va, 0, 0, 0, 0, 0);
     }
+    win32_guest_thread_detach(&sub, attached);
+    rt_destroy_thread_cpu(&sub);
     if (ta->work) {
         WinTpWork *w = ta->work;
         int destroy = 0;
@@ -1314,6 +1317,32 @@ static void w_GetUserNameA(CPU64 *c, void *ud) {
     }
     c->rax = 0;
 }
+/* The interactive window station and its desktop: callers read their names and the "visible" flag. */
+#define HWINSTA_USER 0x51ULL
+#define HDESK_USER   0x52ULL
+static void w_GetProcessWindowStation(CPU64 *c, void *ud) { (void)ud; c->rax = HWINSTA_USER; }
+static void w_GetThreadDesktop(CPU64 *c, void *ud) { (void)ud; c->rax = HDESK_USER; }
+static void user_object_information(CPU64 *c, int wide) {
+    int index = (int)c->rdx, desk = c->rcx != HWINSTA_USER;
+    uint32_t cap = (uint32_t)c->r9, need;
+    uint64_t need_p = win64_arg_i(c, 4);
+    uint8_t out[32] = {0};
+    if (index == 1) { /* UOI_FLAGS: USEROBJECTFLAGS, dwFlags = WSF_VISIBLE for the window station */
+        W32((uint64_t)(uintptr_t)out + 8, desk ? 0 : 1);
+        need = 12;
+    } else if (index == 2 || index == 3) { /* UOI_NAME, UOI_TYPE */
+        const char *t = index == 2 ? (desk ? "Default" : "WinSta0") : (desk ? "Desktop" : "WindowStation");
+        size_t n = strlen(t) + 1;
+        for (size_t i = 0; i < n; i++) out[wide ? i * 2 : i] = (uint8_t)t[i];
+        need = (uint32_t)(wide ? n * 2 : n);
+    } else { win32_set_last_error(87); c->rax = 0; return; }
+    if (need_p) W32(need_p, need);
+    if (!c->r8 || cap < need) { win32_set_last_error(122); c->rax = 0; return; } /* ERROR_INSUFFICIENT_BUFFER */
+    memcpy((void *)(uintptr_t)c->r8, out, need);
+    c->rax = 1;
+}
+static void w_GetUserObjectInformation(CPU64 *c, void *ud)   { (void)ud; user_object_information(c, 0); }
+static void w_GetUserObjectInformation_w(CPU64 *c, void *ud) { (void)ud; user_object_information(c, 1); }
 static void w_GetActiveProcessorCount(CPU64 *c, void *ud) {
     (void)ud;
     long n = sysconf(_SC_NPROCESSORS_ONLN);
@@ -1401,23 +1430,402 @@ static void w_PropVariantCopy(CPU64 *c, void *ud) {
     if (c->rcx && c->rdx) { memcpy((void *)(uintptr_t)c->rcx, (const void *)(uintptr_t)c->rdx, 24); c->rax = 0; }
     else c->rax = 0x80070057ULL;
 }
+/* BCrypt hashing (and HMAC) over CommonCrypto; the guest picks the algorithm, MD5 included. */
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+typedef struct { uint32_t magic, len, block; int hmac_alg; int hmac; } BcAlg;
+typedef struct {
+    uint32_t magic; int owned; BcAlg alg;
+    union { CC_MD5_CTX md5; CC_SHA1_CTX sha1; CC_SHA256_CTX sha256; CC_SHA512_CTX sha512; CCHmacContext hm; } u;
+} BcHash;
+#define BC_ALG  0x474C4142U
+#define BC_HASH 0x48534148U
+static void bc_reset(BcHash *h, const void *key, size_t kn) {
+    if (h->alg.hmac) { CCHmacInit(&h->u.hm, (CCHmacAlgorithm)h->alg.hmac_alg, key ? key : "", kn); return; }
+    switch (h->alg.hmac_alg) {
+    case kCCHmacAlgMD5:    CC_MD5_Init(&h->u.md5); break;
+    case kCCHmacAlgSHA1:   CC_SHA1_Init(&h->u.sha1); break;
+    case kCCHmacAlgSHA256: CC_SHA256_Init(&h->u.sha256); break;
+    case kCCHmacAlgSHA384: CC_SHA384_Init(&h->u.sha512); break;
+    default:               CC_SHA512_Init(&h->u.sha512); break;
+    }
+}
+static void w_BCryptOpenAlgorithmProvider(CPU64 *c, void *ud) {
+    (void)ud;
+    static const struct { const char *n; int a; uint32_t len, block; } t[] = {
+        { "MD5", kCCHmacAlgMD5, 16, 64 }, { "SHA1", kCCHmacAlgSHA1, 20, 64 }, { "SHA256", kCCHmacAlgSHA256, 32, 64 },
+        { "SHA384", kCCHmacAlgSHA384, 48, 128 }, { "SHA512", kCCHmacAlgSHA512, 64, 128 } };
+    char nm[64] = "";
+    if (!c->rcx || !c->rdx) { c->rax = 0xC000000DULL; return; }
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, nm, sizeof(nm));
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        if (strcmp(nm, t[i].n) != 0) continue;
+        BcAlg *a = (BcAlg *)calloc(1, sizeof(*a));
+        if (!a) { c->rax = 0xC0000017ULL; return; }
+        *a = (BcAlg){ BC_ALG, t[i].len, t[i].block, t[i].a, (c->r9 & 8U) != 0 /* BCRYPT_ALG_HANDLE_HMAC_FLAG */ };
+        W64(c->rcx, (uint64_t)(uintptr_t)a);
+        c->rax = 0;
+        return;
+    }
+    W64(c->rcx, 0);
+    c->rax = 0xC0000225ULL; /* STATUS_NOT_FOUND */
+}
+static void w_BCryptCloseAlgorithmProvider(CPU64 *c, void *ud) {
+    (void)ud;
+    BcAlg *a = (BcAlg *)(uintptr_t)c->rcx;
+    if (a && a->magic == BC_ALG) { a->magic = 0; free(a); }
+    c->rax = 0;
+}
+static void w_BCryptGetProperty(CPU64 *c, void *ud) {
+    (void)ud;
+    const uint32_t *m = (const uint32_t *)(uintptr_t)c->rcx;
+    const BcAlg *a = !m ? NULL : *m == BC_ALG ? (const BcAlg *)(const void *)m : *m == BC_HASH ? &((const BcHash *)(const void *)m)->alg : NULL;
+    char nm[64] = "";
+    uint32_t v;
+    uint64_t res = win64_arg_i(c, 4);
+    if (!a || !c->rdx) { c->rax = 0xC0000008ULL; return; }
+    win32_w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, nm, sizeof(nm));
+    if (strcmp(nm, "ObjectLength") == 0) v = (uint32_t)sizeof(BcHash);
+    else if (strcmp(nm, "HashDigestLength") == 0) v = a->len;
+    else if (strcmp(nm, "HashBlockLength") == 0) v = a->block;
+    else { c->rax = 0xC00000BBULL; return; }
+    if (res) W32(res, 4);
+    if (!c->r8) { c->rax = 0; return; }
+    if ((uint32_t)c->r9 < 4) { c->rax = 0xC0000023ULL; return; } /* STATUS_BUFFER_TOO_SMALL */
+    W32(c->r8, v);
+    c->rax = 0;
+}
+static void w_BCryptCreateHash(CPU64 *c, void *ud) {
+    (void)ud;
+    BcAlg *a = (BcAlg *)(uintptr_t)c->rcx;
+    if (!a || a->magic != BC_ALG || !c->rdx) { c->rax = 0xC0000008ULL; return; }
+    /* The state lives on our heap: the caller's object buffer has no alignment guarantee. */
+    BcHash *h = (BcHash *)calloc(1, sizeof(*h));
+    if (!h) { c->rax = 0xC0000017ULL; return; }
+    h->magic = BC_HASH; h->alg = *a;
+    bc_reset(h, (const void *)(uintptr_t)win64_arg_i(c, 4), (uint32_t)win64_arg_i(c, 5));
+    W64(c->rdx, (uint64_t)(uintptr_t)h);
+    c->rax = 0;
+}
+static void w_BCryptDuplicateHash(CPU64 *c, void *ud) {
+    (void)ud;
+    BcHash *h = (BcHash *)(uintptr_t)c->rcx, *n = (h && h->magic == BC_HASH && c->rdx) ? (BcHash *)malloc(sizeof(*n)) : NULL;
+    if (!n) { c->rax = 0xC0000008ULL; return; }
+    *n = *h;
+    W64(c->rdx, (uint64_t)(uintptr_t)n);
+    c->rax = 0;
+}
+static void w_BCryptHashData(CPU64 *c, void *ud) {
+    (void)ud;
+    BcHash *h = (BcHash *)(uintptr_t)c->rcx;
+    const void *p = (const void *)(uintptr_t)c->rdx;
+    CC_LONG n = (CC_LONG)c->r8;
+    if (!h || h->magic != BC_HASH) { c->rax = 0xC0000008ULL; return; }
+    if (h->alg.hmac) CCHmacUpdate(&h->u.hm, p, n);
+    else switch (h->alg.hmac_alg) {
+    case kCCHmacAlgMD5:    CC_MD5_Update(&h->u.md5, p, n); break;
+    case kCCHmacAlgSHA1:   CC_SHA1_Update(&h->u.sha1, p, n); break;
+    case kCCHmacAlgSHA256: CC_SHA256_Update(&h->u.sha256, p, n); break;
+    case kCCHmacAlgSHA384: CC_SHA384_Update(&h->u.sha512, p, n); break;
+    default:               CC_SHA512_Update(&h->u.sha512, p, n); break;
+    }
+    c->rax = 0;
+}
+static void w_BCryptFinishHash(CPU64 *c, void *ud) {
+    (void)ud;
+    BcHash *h = (BcHash *)(uintptr_t)c->rcx;
+    uint8_t out[64];
+    if (!h || h->magic != BC_HASH) { c->rax = 0xC0000008ULL; return; }
+    if (!c->rdx || (uint32_t)c->r8 != h->alg.len) { c->rax = 0xC000000DULL; return; }
+    if (h->alg.hmac) CCHmacFinal(&h->u.hm, out);
+    else switch (h->alg.hmac_alg) {
+    case kCCHmacAlgMD5:    CC_MD5_Final(out, &h->u.md5); break;
+    case kCCHmacAlgSHA1:   CC_SHA1_Final(out, &h->u.sha1); break;
+    case kCCHmacAlgSHA256: CC_SHA256_Final(out, &h->u.sha256); break;
+    case kCCHmacAlgSHA384: CC_SHA384_Final(out, &h->u.sha512); break;
+    default:               CC_SHA512_Final(out, &h->u.sha512); break;
+    }
+    memcpy((void *)(uintptr_t)c->rdx, out, h->alg.len);
+    c->rax = 0;
+}
+static void w_BCryptDestroyHash(CPU64 *c, void *ud) {
+    (void)ud;
+    BcHash *h = (BcHash *)(uintptr_t)c->rcx;
+    if (h && h->magic == BC_HASH) { h->magic = 0; free(h); }
+    c->rax = 0;
+}
+/* Legacy CryptoAPI hashes share the BCrypt state. */
+static void w_CryptCreateHash(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t out = win64_arg_i(c, 4);
+    BcAlg a = { BC_ALG, 0, 64, 0, 0 };
+    switch ((uint32_t)c->rdx) {
+    case 0x8003U: a.len = 16; a.hmac_alg = kCCHmacAlgMD5; break;
+    case 0x8004U: a.len = 20; a.hmac_alg = kCCHmacAlgSHA1; break;
+    case 0x800CU: a.len = 32; a.hmac_alg = kCCHmacAlgSHA256; break;
+    case 0x800DU: a.len = 48; a.hmac_alg = kCCHmacAlgSHA384; a.block = 128; break;
+    case 0x800EU: a.len = 64; a.hmac_alg = kCCHmacAlgSHA512; a.block = 128; break;
+    default: win32_set_last_error(0x80090008U); c->rax = 0; return; /* NTE_BAD_ALGID */
+    }
+    BcHash *h = out ? (BcHash *)calloc(1, sizeof(*h)) : NULL;
+    if (!h) { win32_set_last_error(87U); c->rax = 0; return; }
+    h->magic = BC_HASH; h->alg = a;
+    bc_reset(h, NULL, 0);
+    W64(out, (uint64_t)(uintptr_t)h);
+    c->rax = 1;
+}
+static void w_CryptHashData(CPU64 *c, void *ud) { w_BCryptHashData(c, ud); c->rax = c->rax == 0; }
+static void w_CryptDestroyHash(CPU64 *c, void *ud) { w_BCryptDestroyHash(c, ud); c->rax = 1; }
+static void w_CryptGetHashParam(CPU64 *c, void *ud) {
+    (void)ud;
+    BcHash *h = (BcHash *)(uintptr_t)c->rcx;
+    uint32_t what = (uint32_t)c->rdx;
+    if (!h || h->magic != BC_HASH || !c->r9 || (what != 2U && what != 4U)) { win32_set_last_error(87U); c->rax = 0; return; }
+    uint32_t need = what == 4U ? 4U : h->alg.len, cap = R32(c->r9);
+    W32(c->r9, need);
+    if (!c->r8) { c->rax = 1; return; }
+    if (cap < need) { win32_set_last_error(234U); c->rax = 0; return; }
+    if (what == 4U) { W32(c->r8, h->alg.len); c->rax = 1; return; }
+    BcHash copy = *h; /* HP_HASHVAL may be read more than once */
+    CPU64 t;
+    memset(&t, 0, sizeof(t));
+    t.rcx = (uint64_t)(uintptr_t)&copy; t.rdx = c->r8; t.r8 = need;
+    w_BCryptFinishHash(&t, NULL);
+    c->rax = t.rax == 0;
+}
+#pragma clang diagnostic pop
+/* crypt32 certificate stores and chain validation. Trust decisions are macOS's own (SecTrust),
+ * so games validate TLS peers against the system roots, host name included. */
+#define CERT_MAGIC 0x54524543U
+typedef struct { CFMutableArrayRef certs; } CertStore;
+typedef struct { uint8_t ctx[40]; uint32_t magic; int refs; CFDataRef der; CertStore *own; uint8_t info[256]; } CertCtx;
+typedef struct { uint8_t ctx[64]; uint32_t magic; int refs; CFMutableArrayRef certs; } CertChain;
+static struct {
+    SecCertificateRef (*create)(CFAllocatorRef, CFDataRef);
+    CFDataRef (*data)(SecCertificateRef);
+    SecPolicyRef (*ssl)(Boolean, CFStringRef);
+    OSStatus (*trust)(CFTypeRef, CFTypeRef, SecTrustRef *);
+    bool (*eval)(SecTrustRef, CFErrorRef *);
+} g_sec;
+static pthread_once_t g_sec_once = PTHREAD_ONCE_INIT;
+static void sec_load(void) {
+    void *h = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return;
+    *(void **)&g_sec.ssl = dlsym(h, "SecPolicyCreateSSL");
+    *(void **)&g_sec.trust = dlsym(h, "SecTrustCreateWithCertificates");
+    *(void **)&g_sec.eval = dlsym(h, "SecTrustEvaluateWithError");
+    *(void **)&g_sec.create = dlsym(h, "SecCertificateCreateWithData");
+    *(void **)&g_sec.data = dlsym(h, "SecCertificateCopyData");
+}
+/* Returns 0 when trusted, else the matching CERT_E_* code. The leaf is certs[0]. */
+static uint32_t cert_evaluate(CFArrayRef certs, const char *host) {
+    uint32_t res = 0x800B010AU; /* CERT_E_CHAINING */
+    CFStringRef hs = host ? CFStringCreateWithCString(NULL, host, kCFStringEncodingUTF8) : NULL;
+    SecPolicyRef pol = g_sec.ssl ? g_sec.ssl(true, hs) : NULL;
+    SecTrustRef tr = NULL;
+    if (pol && g_sec.trust && g_sec.eval && g_sec.trust(certs, pol, &tr) == 0 && tr) {
+        CFErrorRef err = NULL;
+        if (g_sec.eval(tr, &err)) res = 0;
+        else if (err) {
+            switch ((int)CFErrorGetCode(err)) {
+            case -67602: res = 0x800B010FU; break; /* errSecHostNameMismatch  -> CERT_E_CN_NO_MATCH */
+            case -67818: res = 0x800B0101U; break; /* errSecCertificateExpired -> CERT_E_EXPIRED */
+            case -67820: res = 0x800B010CU; break; /* errSecCertificateRevoked -> CERT_E_REVOKED */
+            default:     res = 0x800B0109U; break; /* CERT_E_UNTRUSTEDROOT */
+            }
+        }
+        if (err) CFRelease(err);
+    }
+    if (tr) CFRelease(tr);
+    if (pol) CFRelease(pol);
+    if (hs) CFRelease(hs);
+    return res;
+}
+static void w_CertOpenStore(CPU64 *c, void *ud) {
+    (void)ud;
+    /* CERT_STORE_PROV_MEMORY (2), or a system store, which opens empty: SecTrust supplies the roots. */
+    CertStore *st = (CertStore *)calloc(1, sizeof(*st));
+    pthread_once(&g_sec_once, sec_load);
+    if (st) st->certs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    c->rax = (uint64_t)(uintptr_t)st;
+}
+static void w_CertCloseStore(CPU64 *c, void *ud) {
+    (void)ud;
+    CertStore *st = (CertStore *)(uintptr_t)c->rcx;
+    if (st) { if (st->certs) CFRelease(st->certs); free(st); }
+    c->rax = 1;
+}
+static CertCtx *cert_ctx_new(CFDataRef der, uint64_t store) { /* takes over the reference to der */
+    CertCtx *x = (CertCtx *)calloc(1, sizeof(*x));
+    if (!x) { CFRelease(der); return NULL; }
+    x->magic = CERT_MAGIC; x->refs = 1; x->der = der;
+    uint64_t b = (uint64_t)(uintptr_t)x;
+    W32(b, 1U); /* X509_ASN_ENCODING */
+    W64(b + 8, (uint64_t)(uintptr_t)CFDataGetBytePtr(der));
+    W32(b + 16, (uint32_t)CFDataGetLength(der));
+    W64(b + 24, (uint64_t)(uintptr_t)x->info);
+    W64(b + 32, store);
+    return x;
+}
+/* A peer's chain (SecCertificateRef, leaf first) as a CERT_CONTEXT whose store holds the other certificates. */
+uint64_t win32_cert_context_from_chain(CFArrayRef chain) {
+    pthread_once(&g_sec_once, sec_load);
+    CertStore *st = g_sec.data ? (CertStore *)calloc(1, sizeof(*st)) : NULL;
+    if (!st) return 0;
+    st->certs = CFArrayCreateMutableCopy(NULL, 0, chain);
+    CFDataRef d = g_sec.data((SecCertificateRef)(uintptr_t)CFArrayGetValueAtIndex(chain, 0));
+    CertCtx *x = d ? cert_ctx_new(d, (uint64_t)(uintptr_t)st) : NULL;
+    if (!x) { CFRelease(st->certs); free(st); return 0; }
+    x->own = st;
+    return (uint64_t)(uintptr_t)x;
+}
+static void w_CertAddEncodedCertificateToStore(CPU64 *c, void *ud) {
+    (void)ud;
+    CertStore *st = (CertStore *)(uintptr_t)c->rcx;
+    uint64_t out = win64_arg_i(c, 5);
+    pthread_once(&g_sec_once, sec_load);
+    CFDataRef d = c->r8 && g_sec.create ? CFDataCreate(NULL, (const UInt8 *)(uintptr_t)c->r8, (CFIndex)(uint32_t)c->r9) : NULL;
+    SecCertificateRef sc = d ? g_sec.create(NULL, d) : NULL;
+    if (out) W64(out, 0);
+    if (!sc) { if (d) CFRelease(d); win32_set_last_error(0x8009310BU); c->rax = 0; return; } /* CRYPT_E_ASN1_BADTAG */
+    if (st && st->certs) CFArrayAppendValue(st->certs, sc);
+    CFRelease(sc);
+    if (out) {
+        CertCtx *x = cert_ctx_new(d, c->rcx);
+        if (!x) { c->rax = 0; return; }
+        W64(out, (uint64_t)(uintptr_t)x);
+    } else CFRelease(d);
+    c->rax = 1;
+}
+static void w_CertFreeCertificateContext(CPU64 *c, void *ud) {
+    (void)ud;
+    CertCtx *x = (CertCtx *)(uintptr_t)c->rcx;
+    if (x && x->magic == CERT_MAGIC && __atomic_sub_fetch(&x->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        x->magic = 0; CFRelease(x->der);
+        if (x->own) { if (x->own->certs) CFRelease(x->own->certs); free(x->own); }
+        free(x);
+    }
+    c->rax = 1;
+}
+static void w_CertDuplicateCertificateContext(CPU64 *c, void *ud) {
+    (void)ud;
+    CertCtx *x = (CertCtx *)(uintptr_t)c->rcx;
+    if (x && x->magic == CERT_MAGIC) __atomic_add_fetch(&x->refs, 1, __ATOMIC_ACQ_REL);
+    c->rax = c->rcx;
+}
+static void w_CertGetCertificateChain(CPU64 *c, void *ud) {
+    (void)ud;
+    CertCtx *x = (CertCtx *)(uintptr_t)c->rdx;
+    CertStore *extra = (CertStore *)(uintptr_t)c->r9;
+    uint64_t out = win64_arg_i(c, 7);
+    if (!x || x->magic != CERT_MAGIC || !out) { win32_set_last_error(87U); c->rax = 0; return; }
+    if (!extra) extra = (CertStore *)(uintptr_t)R64((uint64_t)(uintptr_t)x + 32);
+    CertChain *ch = (CertChain *)calloc(1, sizeof(*ch));
+    SecCertificateRef leaf = g_sec.create(NULL, x->der);
+    if (!ch || !leaf) { free(ch); if (leaf) CFRelease(leaf); c->rax = 0; return; }
+    ch->magic = CERT_MAGIC; ch->refs = 1;
+    ch->certs = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
+    CFArrayAppendValue(ch->certs, leaf);
+    CFRelease(leaf);
+    if (extra && extra->certs) CFArrayAppendArray(ch->certs, extra->certs, CFRangeMake(0, CFArrayGetCount(extra->certs)));
+    uint32_t e = cert_evaluate(ch->certs, NULL);
+    uint64_t b = (uint64_t)(uintptr_t)ch;
+    W32(b, 56U);
+    /* CERT_TRUST_IS_NOT_TIME_VALID 1, IS_REVOKED 4, IS_UNTRUSTED_ROOT 0x20 */
+    W32(b + 4, e == 0 ? 0U : e == 0x800B0101U ? 1U : e == 0x800B010CU ? 4U : 0x20U);
+    W64(out, b);
+    c->rax = 1;
+}
+static void w_CertFreeCertificateChain(CPU64 *c, void *ud) {
+    (void)ud;
+    CertChain *ch = (CertChain *)(uintptr_t)c->rcx;
+    if (ch && ch->magic == CERT_MAGIC) { ch->magic = 0; CFRelease(ch->certs); free(ch); }
+}
+static void w_CertVerifyCertificateChainPolicy(CPU64 *c, void *ud) {
+    (void)ud;
+    CertChain *ch = (CertChain *)(uintptr_t)c->rdx;
+    uint64_t para = c->r8, st = c->r9;
+    if (!ch || ch->magic != CERT_MAGIC || !st) { win32_set_last_error(87U); c->rax = 0; return; }
+    char host[512] = "";
+    if (c->rcx == 4 && para) { /* CERT_CHAIN_POLICY_SSL: pvExtraPolicyPara -> SSL_EXTRA.pwszServerName */
+        uint64_t ex = R64(para + 8), nm = ex ? R64(ex + 16) : 0;
+        if (nm) win32_w16_to_u8((const uint16_t *)(uintptr_t)nm, host, sizeof(host));
+    }
+    uint32_t e = cert_evaluate(ch->certs, host[0] ? host : NULL);
+    W32(st + 4, e);
+    W32(st + 8, e ? 0U : 0xFFFFFFFFU);
+    W32(st + 12, e ? 0U : 0xFFFFFFFFU);
+    c->rax = 1; /* the call succeeded; the verdict is in dwError */
+}
+static void w_PathCombineA(CPU64 *c, void *ud) {
+    (void)ud;
+    char *d = (char *)(uintptr_t)c->rcx;
+    const char *a = (const char *)(uintptr_t)c->rdx, *b = (const char *)(uintptr_t)c->r8;
+    char out[1024];
+    if (!d || (!a && !b)) { c->rax = 0; return; }
+    if (!a) a = "";
+    if (!b) b = "";
+    size_t l = strlen(a);
+    if (b[0] == '\\' || (b[0] && b[1] == ':')) snprintf(out, sizeof(out), "%s", b);
+    else snprintf(out, sizeof(out), "%s%s%s", a, (l && b[0] && a[l - 1] != '\\' && a[l - 1] != '/') ? "\\" : "", b);
+    snprintf(d, 260, "%s", out);
+    c->rax = c->rcx;
+}
+static void w_PathStripPathA(CPU64 *c, void *ud) {
+    (void)ud;
+    char *p = (char *)(uintptr_t)c->rcx, *b = p;
+    if (!p) return;
+    for (char *q = p; *q; q++) if ((*q == '\\' || *q == '/' || *q == ':') && q[1] && q[1] != '\\') b = q + 1;
+    if (b != p) memmove(p, b, strlen(b) + 1);
+}
+/* DMO_MEDIA_TYPE (x64): pUnk +64, cbFormat +72, pbFormat +80, 88 bytes. */
+static void w_MoInitMediaType(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = 0x80004003ULL; return; }
+    memset((void *)(uintptr_t)c->rcx, 0, 88);
+    if ((uint32_t)c->rdx) {
+        void *aud = NULL;
+        RTShimFn fn = rt_find_shim("CoTaskMemAlloc", &aud);
+        CPU64 t;
+        memset(&t, 0, sizeof(t));
+        t.rcx = (uint32_t)c->rdx;
+        if (fn) fn(&t, aud);
+        if (!t.rax) { c->rax = 0x8007000EULL; return; }
+        W64(c->rcx + 80, t.rax);
+        W32(c->rcx + 72, (uint32_t)c->rdx);
+    }
+    c->rax = 0;
+}
+static void w_MoFreeMediaType(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx && R64(c->rcx + 80)) {
+        void *fud = NULL;
+        RTShimFn fn = rt_find_shim("CoTaskMemFree", &fud);
+        CPU64 t;
+        memset(&t, 0, sizeof(t));
+        t.rcx = R64(c->rcx + 80);
+        if (fn) fn(&t, fud);
+        W64(c->rcx + 80, 0); W32(c->rcx + 72, 0);
+    }
+    c->rax = 0;
+}
+static void w_RtlGetDeviceFamilyInfoEnum(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) W64(c->rcx, (10ULL << 48) | (19045ULL << 16)); /* same build GetVersionEx reports */
+    if (c->rdx) W32(c->rdx, 3U); /* DEVICEFAMILYINFOENUM_DESKTOP */
+    if (c->r8)  W32(c->r8, 3U);  /* DEVICEFAMILYDEVICEFORM_DESKTOP */
+}
+static void w_CoGetApartmentType(CPU64 *c, void *ud) {
+    (void)ud;
+    if (c->rcx) W32(c->rcx, 1U); /* APTTYPE_MTA */
+    if (c->rdx) W32(c->rdx, 0U);
+    c->rax = 0;
+}
 static void w_BCryptFail(CPU64 *c, void *ud) { (void)ud; c->rax = 0xC00000BBULL; /* STATUS_NOT_SUPPORTED */ }
 static void w_HidD_GetHidGuid(CPU64 *c, void *ud) {
     (void)ud;
     static const uint8_t k_hid[16] = { 0xB2,0x55,0x1E,0x4D, 0x6F,0xF1, 0xCF,0x11, 0x88,0xCB, 0x00,0x11,0x11,0x00,0x00,0x30 };
     if (c->rcx) memcpy((void *)(uintptr_t)c->rcx, k_hid, 16);
-}
-
-static uint64_t g_sec_fn_table[32];
-static void w_sec_unsupported(CPU64 *c, void *ud) { (void)ud; c->rax = 0x80090302ULL; /* SEC_E_UNSUPPORTED_FUNCTION */ }
-static void w_InitSecurityInterfaceA(CPU64 *c, void *ud) {
-    (void)ud;
-    if (!g_sec_fn_table[1]) {
-        uint64_t th = rt_alloc_dynamic_thunk("secur32_stub", w_sec_unsupported, NULL);
-        g_sec_fn_table[0] = 0; /* SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION */
-        for (int i = 1; i < 32; i++) g_sec_fn_table[i] = th;
-    }
-    c->rax = (uint64_t)(uintptr_t)g_sec_fn_table;
 }
 
 static void w_GetSystemTimePreciseAsFileTime(CPU64 *c, void *ud) {
@@ -1857,7 +2265,6 @@ static void w_WindowsCompareStringOrdinal(CPU64 *c, void *ud) {
     W32(out_va, (uint32_t)cmp);
     c->rax = 0;
 }
-static void w_GetAddrInfoExW(CPU64 *c, void *ud) { (void)ud; c->rax = 11001ULL; /* WSAHOST_NOT_FOUND */ }
 
 static void w_PropVariantInit(CPU64 *c, void *ud) {
     (void)ud;
@@ -2325,7 +2732,9 @@ void rt_register_win32_compat(void) {
     REG("FrameRect", w_c_ret1); REG("InvertRect", w_c_ret1); REG("PrintWindow", w_c_ret0);
     REG("PrivateExtractIconsW", w_c_ret0);
     REG("CreateDesktopW", w_c_ret0); REG("CloseDesktop", w_c_ret1); REG("OpenInputDesktop", w_c_ret0);
-    REG("GetThreadDesktop", w_c_ret1); REG("SetThreadDesktop", w_c_ret1);
+    REG("GetThreadDesktop", w_GetThreadDesktop); REG("SetThreadDesktop", w_c_ret1);
+    REG("GetProcessWindowStation", w_GetProcessWindowStation);
+    REG("GetUserObjectInformationA", w_GetUserObjectInformation); REG("GetUserObjectInformationW", w_GetUserObjectInformation_w);
     REG("CreateWindowStationW", w_c_ret0); REG("CloseWindowStation", w_c_ret1);
     REG("SetProcessWindowStation", w_c_ret1);
     REG("RegisterHotKey", w_c_ret1); REG("UnregisterHotKey", w_c_ret1);
@@ -2382,7 +2791,7 @@ void rt_register_win32_compat(void) {
     REG("SetThreadToken", w_c_ret1); REG("SetTokenInformation", w_c_ret1);
     REG("ImpersonateAnonymousToken", w_c_ret1); REG("ImpersonateLoggedOnUser", w_c_ret1);
     REG("ImpersonateNamedPipeClient", w_c_ret1); REG("RevertToSelf", w_c_ret1);
-    REG("CreateProcessAsUserW", w_c_ret0); REG("CryptGetHashParam", w_c_ret0);
+    REG("CreateProcessAsUserW", w_c_ret0);
     REG("RegDisablePredefinedCache", w_c_ret0);
     REG("EventWrite", w_c_ret0); REG("RegisterEventSourceA", w_c_ret0); REG("ReportEventA", w_c_ret1);
 
@@ -2438,8 +2847,6 @@ void rt_register_win32_compat(void) {
 
     /* WinMM (waveInGetNumDevs / midiOutGetNumDevs / midiOutGetDevCapsW registered by win32_audio.c) */
     REG("timeGetTime", w_timeGetTime);
-    REG("waveOutGetNumDevs", w_c_ret0);
-    REG("waveOutPause", w_c_ret0); REG("waveOutRestart", w_c_ret0);
     REG("midiInAddBuffer", w_c_ret_err2); REG("midiInGetDevCapsW", w_c_ret_err2);
     REG("midiInPrepareHeader", w_c_ret0); REG("midiInReset", w_c_ret0); REG("midiInUnprepareHeader", w_c_ret0);
     REG("midiOutOpen", w_c_ret_err2); REG("midiOutClose", w_c_ret0);
@@ -2447,21 +2854,18 @@ void rt_register_win32_compat(void) {
     REG("midiOutShortMsg", w_c_ret0); REG("midiOutLongMsg", w_c_ret0); REG("midiOutReset", w_c_ret0);
 
     /* Crypt32 / Secur32 / NCrypt */
-    REG("CertOpenSystemStoreW", w_c_ret0); REG("CertAddCertificateContextToStore", w_c_ret0);
-    REG("CertAddEncodedCertificateToStore", w_c_ret0); REG("CertCompareCertificateName", w_c_ret0);
+    REG("CertAddCertificateContextToStore", w_c_ret0);
+    REG("CertCompareCertificateName", w_c_ret0);
     REG("CertCreateCertificateChainEngine", w_c_ret0); REG("CertFreeCertificateChainEngine", w_c_ret0);
     REG("CertFindChainInStore", w_c_ret0); REG("CertFindExtension", w_c_ret0);
-    REG("CertGetCertificateChain", w_c_ret0); REG("CertFreeCertificateChain", w_c_ret0);
+    REG("CertGetCertificateChain", w_CertGetCertificateChain);
     REG("CertGetIssuerCertificateFromStore", w_c_ret0); REG("CertSetCertificateContextProperty", w_c_ret0);
-    REG("CertVerifyCertificateChainPolicy", w_c_ret0); REG("CertVerifyTimeValidity", w_c_ret0);
+    REG("CertVerifyTimeValidity", w_c_ret0);
     REG("CryptAcquireCertificatePrivateKey", w_c_ret0); REG("CryptDecodeObjectEx", w_c_ret0);
     REG("CryptInstallOIDFunctionAddress", w_c_ret1); REG("CryptProtectData", w_c_ret0);
     REG("CryptUnprotectData", w_c_ret0); REG("CryptVerifyCertificateSignatureEx", w_c_ret0);
-    REG("AcquireCredentialsHandleA", w_c_ret_efail); REG("AcquireCredentialsHandleW", w_c_ret_efail);
-    REG("FreeCredentialsHandle", w_c_ret0); REG("InitializeSecurityContextA", w_c_ret_efail);
-    REG("InitializeSecurityContextW", w_c_ret_efail); REG("DeleteSecurityContext", w_c_ret0);
-    REG("CompleteAuthToken", w_c_ret0); REG("FreeContextBuffer", w_c_ret0);
-    REG("QueryContextAttributesW", w_c_ret_efail); REG("QuerySecurityPackageInfoW", w_c_ret_efail);
+    REG("CompleteAuthToken", w_c_ret0);
+    rt_register_win32_schannel();
     REG("NCryptFreeObject", w_c_ret0); REG("NCryptGetProperty", w_c_ret_efail); REG("NCryptSignHash", w_c_ret_efail);
 
     /* Hardware / Device / Print / Media / D3D9Ex stubs */
@@ -2602,9 +3006,7 @@ void rt_register_win32_compat(void) {
     REG("GetUserNameA", w_GetUserNameA);
     REG("GetActiveProcessorCount", w_GetActiveProcessorCount);
     REG("GetActiveProcessorGroupCount", w_c_ret1);
-    REG("GetLogicalProcessorInformationEx", w_c_ret0);
     REG("FlushProcessWriteBuffers", w_c_ret0);
-    REG("DisableThreadLibraryCalls", w_c_ret1);
     REG("QueryDepthSList", w_QueryDepthSList); REG("HeapQueryInformation", w_c_ret0);
     REG("SetDllDirectoryW", w_c_ret1); REG("SetThreadErrorMode", w_c_ret1);
     REG("SetFileAttributesA", w_c_ret1); REG("SetProcessDEPPolicy", w_c_ret1); REG("SetSearchPathMode", w_c_ret1);
@@ -2620,14 +3022,13 @@ void rt_register_win32_compat(void) {
     REG("RegLoadMUIStringW", w_c_ret_err5);
     REG("CopyRect", w_CopyRect); REG("DragDetect", w_c_ret0);
     REG("DialogBoxParamW", w_c_ret_inv); REG("GetKeyNameTextW", w_c_ret0);
-    REG("GetUserObjectInformationA", w_c_ret0); REG("SendDlgItemMessageW", w_c_ret0);
+    REG("SendDlgItemMessageW", w_c_ret0);
     REG("SendMessageTimeoutA", w_c_ret0); REG("SetDlgItemTextW", w_c_ret0);
     REG("CheckMenuItem", w_c_ret0); REG("DeleteMenu", w_c_ret0);
     REG("GetClipboardFormatNameA", w_c_ret0); REG("InsertMenuW", w_c_ret0);
     REG("LoadStringW", w_c_ret0); REG("SetPixel", w_c_ret0);
     REG("ImmGetCompositionFontW", w_c_ret0);
     REG("DirectSoundEnumerateW", w_c_ret0);
-    REG("waveInGetErrorTextW", w_c_ret0); REG("waveInMessage", w_c_ret0); REG("waveOutMessage", w_c_ret0);
     REG("SetupDiGetDeviceInstanceIdA", w_c_ret0); REG("SetupDiGetDeviceInterfaceAlias", w_c_ret0);
     REG("SHBrowseForFolderW", w_c_ret0); REG("SHGetPathFromIDListW", w_c_ret0);
     REG("PathIsRelativeA", w_PathIsRelativeA); REG("PathIsRelativeW", w_PathIsRelativeW);
@@ -2642,16 +3043,26 @@ void rt_register_win32_compat(void) {
     REG("HidD_GetHidGuid", w_HidD_GetHidGuid); REG("HidD_GetManufacturerString", w_c_ret0);
     REG("HidP_GetData", w_c_ret0); REG("HidP_MaxDataListLength", w_c_ret0);
     REG("HidP_SetUsageValue", w_c_ret0); REG("HidP_SetUsages", w_c_ret0);
-    REG("BCryptOpenAlgorithmProvider", w_BCryptFail); REG("BCryptCloseAlgorithmProvider", w_c_ret0);
-    REG("BCryptCreateHash", w_BCryptFail); REG("BCryptDestroyHash", w_c_ret0);
-    REG("BCryptDuplicateHash", w_BCryptFail); REG("BCryptHashData", w_BCryptFail);
-    REG("BCryptFinishHash", w_BCryptFail); REG("BCryptGetProperty", w_BCryptFail);
+    REG("CryptCreateHash", w_CryptCreateHash); REG("CryptHashData", w_CryptHashData);
+    REG("CryptGetHashParam", w_CryptGetHashParam); REG("CryptDestroyHash", w_CryptDestroyHash);
+    REG("CertOpenStore", w_CertOpenStore); REG("CertOpenSystemStoreA", w_CertOpenStore); REG("CertOpenSystemStoreW", w_CertOpenStore);
+    REG("CertCloseStore", w_CertCloseStore); REG("CertAddEncodedCertificateToStore", w_CertAddEncodedCertificateToStore);
+    REG("CertFreeCertificateContext", w_CertFreeCertificateContext); REG("CertDuplicateCertificateContext", w_CertDuplicateCertificateContext);
+    REG("CertFreeCertificateChain", w_CertFreeCertificateChain); REG("CertVerifyCertificateChainPolicy", w_CertVerifyCertificateChainPolicy);
+    REG("BCryptOpenAlgorithmProvider", w_BCryptOpenAlgorithmProvider); REG("BCryptCloseAlgorithmProvider", w_BCryptCloseAlgorithmProvider);
+    REG("BCryptCreateHash", w_BCryptCreateHash); REG("BCryptDestroyHash", w_BCryptDestroyHash);
+    REG("BCryptDuplicateHash", w_BCryptDuplicateHash); REG("BCryptHashData", w_BCryptHashData);
+    REG("BCryptFinishHash", w_BCryptFinishHash); REG("BCryptGetProperty", w_BCryptGetProperty);
+    REG("PathCombineA", w_PathCombineA); REG("PathStripPathA", w_PathStripPathA);
+    REG("MoInitMediaType", w_MoInitMediaType); REG("MoFreeMediaType", w_MoFreeMediaType);
+    REG("RtlGetDeviceFamilyInfoEnum", w_RtlGetDeviceFamilyInfoEnum); REG("GetIntegratedDisplaySize", w_c_ret_efail);
+    REG("CoGetApartmentType", w_CoGetApartmentType); REG("RoSetErrorReportingFlags", w_c_ret0);
+    REG("RegisterDeviceNotificationA", w_c_ret1); REG("PostThreadMessageA", w_c_ret1);
     REG("BCryptSetProperty", w_BCryptFail); REG("BCryptGenerateSymmetricKey", w_BCryptFail);
     REG("BCryptDestroyKey", w_c_ret0); REG("BCryptEncrypt", w_BCryptFail);
     REG("CryptQueryObject", w_c_ret0); REG("CryptStringToBinaryA", w_c_ret0); REG("PFXImportCertStore", w_c_ret0);
     REG("AvRevertMmThreadCharacteristics", w_c_ret1);
-    REG("if_nametoindex", w_c_ret0); REG("InitSecurityInterfaceA", w_InitSecurityInterfaceA);
-    REG("InitSecurityInterfaceW", w_InitSecurityInterfaceA);
+    REG("if_nametoindex", w_c_ret0);
     REG("ber_free", w_c_ret0); REG("ldap_bind_s", w_c_ret_inv); REG("ldap_err2string", w_c_ret0);
     REG("ldap_first_attribute", w_c_ret0); REG("ldap_first_entry", w_c_ret0); REG("ldap_get_dn", w_c_ret0);
     REG("ldap_get_values_len", w_c_ret0); REG("ldap_init", w_c_ret0); REG("ldap_memfree", w_c_ret0);
@@ -2760,8 +3171,6 @@ void rt_register_win32_compat(void) {
     REG("IcmpCreateFile", w_c_ret_inv);
     REG("IcmpCloseHandle", w_c_ret1);
     REG("IcmpSendEcho", w_c_ret0);
-    REG("GetAddrInfoExW", w_GetAddrInfoExW);
-    REG("FreeAddrInfoExW", w_c_ret0);
     REG("GetAddrInfoExCancel", w_c_ret0);
     REG("SetHandleCount", w_SetHandleCount);
     REG("EnableMouseInPointer", w_c_ret1);

@@ -56,6 +56,7 @@ void     rt_register_win32_audio(void);
 void     rt_register_win32_godot(void);
 void     rt_register_win32_ucrt(void);
 void     rt_register_win32_compat(void);
+void     rt_register_win32_schannel(void);
 void     rt_register_hostfxr_dotnet(void);
 void     rt_register_opengl(void);
 void     rt_register_d3d12_64(void);
