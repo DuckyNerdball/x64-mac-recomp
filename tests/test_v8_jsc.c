@@ -2464,6 +2464,45 @@ int main(void) {
         assert(R64(P(res) + 8) == 0x0186000012345678ULL);
     }
 
+    {
+        /* NtCreateFile (\??\ prefix) + NtQueryDirectoryFile (class 2 & 12) + RtlNtStatusToDosError. */
+        char dtmpl[] = "/tmp/ntdir_XXXXXX";
+        assert(mkdtemp(dtmpl) != NULL);
+        char fpath[256];
+        snprintf(fpath, sizeof(fpath), "%s/alpha.txt", dtmpl);
+        FILE *tf = fopen(fpath, "wb");
+        assert(tf && fwrite("abc", 1, 3, tf) == 3 && fclose(tf) == 0);
+        char ntpath[300];
+        snprintf(ntpath, sizeof(ntpath), "\\??\\C:%s", dtmpl);
+        uint16_t wpath[300];
+        size_t npl = strlen(ntpath);
+        for (size_t i = 0; i <= npl; i++) wpath[i] = (uint8_t)ntpath[i];
+        struct { uint16_t len, max; uint32_t pad; uint64_t buf; } ustr = { (uint16_t)(npl * 2), (uint16_t)(npl * 2 + 2), 0, P(wpath) };
+        struct { uint32_t len, pad; uint64_t root, name; uint32_t attrs, pad2; uint64_t sd, qos; } oa = { 48, 0, 0, P(&ustr), 0, 0, 0, 0 };
+        uint64_t iosb[2] = {0, 0}, dh = 0;
+        assert(WSK("NtCreateFile", P(&dh), 0x80000000U, P(&oa), P(iosb), 0, 0, 3, 1, 1) == 0 && dh);
+        uint8_t qbuf[1024];
+        assert(WSK("NtQueryDirectoryFile", dh, 0, 0, 0, P(iosb), P(qbuf), sizeof(qbuf), 2 /* FileFullDir */, 0, 0, 1) == 0);
+        int saw_alpha = 0;
+        for (uint32_t off = 0; ; ) {
+            uint32_t next = R32(P(qbuf) + off);
+            uint32_t flen = R32(P(qbuf) + off + 60);
+            if (flen == 18 && memcmp(qbuf + off + 68, u"alpha.txt", 18) == 0) {
+                assert(R64(P(qbuf) + off + 40) == 3);
+                saw_alpha = 1;
+            }
+            if (!next) break;
+            off += next;
+        }
+        assert(saw_alpha);
+        assert(WSK("NtQueryDirectoryFile", dh, 0, 0, 0, P(iosb), P(qbuf), sizeof(qbuf), 2, 0, 0, 0) == 0x80000006U);
+        assert(WSK("RtlNtStatusToDosError", 0x80000006U) == 18U);
+        assert(WSK("RtlNtStatusToDosError", 0xC0000034U) == 2U);
+        assert(WSK("CloseHandle", dh) == 1);
+        unlink(fpath);
+        rmdir(dtmpl);
+    }
+
     printf("V8_JSC_TEST PASS (eval=42, ext=0xcafebabe, json=ok, trycatch=ok, cb=42, io+xa2+dxgi+dxbc+dxil+thunk+seh+dns+compat+eos=ok)\n");
     return 0;
 }

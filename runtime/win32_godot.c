@@ -1293,7 +1293,7 @@ void rt_register_win32_godot(void) {
     REG("DeleteProcThreadAttributeList", w_gd_ret0); REG("OpenMutexW", w_gd_ret0);
     REG("PowerCreateRequest", w_gd_ret1); REG("PowerSetRequest", w_gd_ret1); REG("PowerClearRequest", w_gd_ret1);
     REG("SetConsoleCP", w_gd_ret1); REG("SetConsoleOutputCP", w_gd_ret1); REG("VerifyVersionInfoW", w_gd_ret1);
-    REG("RtlNtStatusToDosError", w_gd_ret0); REG("NtQueryInformationFile", w_gd_ret_efail); REG("NtWriteFile", w_gd_ret_efail);
+    REG("NtQueryInformationFile", w_gd_ret_efail); REG("NtWriteFile", w_gd_ret_efail);
 
     /* User32 / GDI32 / Shell32 / SHCore / DWM / IMM32 */
     REG("CommandLineToArgvW", w_CommandLineToArgvW);

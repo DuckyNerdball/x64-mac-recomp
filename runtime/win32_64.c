@@ -2765,6 +2765,10 @@ static void win32_control_file_drain(void) {
             else if (strcmp(op, "wheel") == 0) control_wheel(h, a);
             else if (strcmp(op, "keydown") == 0) control_key(h, a, 1);
             else if (strcmp(op, "keyup") == 0) control_key(h, a, 0);
+            else if (strcmp(op, "text") == 0 && strlen(ln) > 5) {
+                for (const uint8_t *s = (const uint8_t *)(ln + 5); *s; s++)
+                    msg_push(h, 0x0102 /* WM_CHAR */, *s, 1ULL);
+            }
             else if (strcmp(op, "quit") == 0) atomic_store(&g_ctl_quit, 1);
             else if (strcmp(op, "dump") == 0 && strlen(ln) > 5) {
                 snprintf(g_ctl_dump, sizeof(g_ctl_dump), "%s", ln + 5);

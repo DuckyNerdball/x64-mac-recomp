@@ -119,7 +119,9 @@ void win32_path_to_posix(const char *in, char *out, size_t cap) {
         in += 8;
         if (j + 2 < cap) { out[j++] = '/'; out[j++] = '/'; }
     } else if (strncmp(in, "\\\\?\\", 4) == 0 || strncmp(in, "//?/", 4) == 0 ||
-               strncmp(in, "\\\\.\\", 4) == 0 || strncmp(in, "//./", 4) == 0) {
+               strncmp(in, "\\\\.\\", 4) == 0 || strncmp(in, "//./", 4) == 0 ||
+               ((in[0] == '\\' && in[1] == '?' && in[2] == '?' && in[3] == '\\') ||
+                (in[0] == '/'  && in[1] == '?' && in[2] == '?' && in[3] == '/'))) {
         in += 4;
     }
     if (isalpha((unsigned char)in[0]) && in[1] == ':') in += 2;
@@ -1426,6 +1428,241 @@ static void w_GetFileInformationByHandleEx(CPU64 *c, void *ud) {
     win32_set_last_error(87 /* ERROR_INVALID_PARAMETER */);
     c->rax = 0;
 }
+
+static size_t nt_unicode_to_u8(uint64_t ustr_va, char *out, size_t cap) {
+    if (!ustr_va || cap == 0) { if (cap) out[0] = '\0'; return 0; }
+    uint16_t byte_len = R16(ustr_va + 0);
+    uint64_t buf_va = R64(ustr_va + 8);
+    if (!byte_len || !buf_va) { out[0] = '\0'; return 0; }
+    size_t wlen = byte_len / 2;
+    if (wlen > 1023) wlen = 1023;
+    uint16_t tmp[1024];
+    memcpy(tmp, (const void *)(uintptr_t)buf_va, wlen * 2);
+    tmp[wlen] = 0;
+    w16_to_u8(tmp, out, cap);
+    return strlen(out);
+}
+
+static uint32_t nt_errno_to_status(int e) {
+    if (e == ENOENT) return 0xC0000034U; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    if (e == ENOTDIR) return 0xC000003AU; /* STATUS_OBJECT_PATH_NOT_FOUND */
+    if (e == EEXIST) return 0xC0000035U; /* STATUS_OBJECT_NAME_COLLISION */
+    if (e == EACCES || e == EPERM) return 0xC0000022U; /* STATUS_ACCESS_DENIED */
+    if (e == EISDIR) return 0xC00000BAU; /* STATUS_FILE_IS_A_DIRECTORY */
+    return 0xC0000001U; /* STATUS_UNSUCCESSFUL */
+}
+
+static void w_RtlNtStatusToDosError(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t st = (uint32_t)c->rcx;
+    switch (st) {
+    case 0x00000000U: c->rax = 0; break;
+    case 0x80000005U: c->rax = 234; break; /* ERROR_MORE_DATA */
+    case 0x80000006U: c->rax = 18; break;  /* ERROR_NO_MORE_FILES */
+    case 0xC0000008U: c->rax = 6; break;   /* ERROR_INVALID_HANDLE */
+    case 0xC000000DU: c->rax = 87; break;  /* ERROR_INVALID_PARAMETER */
+    case 0xC000000FU:
+    case 0xC0000034U: c->rax = 2; break;   /* ERROR_FILE_NOT_FOUND */
+    case 0xC0000022U: c->rax = 5; break;   /* ERROR_ACCESS_DENIED */
+    case 0xC0000035U: c->rax = 80; break;  /* ERROR_FILE_EXISTS */
+    case 0xC000003AU: c->rax = 3; break;   /* ERROR_PATH_NOT_FOUND */
+    default:          c->rax = 317; break; /* ERROR_MR_MID_NOT_FOUND */
+    }
+}
+
+static void w_NtCreateFile(CPU64 *c, void *ud) {
+    (void)ud;
+    uint64_t fh_out = c->rcx;
+    uint32_t access = (uint32_t)c->rdx;
+    uint64_t oa = c->r8;
+    uint64_t iosb = c->r9;
+    uint32_t disp = (uint32_t)win64_arg_i(c, 7);
+    uint32_t opts = (uint32_t)win64_arg_i(c, 8);
+    if (!fh_out || !oa) { c->rax = 0xC000000DU; return; }
+    uint64_t root_h = R64(oa + 8);
+    uint64_t uname = R64(oa + 16);
+    char raw[1024] = "", rel[1024] = "", px[1024] = "";
+    nt_unicode_to_u8(uname, raw, sizeof(raw));
+    win_path_to_posix(raw, rel, sizeof(rel));
+    if (root_h && root_h != WIN32_INVALID_HANDLE && rel[0] != '/') {
+        int rfd = win32_handle_to_fd(root_h);
+        char rpath[1024];
+        if (rfd < 0 || fcntl(rfd, F_GETPATH, rpath) != 0) { c->rax = 0xC0000008U; return; }
+        snprintf(px, sizeof(px), rel[0] ? "%s/%s" : "%s", rpath, rel);
+    } else {
+        snprintf(px, sizeof(px), "%s", rel[0] ? rel : ".");
+    }
+    int want_write = (access & (0x40000000U | 0x00000002U | 0x00000004U)) != 0;
+    int flags = (opts & 0x1U) ? O_RDONLY : (want_write ? O_RDWR : O_RDONLY);
+    if (disp == 0U || disp == 5U) flags |= O_CREAT | O_TRUNC;
+    else if (disp == 2U) flags |= O_CREAT | O_EXCL;
+    else if (disp == 3U) flags |= O_CREAT;
+    else if (disp == 4U) flags |= O_TRUNC;
+    if (opts & 0x1U) flags |= O_DIRECTORY;
+    struct stat st_pre;
+    int existed = (stat(px, &st_pre) == 0);
+    int fd = open(px, flags, 0644);
+    if (fd < 0) {
+        uint32_t st = nt_errno_to_status(errno);
+        if (iosb) { W32(iosb + 0, st); W64(iosb + 8, 0); }
+        c->rax = st;
+        return;
+    }
+    W64(fh_out, win32_fd_to_handle(fd));
+    uint64_t info = existed ? ((disp == 0U) ? 0ULL : ((disp == 4U || disp == 5U) ? 3ULL : 1ULL)) : 2ULL;
+    if (iosb) { W32(iosb + 0, 0); W64(iosb + 8, info); }
+    c->rax = 0;
+}
+
+typedef struct {
+    int fd;
+    dev_t dev;
+    ino_t ino;
+    DIR *dir;
+    int eof;
+    int had_any;
+    char pat[256];
+    struct dirent pending;
+    int has_pending;
+} NtDirState;
+
+static NtDirState g_nt_dirs[64];
+
+static NtDirState *nt_dir_slot(int fd, const struct stat *st, const char *path, int restart, const char *pat) {
+    NtDirState *s = NULL;
+    for (int i = 0; i < 64; i++) {
+        if (g_nt_dirs[i].fd == fd && g_nt_dirs[i].dev == st->st_dev && g_nt_dirs[i].ino == st->st_ino) {
+            s = &g_nt_dirs[i];
+            break;
+        }
+    }
+    if (!s) {
+        for (int i = 0; i < 64; i++) {
+            if (!g_nt_dirs[i].dir && !g_nt_dirs[i].fd) { s = &g_nt_dirs[i]; break; }
+        }
+        if (!s) s = &g_nt_dirs[0];
+        if (s->dir) closedir(s->dir);
+        memset(s, 0, sizeof(*s));
+        s->fd = fd; s->dev = st->st_dev; s->ino = st->st_ino;
+        restart = 1;
+    }
+    if (restart) {
+        if (s->dir) { closedir(s->dir); s->dir = NULL; }
+        s->dir = opendir(path);
+        s->eof = 0; s->had_any = 0; s->has_pending = 0;
+        snprintf(s->pat, sizeof(s->pat), "%s", (pat && pat[0]) ? pat : "*");
+    } else if (!s->dir && !s->eof) {
+        s->dir = opendir(path);
+        if (pat && pat[0]) snprintf(s->pat, sizeof(s->pat), "%s", pat);
+    }
+    return s;
+}
+
+static void w_NtQueryDirectoryFile(CPU64 *c, void *ud) {
+    (void)ud;
+    int fd = win32_handle_to_fd(c->rcx);
+    uint64_t iosb = win64_arg_i(c, 4);
+    uint64_t buf = win64_arg_i(c, 5);
+    uint32_t len = (uint32_t)win64_arg_i(c, 6);
+    uint32_t cls = (uint32_t)win64_arg_i(c, 7);
+    int single = (int)(win64_arg_i(c, 8) & 0xFFU);
+    uint64_t pat_ustr = win64_arg_i(c, 9);
+    int restart = (int)(win64_arg_i(c, 10) & 0xFFU);
+    uint32_t hdr_sz = 0, name_off = 0, fnlen_off = 0;
+    if (cls == 1U)      { hdr_sz = 64;  name_off = 64;  fnlen_off = 60; }
+    else if (cls == 2U) { hdr_sz = 68;  name_off = 68;  fnlen_off = 60; }
+    else if (cls == 3U) { hdr_sz = 94;  name_off = 94;  fnlen_off = 60; }
+    else if (cls == 12U){ hdr_sz = 12;  name_off = 12;  fnlen_off = 8;  }
+    else if (cls == 37U){ hdr_sz = 104; name_off = 104; fnlen_off = 60; }
+    else if (cls == 38U){ hdr_sz = 80;  name_off = 80;  fnlen_off = 60; }
+    else { if (iosb) { W32(iosb + 0, 0xC0000003U); W64(iosb + 8, 0); } c->rax = 0xC0000003U; return; }
+    struct stat st;
+    char dpath[1024];
+    if (fd < 0 || !buf || fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || fcntl(fd, F_GETPATH, dpath) != 0) {
+        if (iosb) { W32(iosb + 0, 0xC0000008U); W64(iosb + 8, 0); }
+        c->rax = 0xC0000008U;
+        return;
+    }
+    char pat[256] = "";
+    if (pat_ustr) nt_unicode_to_u8(pat_ustr, pat, sizeof(pat));
+    NtDirState *ds = nt_dir_slot(fd, &st, dpath, restart, pat);
+    if (!ds->dir || ds->eof) {
+        uint32_t code = ds->had_any ? 0x80000006U : 0xC000000FU;
+        if (iosb) { W32(iosb + 0, code); W64(iosb + 8, 0); }
+        c->rax = code;
+        return;
+    }
+    uint32_t off = 0, last_off = 0, count = 0;
+    for (;;) {
+        struct dirent *de = NULL;
+        if (ds->has_pending) {
+            de = &ds->pending;
+            ds->has_pending = 0;
+        } else {
+            while ((de = readdir(ds->dir)) != NULL) {
+                if (match_wildcard(ds->pat, de->d_name)) break;
+            }
+        }
+        if (!de) {
+            closedir(ds->dir); ds->dir = NULL; ds->eof = 1;
+            break;
+        }
+        uint16_t wname[260];
+        u8_to_w16(de->d_name, wname, 260);
+        uint32_t wchars = 0;
+        while (wchars < 259 && wname[wchars]) wchars++;
+        uint32_t nbytes = wchars * 2U;
+        uint32_t rec_sz = hdr_sz + nbytes;
+        uint32_t aligned = (rec_sz + 7U) & ~7U;
+        uint32_t need = (count == 0) ? rec_sz : aligned;
+        if (off + need > len) {
+            if (count == 0) {
+                ds->pending = *de; ds->has_pending = 1;
+                if (iosb) { W32(iosb + 0, 0x80000005U); W64(iosb + 8, 0); }
+                c->rax = 0x80000005U;
+                return;
+            }
+            ds->pending = *de; ds->has_pending = 1;
+            break;
+        }
+        if (count > 0) W32(buf + last_off, off - last_off);
+        last_off = off;
+        memset((void *)(uintptr_t)(buf + off), 0, rec_sz);
+        if (cls != 12U) {
+            char full[1280];
+            snprintf(full, sizeof(full), "%s/%s", dpath, de->d_name);
+            struct stat est;
+            memset(&est, 0, sizeof(est));
+            lstat(full, &est);
+            uint64_t fsz = (uint64_t)(est.st_size > 0 ? est.st_size : 0);
+            uint64_t alloc = (fsz + 4095ULL) & ~4095ULL;
+            W64(buf + off + 8,  unix_to_filetime(est.st_birthtimespec.tv_sec, est.st_birthtimespec.tv_nsec));
+            W64(buf + off + 16, unix_to_filetime(est.st_atimespec.tv_sec, est.st_atimespec.tv_nsec));
+            W64(buf + off + 24, unix_to_filetime(est.st_mtimespec.tv_sec, est.st_mtimespec.tv_nsec));
+            W64(buf + off + 32, unix_to_filetime(est.st_ctimespec.tv_sec, est.st_ctimespec.tv_nsec));
+            W64(buf + off + 40, fsz);
+            W64(buf + off + 48, alloc);
+            W32(buf + off + 56, S_ISDIR(est.st_mode) ? 0x10U : 0x80U);
+            if (cls == 37U) W64(buf + off + 96, (uint64_t)est.st_ino);
+            else if (cls == 38U) W64(buf + off + 72, (uint64_t)est.st_ino);
+        }
+        W32(buf + off + fnlen_off, nbytes);
+        if (nbytes) memcpy((void *)(uintptr_t)(buf + off + name_off), wname, nbytes);
+        off += aligned;
+        count++;
+        ds->had_any = 1;
+        if (single) break;
+    }
+    if (count == 0) {
+        uint32_t code = ds->had_any ? 0x80000006U : 0xC000000FU;
+        if (iosb) { W32(iosb + 0, code); W64(iosb + 8, 0); }
+        c->rax = code;
+        return;
+    }
+    uint32_t total = (off > len) ? len : off;
+    if (iosb) { W32(iosb + 0, 0); W64(iosb + 8, total); }
+    c->rax = 0;
+}
 static void w_DeleteFileA(CPU64 *c, void *ud) {
     (void)ud;
     char px[1024]; win_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
@@ -1838,8 +2075,14 @@ static void w_GetTempFileNameW(CPU64 *c, void *ud) {
     char dir8[1024], pfx8[64], out8[1200];
     w16_to_u8((const uint16_t *)(uintptr_t)c->rcx, dir8, sizeof(dir8));
     w16_to_u8((const uint16_t *)(uintptr_t)c->rdx, pfx8, sizeof(pfx8));
+    size_t dlen = strlen(dir8);
+    while (dlen > 1 && (dir8[dlen - 1] == '/' || dir8[dlen - 1] == '\\')) dir8[--dlen] = '\0';
     uint32_t id = (uint32_t)c->r8 ? (uint32_t)c->r8 : seq++;
     snprintf(out8, sizeof(out8), "%s/%s%04x.tmp", dir8[0] ? dir8 : "/tmp", pfx8, id & 0xFFFFU);
+    if (!(uint32_t)c->r8) {
+        int fd = open(out8, O_CREAT | O_WRONLY, 0644);
+        if (fd >= 0) close(fd);
+    }
     if (c->r9) u8_to_w16(out8, (uint16_t *)(uintptr_t)c->r9, 260);
     c->rax = id;
 }
@@ -3475,6 +3718,9 @@ void rt_register_win32_extra(void) {
     REG("GetFileSize", w_GetFileSize); REG("SetFilePointer", w_SetFilePointer);
     REG("SetEndOfFile", w_SetEndOfFile); REG("GetFileInformationByHandle", w_GetFileInformationByHandle);
     REG("GetFileInformationByHandleEx", w_GetFileInformationByHandleEx);
+    REG("RtlNtStatusToDosError", w_RtlNtStatusToDosError);
+    REG("NtCreateFile", w_NtCreateFile);
+    REG("NtQueryDirectoryFile", w_NtQueryDirectoryFile);
     REG("DeleteFileA", w_DeleteFileA); REG("DeleteFileW", w_DeleteFileW);
     REG("MoveFileExW", w_MoveFileExW); REG("SetFileAttributesW", w_ret_1);
     REG("AreFileApisANSI", w_ret_1); REG("GetDriveTypeW", w_ret_1);
