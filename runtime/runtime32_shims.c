@@ -2157,6 +2157,91 @@ static void w32_GetSystemDirectoryA(CPU64 *c, void *ud) {
     if (buf && cap > strlen(sd)) strcpy((char *)RT_PTR(buf), sd);
     c->rax = (uint32_t)strlen(sd);
 }
+static void w32_GetWindowsDirectoryA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t buf = x86_arg(c, 0), cap = x86_arg(c, 1); stdcall_clean(c, 2);
+    const char *wd = "C:\\Windows";
+    if (buf && cap > strlen(wd)) strcpy((char *)RT_PTR(buf), wd);
+    c->rax = (uint32_t)strlen(wd);
+}
+static void w32_GetLogicalDrives(CPU64 *c, void *ud) { (void)ud; c->rax = 0x4U; }
+static void w32_LocalAlloc(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t flags = x86_arg(c, 0), sz = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t p = rt_alloc32(sz ? sz : 16U);
+    if (p && (flags & 0x40U)) memset(RT_PTR(p), 0, sz ? sz : 16U);
+    c->rax = p;
+}
+static void w32_IsBadPtr(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 0), sz = x86_arg(c, 1); stdcall_clean(c, 2);
+    c->rax = (sz == 0 || p != 0) ? 0U : 1U;
+}
+static void w32_IsBadCodePtr(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
+    c->rax = p ? 0U : 1U;
+}
+static void w32_RemoveDirectoryA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *raw = x86_cstr(x86_arg(c, 0)); stdcall_clean(c, 1);
+    char p[1024]; w32_norm_path(raw ? raw : "", p, sizeof(p));
+    c->rax = (rmdir(p) == 0) ? 1U : 0U;
+}
+static void w32_RemoveDirectoryW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t wp = x86_arg(c, 0); stdcall_clean(c, 1);
+    char raw[1024], p[1024]; x86_w16_to_u8(wp, raw, sizeof(raw)); w32_norm_path(raw, p, sizeof(p));
+    c->rax = (rmdir(p) == 0) ? 1U : 0U;
+}
+static void w32_MoveFileW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t w1 = x86_arg(c, 0), w2 = x86_arg(c, 1); stdcall_clean(c, 2);
+    char r1[1024], r2[1024], p1[1024], p2[1024];
+    x86_w16_to_u8(w1, r1, sizeof(r1)); x86_w16_to_u8(w2, r2, sizeof(r2));
+    w32_norm_path(r1, p1, sizeof(p1)); w32_norm_path(r2, p2, sizeof(p2));
+    c->rax = (rename(p1, p2) == 0) ? 1U : 0U;
+}
+static void w32_SetCurrentDirectoryW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t wp = x86_arg(c, 0); stdcall_clean(c, 1);
+    char raw[1024], p[1024]; x86_w16_to_u8(wp, raw, sizeof(raw)); w32_norm_path(raw, p, sizeof(p));
+    c->rax = (chdir(p) == 0) ? 1U : 0U;
+}
+static void w32_GetProfileStringA(CPU64 *c, void *ud) {
+    (void)ud;
+    const char *def = x86_cstr(x86_arg(c, 2));
+    uint32_t out = x86_arg(c, 3), cap = x86_arg(c, 4); stdcall_clean(c, 5);
+    if (!def) def = "";
+    if (!out || !cap) { c->rax = 0; return; }
+    int n = snprintf((char *)RT_PTR(out), cap, "%s", def);
+    c->rax = (n > 0) ? (uint32_t)((size_t)n < cap ? (size_t)n : cap - 1) : 0U;
+}
+static void w32_PeekReadConsole4(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out_n = x86_arg(c, 3); stdcall_clean(c, 4);
+    if (out_n) W32(out_n, 0);
+    c->rax = 1;
+}
+static void w32_ReadConsoleA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out_n = x86_arg(c, 3); stdcall_clean(c, 5);
+    if (out_n) W32(out_n, 0);
+    c->rax = 0;
+}
+static void w32_waveOutGetDevCapsA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 1), sz = x86_arg(c, 2); stdcall_clean(c, 3);
+    if (p && sz) memset(RT_PTR(p), 0, sz);
+    c->rax = 0;
+}
+static void w32_waveOutGetID(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t p = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (p) W32(p, 0);
+    c->rax = 0;
+}
+static void w32_waveInOpen(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 6); c->rax = 6U; /* MMSYSERR_NODRIVER */ }
 static void w32_GetShortLongPathA(CPU64 *c, void *ud) {
     (void)ud;
     const char *src = x86_cstr(x86_arg(c, 0)); uint32_t dst = x86_arg(c, 1), cap = x86_arg(c, 2);
@@ -3741,6 +3826,24 @@ void rt_register_x86_32(void) {
     REG("GetLogicalProcessorInformation", w32_ret0_2s); REG("GetNumaHighestNodeNumber", w32_ret0_1);
     REG("GetLongPathNameA", w32_GetShortLongPathA); REG("GetShortPathNameA", w32_GetShortLongPathA);
     REG("GetSystemDirectoryA", w32_GetSystemDirectoryA); REG("GetTempPathA", w32_GetTempPathA);
+    REG("GetWindowsDirectoryA", w32_GetWindowsDirectoryA); REG("GetLogicalDrives", w32_GetLogicalDrives);
+    REG("DisableThreadLibraryCalls", w32_ret1_1); REG("LocalAlloc", w32_LocalAlloc);
+    REG("IsBadReadPtr", w32_IsBadPtr); REG("IsBadWritePtr", w32_IsBadPtr); REG("IsBadCodePtr", w32_IsBadCodePtr);
+    REG("IsDBCSLeadByteEx", w32_ret0_2s); REG("LocalFileTimeToFileTime", w32_FileTimeToLocalFileTime);
+    REG("GetProfileStringA", w32_GetProfileStringA); REG("CreateProcessW", w32_ret0_10);
+    REG("RemoveDirectoryA", w32_RemoveDirectoryA); REG("RemoveDirectoryW", w32_RemoveDirectoryW);
+    REG("MoveFileW", w32_MoveFileW); REG("SetCurrentDirectoryW", w32_SetCurrentDirectoryW);
+    REG("HeapCompact", w32_ret0_2s); REG("LockFile", w32_ret1_5); REG("UnlockFile", w32_ret1_5);
+    REG("Beep", w32_ret1_2); REG("SetLocalTime", w32_ret0_1);
+    REG("PeekConsoleInputA", w32_PeekReadConsole4); REG("ReadConsoleInputW", w32_PeekReadConsole4);
+    REG("ReadConsoleA", w32_ReadConsoleA);
+    REG("waveOutGetDevCapsA", w32_waveOutGetDevCapsA); REG("waveOutGetID", w32_waveOutGetID);
+    REG("waveOutGetPosition", w32_waveOutGetDevCapsA); REG("waveOutPause", w32_ret0_1);
+    REG("waveOutRestart", w32_ret0_1); REG("waveOutSetVolume", w32_ret0_2s);
+    REG("waveInOpen", w32_waveInOpen); REG("waveInClose", w32_ret0_1);
+    REG("waveInReset", w32_ret0_1); REG("waveInStart", w32_ret0_1);
+    REG("waveInAddBuffer", w32_ret0_3); REG("waveInPrepareHeader", w32_ret0_3);
+    REG("waveInUnprepareHeader", w32_ret0_3);
     REG("GetSystemTime", w32_GetSystemTime); REG("GetThreadTimes", w32_ret1_5);
     REG("GetNumberOfConsoleInputEvents", w32_ret0_2s); REG("ReadConsoleInputA", w32_ret0_4);
     REG("ReadConsoleW", w32_ret0_5); REG("SetConsoleMode", w32_ret1_2);

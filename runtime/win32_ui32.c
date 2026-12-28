@@ -1914,6 +1914,8 @@ static const Shim32Entry k_win32_ui32_shims[] = {
     {"AdjustWindowRect", u32_AdjustWindowRect}, {"AdjustWindowRectEx", u32_AdjustWindowRectEx},
     {"MoveWindow", u32_MoveWindow}, {"SetWindowPos", u32_SetWindowPos},
     {"GetWindowLongA", u32_GetWindowLong}, {"GetWindowLongW", u32_GetWindowLong},
+    {"GetClassLongA", u32_ret0_2}, {"GetTopWindow", u32_ret0_1}, {"GetWindow", u32_ret0_2},
+    {"SetStretchBltMode", u32_ret1_2},
     {"SetWindowLongA", u32_SetWindowLong}, {"SetWindowLongW", u32_SetWindowLong},
     {"DefWindowProcA", u32_DefWindowProc}, {"DefWindowProcW", u32_DefWindowProc},
     {"SendMessageA", u32_SendMessage}, {"SendMessageW", u32_SendMessage},
