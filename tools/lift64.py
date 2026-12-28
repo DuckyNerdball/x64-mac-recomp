@@ -591,12 +591,6 @@ def disassemble_module(
                     jt_va = pic_jt_by_lea[ins.addr]
                     if ins.next_addr <= jt_va < jt_cutoff:
                         jt_cutoff = jt_va
-                if eff_fmt in ("pe64", "pe32") and ins.mnemonic in ("mov", "movsxd", "movzx") and len(ins.ops) == 2:
-                    disp = _jt_disp_from_op(ins.ops[1])
-                    if disp is not None:
-                        jt_va = (base + disp) if eff_fmt == "pe64" else disp
-                        if ins.next_addr <= jt_va < jt_cutoff:
-                            jt_cutoff = jt_va
                 insns.append(ins)
             if insns:
                 name = sym_starts.get(start_addr, f"sub_{start_addr:x}")
@@ -4140,12 +4134,15 @@ def _unity_class_userdata_overrides(
             if target(m.end()) not in offsets:
                 continue
             off_reg = ((image[m.end() - 1] >> 3) & 7) | (8 if image[m.start()] & 4 else 0)
-            # mov r64, [base + index] with one of the two holding the offset
-            for ld in re.finditer(rb"[\x48-\x4f]\x8b[\x04\x0c\x14\x1c\x24\x2c\x34\x3c][\x00-\x3f]", image[m.end() + 4:min(s_hi, m.end() + 36)]):
-                rex, _, modrm, sib = ld.group()
+            # mov r64, [base + index] or [rbp/r13 + index + 0] with one operand holding the offset
+            pat = rb"[\x48-\x4f]\x8b(?:[\x04\x0c\x14\x1c\x24\x2c\x34\x3c][\x00-\x3f]|[\x44\x4c\x54\x5c\x64\x6c\x74\x7c][\x00-\x3f]\x00)"
+            for ld in re.finditer(pat, image[m.end() + 4:min(s_hi, m.end() + 36)]):
+                g = ld.group()
+                rex, _, modrm, sib = g[0], g[1], g[2], g[3]
+                is_mod1 = (modrm >> 6) == 1
                 idx = ((sib >> 3) & 7) | (8 if rex & 2 else 0)
                 bas = (sib & 7) | (8 if rex & 1 else 0)
-                if off_reg not in (idx, bas) or idx == 4 or (sib & 7) == 5:
+                if off_reg not in (idx, bas) or idx == 4 or ((sib & 7) == 5) != is_mod1:
                     continue
                 dst = ((modrm >> 3) & 7) | (8 if rex & 4 else 0)
                 klass = bas if off_reg == idx else idx
@@ -4362,6 +4359,13 @@ def _lea_rip_targets(insns: List[Insn]) -> Set[int]:
     return out
 
 
+def _is_lea_func_cand(t: int, img: bytes, map_addr: int) -> bool:
+    if (t & 0xF) == 0:
+        return True
+    prev_off = t - map_addr - 1
+    return 0 <= prev_off < len(img) and img[prev_off] in (0xCC, 0xC3, 0x90)
+
+
 def _lift_pe_chunk_worker(
     task: Tuple[str, str, str, int, List[int], List[List[int]], List[int], bool, Set[int], Set[int], Set[int], Dict[int, str], int, bool, Set[int], str]
 ) -> Tuple[str, List[Tuple[int, int]], Set[int], Set[int], List[str]]:
@@ -4374,6 +4378,10 @@ def _lift_pe_chunk_worker(
     )
     if not mfuncs:
         return "", [], set(), set(), []
+    img = b""
+    if image_path:
+        with open(image_path, "rb") as _f:
+            img = _f.read()
     mod_setjmps = set(module_setjmps) | {fn.addr for fn in mfuncs if _is_msvc_setjmp(fn)}
     if mod_setjmps:
         for fn in mfuncs:
@@ -4403,7 +4411,7 @@ def _lift_pe_chunk_worker(
                 ext_refs.add(int(eref.group(1), 16))
             # A function whose address is only taken from another chunk (codec dispatch tables,
             # callbacks) has no call site to discover it by; the caller drops non-code targets.
-            ext_refs |= {t for t in _lea_rip_targets(fn.insns) if (t & 0xF) == 0}
+            ext_refs |= {t for t in _lea_rip_targets(fn.insns) if _is_lea_func_cand(t, img, map_addr)}
             f.write(code)
             f.write("\n\n")
     return os.path.abspath(cpath), func_meta, direct_refs, ext_refs, local_unimpl
@@ -4503,7 +4511,7 @@ def _lift_missed_ext_shard(
                 if t is not None and t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
                     queue.append(t)
         for t in _lea_rip_targets(insns):
-            if (t & 0xF) == 0 and t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
+            if _is_lea_func_cand(t, img, map_addr) and t not in emitted and t not in seen_addrs and t not in import_addrs and any(lo <= t < hi for lo, hi in er):
                 queue.append(t)
         end_next = insns[-1].next_addr
         if insns[-1].mnemonic not in ("ret", "retf", "jmp", "ud2", "hlt", "int3"):
@@ -4511,7 +4519,18 @@ def _lift_missed_ext_shard(
                 queue.append(end_next)
     if not batch_funcs:
         return "", [], set(), []
+    pre_ends = {fn.addr: fn.insns[-1].next_addr for fn in batch_funcs if fn.insns}
     _prune_inline_jump_tables(batch_funcs, mod_base, eff_fmt)
+    jt_tails = [
+        (fn.insns[-1].next_addr, pre_ends[fn.addr])
+        for fn in batch_funcs
+        if fn.insns and fn.insns[-1].next_addr < pre_ends[fn.addr]
+    ]
+    if jt_tails:
+        batch_funcs = [
+            fn for fn in batch_funcs
+            if not any(lo <= fn.addr < hi for lo, hi in jt_tails)
+        ]
     with open(cpath, "w") as out:
         out.write(header)
         for fn in batch_funcs:

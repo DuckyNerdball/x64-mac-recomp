@@ -179,6 +179,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
         # Apply PE32 HIGHLOW relocations & collect relocated code pointers (WndProc/DlgProc/vtables)
         rel_code_roots: List[int] = []
         rel_rva, rel_sz = data_dirs[5]
+        has_reloc = False
         if rel_rva and rel_sz:
             pos, end = rel_rva, rel_rva + rel_sz
             while pos + 8 <= end:
@@ -198,6 +199,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
                             ro = rva_to_raw(rva)
                             if ro is not None and ro + 4 <= len(reloc_raw):
                                 struct.pack_into("<I", reloc_raw, ro, nv)
+                            has_reloc = True
                         if any(lo <= nv < hi for lo, hi in exec_ranges):
                             rel_code_roots.append(nv)
                 pos += blk_sz
@@ -248,6 +250,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
             "path": os.path.abspath(path),
             "base": base,
             "orig_base": orig_base,
+            "has_reloc": has_reloc,
             "vma_delta": base - orig_base,
             "mem_size": mem_size,
             "entry": (base + entry_rva) if entry_rva else 0,
@@ -319,16 +322,16 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
         dimp_rva, dimp_sz = m["data_dirs"][13]
         if dimp_rva and dimp_sz:
             off = dimp_rva
-            orig_base = m["orig_base"]
+            rel_base = m["base"] if (m["has_reloc"] and m["base"] != m["orig_base"]) else m["orig_base"]
             while off + 32 <= len(mem):
                 attrs, name_rva, _mod_h, iat_rva, int_rva, _biat, _uiat, _ts = struct.unpack_from("<IIIIIIII", mem, off)
                 if name_rva == 0 and iat_rva == 0:
                     break
                 if not (attrs & 1):
-                    if name_rva >= orig_base and iat_rva >= orig_base and int_rva >= orig_base:
-                        name_rva -= orig_base
-                        iat_rva -= orig_base
-                        int_rva -= orig_base
+                    if name_rva >= rel_base and iat_rva >= rel_base and int_rva >= rel_base:
+                        name_rva -= rel_base
+                        iat_rva -= rel_base
+                        int_rva -= rel_base
                     else:
                         off += 32
                         continue

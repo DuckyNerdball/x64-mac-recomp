@@ -253,15 +253,31 @@ static int win_open_mode(int wf, uint32_t pmode) {
     if (pmode & 0x0080) m |= 0200;
     return m ? m : 0644;
 }
-static void w_crt_open(CPU64 *c, void *ud) {
-    (void)ud;
-    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
-    int wf = (int)c->rdx, pf = (wf & 3);
+static int win_open_flags(int wf) {
+    int pf = (wf & 3);
     if (wf & 0x0100) pf |= O_CREAT;
     if (wf & 0x0200) pf |= O_TRUNC;
     if (wf & 0x0400) pf |= O_EXCL;
     if (wf & 0x0008) pf |= O_APPEND;
-    c->rax = (uint64_t)(int64_t)open(px, pf, win_open_mode(wf, (uint32_t)c->r8));
+    return pf;
+}
+static void w_crt_open(CPU64 *c, void *ud) {
+    (void)ud;
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rcx, px, sizeof(px));
+    int wf = (int)c->rdx;
+    c->rax = (uint64_t)(int64_t)open(px, win_open_flags(wf), win_open_mode(wf, (uint32_t)c->r8));
+}
+static void w_crt_sopen_s(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) { c->rax = EINVAL; return; }
+    W32(c->rcx, (uint32_t)-1);
+    if (!c->rdx) { c->rax = EINVAL; return; }
+    char px[1024]; win32_path_to_posix((const char *)(uintptr_t)c->rdx, px, sizeof(px));
+    int wf = (int)c->r8;
+    int fd = open(px, win_open_flags(wf), win_open_mode(wf, (uint32_t)win64_arg_i(c, 4)));
+    if (fd < 0) { c->rax = (uint64_t)errno; return; }
+    W32(c->rcx, (uint32_t)fd);
+    c->rax = 0;
 }
 static void w_crt_wopen(CPU64 *c, void *ud) {
     (void)ud;
@@ -1677,7 +1693,7 @@ void rt_register_win32_ucrt(void) {
     REG("_findfirst64i32", w_crt_findfirst_a); REG("_findnext64i32", w_crt_findnext_a);
     REG("_wfindfirst64", w_wfindfirst64); REG("_wfindnext64", w_wfindnext64);
     REG("_getdrive", w_u_ret1); REG("_umask", w_u_ret0); REG("_wchmod", w_u_ret0);
-    REG("_kbhit", w_u_ret0); REG("_open_osfhandle", w_u_ret_neg1); REG("_sopen", w_u_ret_neg1); REG("_sopen_s", w_u_ret0);
+    REG("_kbhit", w_u_ret0); REG("_open_osfhandle", w_u_ret_neg1); REG("_sopen", w_u_ret_neg1); REG("_sopen_s", w_crt_sopen_s);
     REG("_wfreopen", w_u_ret0); REG("_mktemp_s", w_u_ret0); REG("_splitpath_s", w_u_ret0);
     REG("_fpreset", w_u_ret0); REG("_controlfp_s", w_u_ret0); REG("_set_abort_behavior", w_u_ret0);
     REG("_wspawnv", w_u_ret0); REG("_wspawnve", w_u_ret0); REG("_wspawnvp", w_u_ret0); REG("_wspawnvpe", w_u_ret0);

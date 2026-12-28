@@ -93,6 +93,7 @@ class PeModule:
     tls_size: int = 0
     tls_index_va: int = 0
     has_reloc: bool = False
+    highlow_rvas: Set[int] = field(default_factory=set)
 
     @property
     def entry(self) -> int:
@@ -245,6 +246,7 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
                         raise ValueError(f"{mod.name}: HIGHLOW reloc OOB at RVA 0x{rva:x}")
                     nv = (mod.r32(rva) + delta) & 0xFFFFFFFF
                     mod.w32(rva, nv)
+                    mod.highlow_rvas.add(rva)
                     raw_off = mod.rva_to_raw(rva)
                     if raw_off is not None and raw_off + 4 <= len(mod.reloc_raw):
                         struct.pack_into("<I", mod.reloc_raw, raw_off, nv)
@@ -456,8 +458,25 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
                 )
                 if name_rva == 0 and iat_rva == 0:
                     break
-                if not (attrs & 1):  # legacy VA-based descriptor (subtract orig_image_base)
-                    if name_rva >= mod.orig_image_base and iat_rva >= mod.orig_image_base and int_rva >= mod.orig_image_base:
+                if not (attrs & 1):  # legacy VA-based descriptor
+                    if (
+                        mod.orig_image_base < 0x100000000
+                        and mod.has_reloc
+                        and mod.vma_delta != 0
+                        and {pos + 4, pos + 12, pos + 16} <= mod.highlow_rvas
+                    ):
+                        rel_base = mod.base & 0xFFFFFFFF
+                        name_rva = (name_rva - rel_base) & 0xFFFFFFFF
+                        iat_rva = (iat_rva - rel_base) & 0xFFFFFFFF
+                        int_rva = (int_rva - rel_base) & 0xFFFFFFFF
+                        if not (
+                            name_rva < mod.size_of_image
+                            and iat_rva < mod.size_of_image
+                            and int_rva < mod.size_of_image
+                        ):
+                            pos += 32
+                            continue
+                    elif name_rva >= mod.orig_image_base and iat_rva >= mod.orig_image_base and int_rva >= mod.orig_image_base:
                         name_rva -= mod.orig_image_base
                         iat_rva -= mod.orig_image_base
                         int_rva -= mod.orig_image_base

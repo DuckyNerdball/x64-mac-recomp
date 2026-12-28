@@ -853,6 +853,7 @@ static void mono_read_stack_arg(void *dest, const uint8_t *stack, size_t *offset
 
 
 static CPU64 *mono_current_cpu(void) {
+    if (g_tls_cpu) return g_tls_cpu;
     if (g_mono_tls_cpu) return g_mono_tls_cpu;
     if (!g_mono_fallback_init) {
         rt_init_thread_cpu(&g_mono_fallback_cpu, 4 * 1024 * 1024);
