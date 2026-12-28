@@ -11,12 +11,12 @@
 
 /* ---- 32-bit Direct3D 9 (d3d9.dll) -> Native Apple Metal backend ---- */
 
-#define D3D9_MAX_BUFS    2048
-#define D3D9_MAX_TEXS    4096
-#define D3D9_MAX_SURFS   4096
-#define D3D9_MAX_SHADERS 4096
-#define D3D9_MAX_PSOS    1024
-#define D3D9_MAX_VDECLS  256
+#define D3D9_MAX_BUFS    16384
+#define D3D9_MAX_TEXS    16384
+#define D3D9_MAX_SURFS   32768
+#define D3D9_MAX_SHADERS 8192
+#define D3D9_MAX_PSOS    4096
+#define D3D9_MAX_VDECLS  1024
 #define D3D9_MAX_STAGES  16
 #define D3D9_MAX_MRTS    4
 
@@ -74,7 +74,7 @@ typedef struct {
 
 typedef struct {
     int                     used;
-    int                     w, h;
+    int                     w, h, d;
     int                     levels;
     uint32_t                fmt;
     uint32_t                usage;
@@ -183,8 +183,9 @@ static D3D9Shader   g_d3d9_shaders[D3D9_MAX_SHADERS];
 static D3D9PsoCache g_d3d9_psos[D3D9_MAX_PSOS];
 static D3D9VDecl    g_d3d9_vdecls[D3D9_MAX_VDECLS];
 
-static uint32_t g_vt_d3d9 = 0, g_vt_dev9 = 0, g_vt_buf9 = 0, g_vt_tex9 = 0, g_vt_cube9 = 0, g_vt_surf9 = 0, g_vt_shd9 = 0, g_vt_vdecl9 = 0, g_vt_query9 = 0, g_vt_swap9 = 0, g_vt_sb9 = 0;
+static uint32_t g_vt_d3d9 = 0, g_vt_dev9 = 0, g_vt_buf9 = 0, g_vt_tex9 = 0, g_vt_cube9 = 0, g_vt_vol9 = 0, g_vt_surf9 = 0, g_vt_shd9 = 0, g_vt_vdecl9 = 0, g_vt_query9 = 0, g_vt_swap9 = 0, g_vt_sb9 = 0;
 static uint32_t g_d3d9_obj = 0, g_dev9_obj = 0, g_swap9_obj = 0;
+static void d9_flush_gpu(void);
 
 static const char *k_d3d9_msl =
     "#include <metal_stdlib>\n"
@@ -258,7 +259,7 @@ static void mat4_mul(float *out, const float *a, const float *b) {
 }
 
 typedef struct { uint32_t va; size_t cap; } D9GuestFree;
-#define D9_GUEST_FREE_MAX 512
+#define D9_GUEST_FREE_MAX 4096
 static D9GuestFree g_d9_guest_free[D9_GUEST_FREE_MAX];
 static int         g_d9_guest_free_cnt = 0;
 
@@ -303,6 +304,11 @@ static MTLPixelFormat d9_fmt_to_mtl(uint32_t fmt) {
         case 32U:         return MTLPixelFormatRGBA8Unorm;      /* D3DFMT_A8B8G8R8 */
         case 34U:         return MTLPixelFormatRG16Unorm;       /* G16R16 */
         case 35U:         return MTLPixelFormatBGR10A2Unorm;    /* A2R10G10B10 */
+        case 36U:         return MTLPixelFormatRGBA16Unorm;     /* A16B16G16R16 */
+        case 60U:         return MTLPixelFormatRG8Snorm;        /* V8U8 */
+        case 63U:         return MTLPixelFormatRGBA8Snorm;      /* Q8W8V8U8 */
+        case 81U:         return MTLPixelFormatR16Unorm;        /* L16 */
+        case 110U:        return MTLPixelFormatRGBA16Snorm;     /* Q16W16V16U16 */
         case 71U:         return MTLPixelFormatDepth32Float;    /* D32 */
         case 75U:         return MTLPixelFormatDepth32Float_Stencil8; /* D24S8 */
         case 77U:         return MTLPixelFormatDepth32Float_Stencil8; /* D24X8 */
@@ -314,7 +320,21 @@ static MTLPixelFormat d9_fmt_to_mtl(uint32_t fmt) {
         case 114U:        return MTLPixelFormatR32Float;        /* R32F */
         case 115U:        return MTLPixelFormatRG32Float;       /* G32R32F */
         case 116U:        return MTLPixelFormatRGBA32Float;     /* A32B32G32R32F */
-        default:          return MTLPixelFormatBGRA8Unorm;
+        default:
+            if (getenv("ELF64_D3D9_TRACE")) {
+                static uint32_t seen[32]; static int nseen = 0;
+                int dup = 0;
+                for (int i = 0; i < nseen; i++) if (seen[i] == fmt) { dup = 1; break; }
+                if (!dup && nseen < 32 && fmt != 21U && fmt != 22U && fmt != 20U && fmt != 50U && fmt != 51U && fmt != 23U && fmt != 26U) {
+                    seen[nseen++] = fmt;
+                    fprintf(stderr, "[D3D9-FMT] unmapped fmt=%u (0x%08x '%c%c%c%c')\n", fmt, fmt,
+                            (int)((fmt>=0x20&&(fmt&0xff)>=0x20&&(fmt&0xff)<0x7f)?(fmt&0xff):'?'),
+                            (int)((fmt>=0x20&&((fmt>>8)&0xff)>=0x20&&((fmt>>8)&0xff)<0x7f)?((fmt>>8)&0xff):'?'),
+                            (int)((fmt>=0x20&&((fmt>>16)&0xff)>=0x20&&((fmt>>16)&0xff)<0x7f)?((fmt>>16)&0xff):'?'),
+                            (int)((fmt>=0x20&&((fmt>>24)&0xff)>=0x20&&((fmt>>24)&0xff)<0x7f)?((fmt>>24)&0xff):'?'));
+                }
+            }
+            return MTLPixelFormatBGRA8Unorm;
     }
 }
 static int d9_fmt_is_bc(uint32_t fmt) {
@@ -435,6 +455,7 @@ static void d3d9_ensure_metal(int w, int h) {
                                                                                       mipmapped:NO];
             td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             td.storageMode = MTLStorageModeShared;
+            d9_flush_gpu();
             g_d3d9.mtl_rt = [g_d3d9.mtl_dev newTextureWithDescriptor:td];
             MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                           width:(NSUInteger)w
@@ -449,8 +470,21 @@ static void d3d9_ensure_metal(int w, int h) {
     }
 }
 
+static id<MTLCommandBuffer> g_d3d9_pending_cb = nil;
+static void d9_commit_cb(id<MTLCommandBuffer> cb) {
+    if (!cb) return;
+    [cb commit];
+    g_d3d9_pending_cb = cb;
+}
+static void d9_flush_gpu(void) {
+    if (g_d3d9_pending_cb) {
+        [g_d3d9_pending_cb waitUntilCompleted];
+        g_d3d9_pending_cb = nil;
+    }
+}
 static void d3d9_readback_rt(void) {
     if (!g_d3d9.mtl_rt || !g_d3d9.readback_buf) return;
+    d9_flush_gpu();
     @autoreleasepool {
         [g_d3d9.mtl_rt getBytes:g_d3d9.readback_buf
                     bytesPerRow:(NSUInteger)g_d3d9.w * 4U
@@ -509,7 +543,7 @@ static void d9_unk_Release(CPU64 *c, void *ud) {
             if (g_d3d9.index_buf == id) g_d3d9.index_buf = 0U;
             d9_free_guest(g_d3d9_bufs[id].guest_va, g_d3d9_bufs[id].guest_cap);
             memset(&g_d3d9_bufs[id], 0, sizeof(g_d3d9_bufs[id]));
-        } else if ((vt == g_vt_tex9 || vt == g_vt_cube9) && id >= 1U && id < D3D9_MAX_TEXS && g_d3d9_texs[id].used) {
+        } else if ((vt == g_vt_tex9 || vt == g_vt_cube9 || vt == g_vt_vol9) && id >= 1U && id < D3D9_MAX_TEXS && g_d3d9_texs[id].used) {
             for (int s = 0; s < D3D9_MAX_STAGES; s++) {
                 if (g_d3d9.bound_tex[s] == id) g_d3d9.bound_tex[s] = 0U;
             }
@@ -664,6 +698,7 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
         size_t pitch = d9_row_pitch(tx->fmt, tx->w);
         if (tx->mtl_tex && (tx->usage & 1U /* D3DUSAGE_RENDERTARGET */) &&
             !d9_fmt_is_bc(tx->fmt) && !d9_fmt_is_depth(tx->fmt)) {
+            d9_flush_gpu();
             @autoreleasepool {
                 if (tx->fmt == 20U || tx->fmt == 50U || tx->fmt == 51U || tx->fmt == 23U || tx->fmt == 26U) {
                     size_t npix = (size_t)tx->w * (size_t)tx->h;
@@ -724,6 +759,7 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
 }
 static void d9_upload_tex(D3D9Tex *tx) {
     if (!tx || !tx->used || !tx->guest_va || !g_d3d9.mtl_dev || d9_fmt_is_depth(tx->fmt)) return;
+    d9_flush_gpu();
     d9_ensure_tex_mtl(tx);
     @autoreleasepool {
         if (!tx->mtl_tex) return;
@@ -985,7 +1021,7 @@ static void d9d_Present(CPU64 *c, void *ud) {
     if (g_d3d9.readback_buf) {
         win32_ui32_present_argb(h_ov ? h_ov : g_d3d9.hwnd, g_d3d9.readback_buf, g_d3d9.w, g_d3d9.h, g_d3d9.w);
         const char *dump = getenv("ELF64_D3D9_DUMP");
-        if (dump && dump[0] && (g_d3d9_present_count == 1 || g_d3d9_present_count == 10 || g_d3d9_present_count == 30 || g_d3d9_present_count == 120)) {
+        if (dump && dump[0] && (g_d3d9_present_count == 1 || g_d3d9_present_count == 10 || g_d3d9_present_count == 30 || g_d3d9_present_count == 120 || (g_d3d9_present_count % 300) == 0)) {
             FILE *fp = fopen(dump, "wb");
             if (fp) {
                 fprintf(fp, "P6\n%d %d\n255\n", g_d3d9.w, g_d3d9.h);
@@ -1120,6 +1156,57 @@ static void d9d_CreateOffscreenPlainSurface(CPU64 *c, void *ud) {
 }
 static void d9_res_GetType_tex(CPU64 *c, void *ud)  { (void)ud; stdcall_clean(c, 1); c->rax = 3U; /* D3DRTYPE_TEXTURE */ }
 static void d9_res_GetType_cube(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 5U; /* D3DRTYPE_CUBETEXTURE */ }
+static void d9_res_GetType_vol(CPU64 *c, void *ud)  { (void)ud; stdcall_clean(c, 1); c->rax = 4U; /* D3DRTYPE_VOLUMETEXTURE */ }
+static void d9vol_GetLevelDesc(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), level = x86_arg(c, 1), desc = x86_arg(c, 2); stdcall_clean(c, 3);
+    uint32_t id = self ? R32(self + 4U) : 0;
+    if (id >= 1U && id < D3D9_MAX_TEXS && g_d3d9_texs[id].used && desc) {
+        int sh = (level < 16U) ? (int)level : 15;
+        int mw = g_d3d9_texs[id].w >> sh; if (mw < 1) mw = 1;
+        int mh = g_d3d9_texs[id].h >> sh; if (mh < 1) mh = 1;
+        int md = (g_d3d9_texs[id].d > 0 ? g_d3d9_texs[id].d : 1) >> sh; if (md < 1) md = 1;
+        /* D3DVOLUME_DESC is 28 bytes (must not clobber bytes 28..31 on caller's stack). */
+        memset(RT_PTR(desc), 0, 28);
+        W32(desc + 0, g_d3d9_texs[id].fmt);
+        W32(desc + 4, 2U /* D3DRTYPE_VOLUME */);
+        W32(desc + 8, g_d3d9_texs[id].usage);
+        W32(desc + 16, (uint32_t)mw);
+        W32(desc + 20, (uint32_t)mh);
+        W32(desc + 24, (uint32_t)md);
+    }
+    c->rax = 0;
+}
+static void d9vol_LockBox(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), level = x86_arg(c, 1), out = x86_arg(c, 2); stdcall_clean(c, 5);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id && id < D3D9_MAX_TEXS && g_d3d9_texs[id].used && out) {
+        D3D9Tex *tx = &g_d3d9_texs[id];
+        int sh = (level < 16U) ? (int)level : 15;
+        int mw = tx->w >> sh; if (mw < 1) mw = 1;
+        int mh = tx->h >> sh; if (mh < 1) mh = 1;
+        size_t rp = d9_row_pitch(tx->fmt, mw);
+        W32(out + 0, (uint32_t)rp);
+        W32(out + 4, (uint32_t)d9_tex_bytes(tx->fmt, mw, mh));
+        W32(out + 8, (level > 0U) ? d9_get_mip_scratch() : tx->guest_va);
+    }
+    c->rax = 0;
+}
+static void d9vol_UnlockBox(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), level = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (level == 0U && id >= 1U && id < D3D9_MAX_TEXS && g_d3d9_texs[id].used) d9_upload_tex(&g_d3d9_texs[id]);
+    c->rax = 0;
+}
+static void d9cube_UnlockRect(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), face = x86_arg(c, 1), level = x86_arg(c, 2); stdcall_clean(c, 3);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (face == 0U && level == 0U && id >= 1U && id < D3D9_MAX_TEXS && g_d3d9_texs[id].used) d9_upload_tex(&g_d3d9_texs[id]);
+    c->rax = 0;
+}
 static void d9_res_GetType_surf(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 1U; /* D3DRTYPE_SURFACE */ }
 static void d9_res_GetType_buf(CPU64 *c, void *ud) {
     (void)ud;
@@ -1187,6 +1274,8 @@ static void d9cube_GetCubeMapSurface(CPU64 *c, void *ud) {
     if (id && id < D3D9_MAX_TEXS && g_d3d9_texs[id].used) {
         if (!g_d3d9_texs[id].surf_obj)
             g_d3d9_texs[id].surf_obj = d9_alloc_surf(g_d3d9_texs[id].w, g_d3d9_texs[id].h, id);
+        else
+            d9_addref_obj(g_d3d9_texs[id].surf_obj);
         if (out) W32(out, g_d3d9_texs[id].surf_obj);
         c->rax = 0; return;
     }
@@ -1236,13 +1325,13 @@ static void d9d_CreateVolumeTexture(CPU64 *c, void *ud) {
     if (d < 1) d = 1;
     for (int i = 1; i < D3D9_MAX_TEXS; i++) {
         if (!g_d3d9_texs[i].used) {
-            g_d3d9_texs[i].used = 1; g_d3d9_texs[i].w = w; g_d3d9_texs[i].h = h;
+            g_d3d9_texs[i].used = 1; g_d3d9_texs[i].w = w; g_d3d9_texs[i].h = h; g_d3d9_texs[i].d = d;
             g_d3d9_texs[i].levels = d9_calc_levels(w, h, levels);
             g_d3d9_texs[i].fmt = fmt ? fmt : 21U; g_d3d9_texs[i].usage = usage;
             g_d3d9_texs[i].guest_va = d9_alloc_guest(d9_tex_bytes(g_d3d9_texs[i].fmt, w, h) * (size_t)d, &g_d3d9_texs[i].guest_cap);
             g_d3d9_texs[i].is_rt_only = 0; g_d3d9_texs[i].tex_obj_alive = 1;
             g_d3d9_texs[i].mtl_tex = nil; g_d3d9_texs[i].surf_obj = 0;
-            if (out) W32(out, com32_alloc_obj(g_vt_tex9, (uint32_t)i, 0xD904U));
+            if (out) W32(out, com32_alloc_obj(g_vt_vol9, (uint32_t)i, 0xD904U));
             c->rax = 0; return;
         }
     }
@@ -1315,11 +1404,18 @@ static void d9d_CreateBufferCommon(CPU64 *c, uint32_t len, uint32_t fvf, uint32_
             g_d3d9_bufs[i].fvf = fvf;
             g_d3d9_bufs[i].fmt = fmt;
             g_d3d9_bufs[i].guest_va = d9_alloc_guest(len, &g_d3d9_bufs[i].guest_cap);
+            if (!g_d3d9_bufs[i].guest_va) {
+                g_d3d9_bufs[i].used = 0;
+                if (out) W32(out, 0);
+                c->rax = 0x8007000EU;
+                return;
+            }
             if (out) W32(out, com32_alloc_obj(g_vt_buf9, (uint32_t)i, 0xD903U));
             c->rax = 0;
             return;
         }
     }
+    if (out) W32(out, 0);
     c->rax = 0x8007000EU;
 }
 static void d9d_CreateVertexBuffer(CPU64 *c, void *ud) {
@@ -1384,8 +1480,7 @@ static void d9d_Clear(CPU64 *c, void *ud) {
             if (attached) {
                 id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
                 [enc endEncoding];
-                [cb commit];
-                [cb waitUntilCompleted];
+                d9_commit_cb(cb);
             }
         }
     }
@@ -1480,8 +1575,7 @@ static void d9d_StretchRect(CPU64 *c, void *ud) {
                      sourceSize:MTLSizeMake(cw, ch, 1) toTexture:dt destinationSlice:0 destinationLevel:0
               destinationOrigin:MTLOriginMake(0, 0, 0)];
             [bl endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
+            d9_commit_cb(cb);
         }
     }
     c->rax = 0;
@@ -1504,8 +1598,7 @@ static void d9d_ColorFill(CPU64 *c, void *ud) {
                 (double)(col & 0xFFU) / 255.0, (double)((col >> 24) & 0xFFU) / 255.0);
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
             [enc endEncoding];
-            [cb commit];
-            [cb waitUntilCompleted];
+            d9_commit_cb(cb);
         }
     }
     c->rax = 0;
@@ -1978,6 +2071,8 @@ static void d9_fmt_reg(char *buf, size_t cap, uint32_t tok, uint32_t rel_tok, in
         case 9: /* D3DSPR_DEPTHOUT */
             base = is_ps ? "oDepth" : "r[0]";
             break;
+        case 10: /* D3DSPR_SAMPLER (consumed directly from p[2] by tex instructions) */
+            base = "r[0]"; break;
         case 14: /* D3DSPR_CONSTBOOL */
             snprintf(tmp, sizeof(tmp), "float4(bc[%u] ? 1.0f : 0.0f)", rnum & 15U);
             base = tmp;
@@ -1988,7 +2083,17 @@ static void d9_fmt_reg(char *buf, size_t cap, uint32_t tok, uint32_t rel_tok, in
         case 17: /* D3DSPR_MISCTYPE: 0=vPos, 1=vFace */
             base = is_ps ? ((rnum == 1U) ? "_vface" : "in.pos") : "float4(0.0f)";
             break;
-        default: base = "r[0]"; break;
+        default:
+            if (getenv("ELF64_D3D9_TRACE")) {
+                static uint32_t seen_rt[16]; static int nseen_rt = 0;
+                int dup = 0;
+                for (int i = 0; i < nseen_rt; i++) if (seen_rt[i] == rtype) { dup = 1; break; }
+                if (!dup && nseen_rt < 16) {
+                    seen_rt[nseen_rt++] = rtype;
+                    fprintf(stderr, "[D3D9-REG] unmapped rtype=%u rnum=%u (ps=%d dst=%d)\n", rtype, rnum, is_ps, is_dst);
+                }
+            }
+            base = "r[0]"; break;
     }
     if (is_dst) {
         uint32_t mask = (tok >> 16) & 0xFU;
@@ -2410,7 +2515,17 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
                 else snprintf(rhs, sizeof(rhs), "float4(1.0f)");
                 break;
             }
-            default: continue;
+            default:
+                if (getenv("ELF64_D3D9_TRACE")) {
+                    static uint32_t seen_op[64]; static int nseen_op = 0;
+                    int dup = 0;
+                    for (int i = 0; i < nseen_op; i++) if (seen_op[i] == op) { dup = 1; break; }
+                    if (!dup && nseen_op < 64) {
+                        seen_op[nseen_op++] = op;
+                        fprintf(stderr, "[D3D9-OP] skipped op=%u (ps=%d ver=0x%x nops=%u)\n", op, is_ps, ver, nops);
+                    }
+                }
+                continue;
         }
         if (sat) EMIT("    { float4 _t = saturate(%s); %s = _t%s; }\n", rhs, dst, ms);
         else     EMIT("    { float4 _t = (%s); %s = _t%s; }\n", rhs, dst, ms);
@@ -2862,8 +2977,7 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
             g_d3d9_draw_count++;
         }
         [enc endEncoding];
-        [cb commit];
-        [cb waitUntilCompleted];
+        d9_commit_cb(cb);
     }
     free(verts);
 }
@@ -3033,7 +3147,13 @@ static void d3d9_init_vtables(void) {
         d9_unk_QI, d9_unk_AddRef, d9_unk_Release,
         d9_res_GetDevice, d9_ok_5, d9_ok_4, d9_ok_2, d9_ok_2, d9_ok_1, d9_ok_1, d9_res_GetType_cube,
         d9_ok_2, d9_ok_1, d9t_GetLevelCount, d9_ok_2, d9_ok_1, d9_ok_1,
-        d9t_GetLevelDesc, d9cube_GetCubeMapSurface, d9cube_LockRect, d9_ok_3, d9_ok_3
+        d9t_GetLevelDesc, d9cube_GetCubeMapSurface, d9cube_LockRect, d9cube_UnlockRect, d9_ok_3
+    };
+    static const RTShimFn vol_fns[22] = {
+        d9_unk_QI, d9_unk_AddRef, d9_unk_Release,
+        d9_res_GetDevice, d9_ok_5, d9_ok_4, d9_ok_2, d9_ok_2, d9_ok_1, d9_ok_1, d9_res_GetType_vol,
+        d9_ok_2, d9_ok_1, d9t_GetLevelCount, d9_ok_2, d9_ok_1, d9_ok_1,
+        d9vol_GetLevelDesc, d9_ok_3, d9vol_LockBox, d9vol_UnlockBox, d9_ok_2
     };
     static const RTShimFn surf_fns[17] = {
         d9_unk_QI, d9_unk_AddRef, d9_unk_Release,
@@ -3060,6 +3180,7 @@ static void d3d9_init_vtables(void) {
     g_vt_buf9   = com32_build_vtable("IDirect3DBuffer9", buf_fns, 14);
     g_vt_tex9   = com32_build_vtable("IDirect3DTexture9", tex_fns, 22);
     g_vt_cube9  = com32_build_vtable("IDirect3DCubeTexture9", cube_fns, 22);
+    g_vt_vol9   = com32_build_vtable("IDirect3DVolumeTexture9", vol_fns, 22);
     g_vt_surf9  = com32_build_vtable("IDirect3DSurface9", surf_fns, 17);
     g_vt_shd9   = com32_build_vtable("IDirect3DShader9", shd_fns, 5);
     g_vt_vdecl9 = com32_build_vtable("IDirect3DVertexDeclaration9", shd_fns, 5);
