@@ -1,5 +1,6 @@
 #ifdef ELF64_ARCH32
 #include "runtime32_common.h"
+#include <SDL2/SDL.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -2342,11 +2343,450 @@ static void w32_FT_Init_FreeType(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 static void w32_cdecl_ret1(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
+/* ---- 32-bit DirectSound (IDirectSound8 + IDirectSoundBuffer -> SDL2 Audio) ---- */
+#define DS32_MAX_BUFS 64
+typedef struct {
+    int used;
+    int is_primary;
+    uint32_t flags;
+    uint32_t guest_va;
+    uint32_t size;
+    uint32_t play_pos;
+    int playing;
+    int looping;
+    int32_t vol_db;
+    float vol_lin;
+    uint16_t fmt_tag;
+    uint16_t ch;
+    uint32_t freq;
+    uint16_t block_align;
+    uint16_t bits;
+    SDL_AudioDeviceID dev;
+} DS32Buf;
+static DS32Buf g_ds32_bufs[DS32_MAX_BUFS];
+static pthread_mutex_t g_ds32_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint32_t g_ds32_vt_ds = 0, g_ds32_vt_buf = 0;
+static uint32_t g_ds32_obj = 0;
+
+static void ds32_audio_cb(void *ud, Uint8 *stream, int len) {
+    DS32Buf *b = (DS32Buf *)ud;
+    memset(stream, 0, (size_t)len);
+    if (!b || len <= 0) return;
+    pthread_mutex_lock(&g_ds32_mu);
+    if (!b->used || !b->playing || !b->guest_va || !b->size) {
+        pthread_mutex_unlock(&g_ds32_mu);
+        return;
+    }
+    const uint8_t *ring = (const uint8_t *)RT_PTR(b->guest_va);
+    int rem = len, out_off = 0;
+    while (rem > 0) {
+        uint32_t avail = b->size - b->play_pos;
+        if (avail == 0) {
+            if (!b->looping) { b->playing = 0; break; }
+            b->play_pos = 0;
+            avail = b->size;
+        }
+        uint32_t take = ((uint32_t)rem < avail) ? (uint32_t)rem : avail;
+        if (b->vol_lin >= 0.999f) {
+            memcpy(stream + out_off, ring + b->play_pos, take);
+        } else if (b->bits == 16 && b->fmt_tag == 1) {
+            const int16_t *sp = (const int16_t *)(ring + b->play_pos);
+            int16_t *dp = (int16_t *)(stream + out_off);
+            uint32_t ns = take / 2U;
+            for (uint32_t i = 0; i < ns; i++) dp[i] = (int16_t)((float)sp[i] * b->vol_lin);
+        } else if (b->bits == 32 && b->fmt_tag == 3) {
+            const float *sp = (const float *)(ring + b->play_pos);
+            float *dp = (float *)(stream + out_off);
+            uint32_t ns = take / 4U;
+            for (uint32_t i = 0; i < ns; i++) dp[i] = sp[i] * b->vol_lin;
+        } else {
+            memcpy(stream + out_off, ring + b->play_pos, take);
+        }
+        b->play_pos += take;
+        if (b->play_pos >= b->size) b->play_pos = b->looping ? 0 : b->size;
+        out_off += (int)take;
+        rem -= (int)take;
+    }
+    pthread_mutex_unlock(&g_ds32_mu);
+}
+static void ds32_close_dev_locked(DS32Buf *b) {
+    if (b->dev) {
+        SDL_AudioDeviceID d = b->dev;
+        b->dev = 0;
+        pthread_mutex_unlock(&g_ds32_mu);
+        SDL_CloseAudioDevice(d);
+        pthread_mutex_lock(&g_ds32_mu);
+    }
+}
+static void ds32_open_dev_locked(DS32Buf *b) {
+    if (b->dev || !b->freq || !b->ch) return;
+    SDL_AudioSpec want;
+    SDL_zero(want);
+    want.freq = (int)b->freq;
+    want.channels = (Uint8)((b->ch >= 1 && b->ch <= 8) ? b->ch : 2);
+    want.format = (b->bits == 8) ? AUDIO_U8 : ((b->fmt_tag == 3 && b->bits == 32) ? AUDIO_F32SYS : AUDIO_S16LSB);
+    want.samples = 1024;
+    want.callback = ds32_audio_cb;
+    want.userdata = b;
+    pthread_mutex_unlock(&g_ds32_mu);
+    if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) (void)SDL_InitSubSystem(SDL_INIT_AUDIO);
+    SDL_AudioDeviceID d = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    pthread_mutex_lock(&g_ds32_mu);
+    if (!b->used) {
+        if (d) { pthread_mutex_unlock(&g_ds32_mu); SDL_CloseAudioDevice(d); pthread_mutex_lock(&g_ds32_mu); }
+        return;
+    }
+    if (b->dev && d) { pthread_mutex_unlock(&g_ds32_mu); SDL_CloseAudioDevice(d); pthread_mutex_lock(&g_ds32_mu); return; }
+    b->dev = d;
+}
+static void ds32_apply_wfx(DS32Buf *b, uint32_t wfx) {
+    if (!wfx) {
+        b->fmt_tag = 1; b->ch = 2; b->freq = 44100; b->bits = 16; b->block_align = 4;
+        return;
+    }
+    uint16_t tag = R16(wfx + 0), ch = R16(wfx + 2), align = R16(wfx + 12), bits = R16(wfx + 14);
+    uint32_t freq = R32(wfx + 4);
+    b->fmt_tag = tag ? tag : 1U;
+    b->ch = ch ? ch : 2U;
+    b->freq = freq ? freq : 44100U;
+    b->bits = bits ? bits : 16U;
+    b->block_align = align ? align : (uint16_t)((b->ch * b->bits) / 8U);
+    if (!b->block_align) b->block_align = 4U;
+}
+static void ds32_unk_QI(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), out = x86_arg(c, 2); stdcall_clean(c, 3);
+    if (out) W32(out, 0);
+    /* Return E_NOINTERFACE so callers poll GetCurrentPosition instead of IDirectSoundNotify. */
+    (void)self;
+    c->rax = 0x80004002U;
+}
+static void ds32_unk_AddRef(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0); stdcall_clean(c, 1);
+    uint32_t rc = self ? (R32(self + 12U) + 1U) : 1U;
+    if (self) W32(self + 12U, rc);
+    c->rax = rc;
+}
+static void ds32_buf_Release(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0); stdcall_clean(c, 1);
+    if (!self) { c->rax = 0; return; }
+    uint32_t prev = R32(self + 12U);
+    uint32_t rc = prev ? (prev - 1U) : 0U;
+    W32(self + 12U, rc);
+    if (prev == 1U) {
+        uint32_t id = R32(self + 4U);
+        if (id >= 1U && id < DS32_MAX_BUFS) {
+            pthread_mutex_lock(&g_ds32_mu);
+            g_ds32_bufs[id].playing = 0;
+            ds32_close_dev_locked(&g_ds32_bufs[id]);
+            g_ds32_bufs[id].used = 0;
+            pthread_mutex_unlock(&g_ds32_mu);
+        }
+    }
+    c->rax = rc;
+}
+static void ds32_buf_GetCaps(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), out = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id >= 1U && id < DS32_MAX_BUFS && out) {
+        W32(out + 0, 20U);
+        W32(out + 4, g_ds32_bufs[id].flags);
+        W32(out + 8, g_ds32_bufs[id].size);
+        W32(out + 12, 0U);
+        W32(out + 16, 0U);
+    }
+    c->rax = 0;
+}
+static void ds32_buf_GetCurrentPosition(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), pp = x86_arg(c, 1), pw = x86_arg(c, 2); stdcall_clean(c, 3);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id >= 1U && id < DS32_MAX_BUFS) {
+        pthread_mutex_lock(&g_ds32_mu);
+        uint32_t sz = g_ds32_bufs[id].size ? g_ds32_bufs[id].size : 1U;
+        uint32_t play = g_ds32_bufs[id].play_pos % sz;
+        uint32_t lead = (uint32_t)g_ds32_bufs[id].block_align * 512U;
+        if (lead >= sz) lead = sz / 4U;
+        uint32_t wr = (play + lead) % sz;
+        pthread_mutex_unlock(&g_ds32_mu);
+        if (pp) W32(pp, play);
+        if (pw) W32(pw, wr);
+    }
+    c->rax = 0;
+}
+static void ds32_buf_GetFormat(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), out = x86_arg(c, 1), cap = x86_arg(c, 2), out_sz = x86_arg(c, 3);
+    stdcall_clean(c, 4);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (out_sz) W32(out_sz, 18U);
+    if (id >= 1U && id < DS32_MAX_BUFS && out && cap >= 16U) {
+        DS32Buf *b = &g_ds32_bufs[id];
+        W16(out + 0, b->fmt_tag); W16(out + 2, b->ch);
+        W32(out + 4, b->freq); W32(out + 8, b->freq * b->block_align);
+        W16(out + 12, b->block_align); W16(out + 14, b->bits);
+        if (cap >= 18U) W16(out + 16, 0U);
+    }
+    c->rax = 0;
+}
+static void ds32_buf_GetVolume(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), out = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (out && id >= 1U && id < DS32_MAX_BUFS) W32(out, (uint32_t)g_ds32_bufs[id].vol_db);
+    c->rax = 0;
+}
+static void ds32_buf_GetPan(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (out) W32(out, 0U);
+    c->rax = 0;
+}
+static void ds32_buf_GetFrequency(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), out = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (out && id >= 1U && id < DS32_MAX_BUFS) W32(out, g_ds32_bufs[id].freq);
+    c->rax = 0;
+}
+static void ds32_buf_GetStatus(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), out = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (out && id >= 1U && id < DS32_MAX_BUFS) {
+        uint32_t st = g_ds32_bufs[id].playing ? (1U | (g_ds32_bufs[id].looping ? 4U : 0U)) : 0U;
+        W32(out, st);
+    }
+    c->rax = 0;
+}
+static void ds32_buf_Lock(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), off = x86_arg(c, 1), bytes = x86_arg(c, 2);
+    uint32_t pp1 = x86_arg(c, 3), pb1 = x86_arg(c, 4), pp2 = x86_arg(c, 5), pb2 = x86_arg(c, 6);
+    uint32_t flags = x86_arg(c, 7);
+    stdcall_clean(c, 8);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id < 1U || id >= DS32_MAX_BUFS || !g_ds32_bufs[id].guest_va || !g_ds32_bufs[id].size) {
+        c->rax = 0x80070057U; return;
+    }
+    DS32Buf *b = &g_ds32_bufs[id];
+    if (flags & 2U /* DSBLOCK_ENTIREBUFFER */) { off = 0; bytes = b->size; }
+    else if (flags & 1U /* DSBLOCK_FROMWRITECURSOR */) {
+        pthread_mutex_lock(&g_ds32_mu);
+        uint32_t lead = (uint32_t)b->block_align * 512U;
+        if (lead >= b->size) lead = b->size / 4U;
+        off = (b->play_pos + lead) % b->size;
+        pthread_mutex_unlock(&g_ds32_mu);
+    }
+    off %= b->size;
+    if (bytes > b->size) bytes = b->size;
+    uint32_t n1 = bytes, n2 = 0;
+    if (off + bytes > b->size) { n1 = b->size - off; n2 = bytes - n1; }
+    if (pp1) W32(pp1, b->guest_va + off);
+    if (pb1) W32(pb1, n1);
+    if (pp2) W32(pp2, n2 ? b->guest_va : 0U);
+    if (pb2) W32(pb2, n2);
+    c->rax = 0;
+}
+static void ds32_buf_Play(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), flags = x86_arg(c, 3); stdcall_clean(c, 4);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id >= 1U && id < DS32_MAX_BUFS && g_ds32_bufs[id].used) {
+        pthread_mutex_lock(&g_ds32_mu);
+        DS32Buf *b = &g_ds32_bufs[id];
+        b->looping = (flags & 1U) != 0;
+        b->playing = 1;
+        ds32_open_dev_locked(b);
+        SDL_AudioDeviceID d = b->dev;
+        pthread_mutex_unlock(&g_ds32_mu);
+        if (d) SDL_PauseAudioDevice(d, 0);
+    }
+    c->rax = 0;
+}
+static void ds32_buf_SetCurrentPosition(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), pos = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id >= 1U && id < DS32_MAX_BUFS && g_ds32_bufs[id].size) {
+        pthread_mutex_lock(&g_ds32_mu);
+        g_ds32_bufs[id].play_pos = pos % g_ds32_bufs[id].size;
+        pthread_mutex_unlock(&g_ds32_mu);
+    }
+    c->rax = 0;
+}
+static void ds32_buf_SetFormat(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), wfx = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id >= 1U && id < DS32_MAX_BUFS && g_ds32_bufs[id].used) {
+        pthread_mutex_lock(&g_ds32_mu);
+        DS32Buf *b = &g_ds32_bufs[id];
+        int was_playing = b->playing;
+        ds32_close_dev_locked(b);
+        ds32_apply_wfx(b, wfx);
+        if (was_playing) ds32_open_dev_locked(b);
+        SDL_AudioDeviceID d = b->dev;
+        pthread_mutex_unlock(&g_ds32_mu);
+        if (d && was_playing) SDL_PauseAudioDevice(d, 0);
+    }
+    c->rax = 0;
+}
+static void ds32_buf_SetVolume(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0); int32_t v = (int32_t)x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id >= 1U && id < DS32_MAX_BUFS) {
+        if (v < -10000) v = -10000;
+        if (v > 0) v = 0;
+        g_ds32_bufs[id].vol_db = v;
+        g_ds32_bufs[id].vol_lin = (v <= -9999) ? 0.0f : powf(10.0f, (float)v / 2000.0f);
+    }
+    c->rax = 0;
+}
+static void ds32_buf_SetFrequency(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0), f = x86_arg(c, 1); stdcall_clean(c, 2);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id >= 1U && id < DS32_MAX_BUFS && f >= 100U && f <= 200000U) g_ds32_bufs[id].freq = f;
+    c->rax = 0;
+}
+static void ds32_buf_Stop(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0); stdcall_clean(c, 1);
+    uint32_t id = self ? R32(self + 4U) : 0U;
+    if (id >= 1U && id < DS32_MAX_BUFS) {
+        pthread_mutex_lock(&g_ds32_mu);
+        g_ds32_bufs[id].playing = 0;
+        SDL_AudioDeviceID d = g_ds32_bufs[id].dev;
+        pthread_mutex_unlock(&g_ds32_mu);
+        if (d) SDL_PauseAudioDevice(d, 1);
+    }
+    c->rax = 0;
+}
+static void ds32_buf_Unlock(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 5); c->rax = 0; }
+static void ds32_buf_Restore(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 0; }
+static void ds32_ds_CreateSoundBuffer(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t desc = x86_arg(c, 1), out = x86_arg(c, 2); stdcall_clean(c, 4);
+    if (!desc || !out) { c->rax = 0x80070057U; return; }
+    uint32_t flags = R32(desc + 4U), bsz = R32(desc + 8U), wfx = R32(desc + 16U);
+    int is_prim = (flags & 1U) != 0;
+    if (is_prim && bsz == 0U) bsz = 128U * 1024U;
+    if (bsz < 4096U) bsz = 4096U;
+    if (bsz > 16U * 1024U * 1024U) bsz = 16U * 1024U * 1024U;
+    pthread_mutex_lock(&g_ds32_mu);
+    int slot = 0;
+    for (int i = 1; i < DS32_MAX_BUFS; i++) if (!g_ds32_bufs[i].used) { slot = i; break; }
+    if (!slot) { pthread_mutex_unlock(&g_ds32_mu); W32(out, 0); c->rax = 0x8007000EU; return; }
+    uint32_t va = rt_alloc32(bsz);
+    if (!va) { pthread_mutex_unlock(&g_ds32_mu); W32(out, 0); c->rax = 0x8007000EU; return; }
+    memset(RT_PTR(va), 0, bsz);
+    DS32Buf *b = &g_ds32_bufs[slot];
+    memset(b, 0, sizeof(*b));
+    b->used = 1; b->is_primary = is_prim; b->flags = flags;
+    b->guest_va = va; b->size = bsz; b->vol_lin = 1.0f;
+    ds32_apply_wfx(b, wfx);
+    pthread_mutex_unlock(&g_ds32_mu);
+    W32(out, com32_alloc_obj(g_ds32_vt_buf, (uint32_t)slot, 0xD502U));
+    c->rax = 0;
+}
+static void ds32_ds_GetCaps(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (out) {
+        memset(RT_PTR(out), 0, 96);
+        W32(out + 0, 96U);
+        W32(out + 4, 0x00000F1FU /* primary/secondary mono/stereo 8/16bit + continuous, no EMULDRIVER */);
+        W32(out + 8, 8000U); W32(out + 12, 96000U);
+        W32(out + 16, 1U); W32(out + 20, 16U); W32(out + 24, 16U); W32(out + 28, 16U);
+    }
+    c->rax = 0;
+}
+static void ds32_ds_GetSpeakerConfig(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (out) W32(out, 0x00020002U /* DSSPEAKER_STEREO */);
+    c->rax = 0;
+}
+static void ds32_ds_VerifyCert(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (out) W32(out, 0U);
+    c->rax = 0;
+}
+static void ds32_ds_Release(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t self = x86_arg(c, 0); stdcall_clean(c, 1);
+    uint32_t rc = self ? R32(self + 12U) : 0U;
+    if (rc > 1U) { rc--; W32(self + 12U, rc); }
+    c->rax = rc;
+}
+static void ds32_init_vtables(void) {
+    if (g_ds32_vt_ds) return;
+    static const RTShimFn ds_fns[12] = {
+        ds32_unk_QI, ds32_unk_AddRef, ds32_ds_Release,
+        ds32_ds_CreateSoundBuffer, ds32_ds_GetCaps, w32_ret0_3,
+        w32_ret0_3, ds32_buf_Restore, ds32_ds_GetSpeakerConfig, w32_ret0_2s,
+        w32_ret0_2s, ds32_ds_VerifyCert
+    };
+    static const RTShimFn buf_fns[21] = {
+        ds32_unk_QI, ds32_unk_AddRef, ds32_buf_Release,
+        ds32_buf_GetCaps, ds32_buf_GetCurrentPosition, ds32_buf_GetFormat,
+        ds32_buf_GetVolume, ds32_buf_GetPan, ds32_buf_GetFrequency,
+        ds32_buf_GetStatus, w32_ret0_3, ds32_buf_Lock, ds32_buf_Play,
+        ds32_buf_SetCurrentPosition, ds32_buf_SetFormat, ds32_buf_SetVolume,
+        w32_ret0_2s, ds32_buf_SetFrequency, ds32_buf_Stop, ds32_buf_Unlock,
+        ds32_buf_Restore
+    };
+    g_ds32_vt_ds  = com32_build_vtable("IDirectSound8", ds_fns, 12);
+    g_ds32_vt_buf = com32_build_vtable("IDirectSoundBuffer", buf_fns, 21);
+}
 static void w32_DirectSoundCreate8(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out = x86_arg(c, 1); stdcall_clean(c, 3);
+    if (!out) { c->rax = 0x80070057U; return; }
+    ds32_init_vtables();
+    if (!g_ds32_obj) g_ds32_obj = com32_alloc_obj(g_ds32_vt_ds, 1U, 0xD501U);
+    W32(out, g_ds32_obj);
+    c->rax = 0;
+}
+static void w32_DirectSoundCaptureCreate(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t out = x86_arg(c, 1); stdcall_clean(c, 3);
     if (out) W32(out, 0);
     c->rax = 0x88780078U; /* DSERR_NODRIVER */
+}
+static void w32_DirectSoundEnumerateA(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t cb = x86_arg(c, 0), ctx = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (cb && rt_is_lifted_code((uint64_t)cb)) {
+        static uint32_t desc_va = 0, drv_va = 0;
+        if (!desc_va) { desc_va = rt_alloc32(32); strcpy((char *)RT_PTR(desc_va), "Primary Sound Driver"); }
+        if (!drv_va)  { drv_va  = rt_alloc32(8);  ((char *)RT_PTR(drv_va))[0] = '\0'; }
+        uint32_t args[4] = { 0U, desc_va, drv_va, ctx };
+        (void)rt_invoke_x86(c, cb, 4, args);
+    }
+    c->rax = 0;
+}
+static void w32_DirectSoundEnumerateW(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t cb = x86_arg(c, 0), ctx = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (cb && rt_is_lifted_code((uint64_t)cb)) {
+        static uint32_t desc_va = 0, drv_va = 0;
+        if (!desc_va) {
+            desc_va = rt_alloc32(64);
+            const char *s = "Primary Sound Driver";
+            for (size_t i = 0; s[i]; i++) W16(desc_va + (uint32_t)i * 2U, (uint16_t)s[i]);
+        }
+        if (!drv_va) drv_va = rt_alloc32(8);
+        uint32_t args[4] = { 0U, desc_va, drv_va, ctx };
+        (void)rt_invoke_x86(c, cb, 4, args);
+    }
+    c->rax = 0;
 }
 static void w32_xinput_2(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 2); c->rax = 0x48FU; /* ERROR_DEVICE_NOT_CONNECTED */ }
 static void w32_xinput_3(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 3); c->rax = 0x48FU; }
@@ -3768,6 +4208,10 @@ void rt_register_x86_32(void) {
     REG("_BinkSetSoundTrack@8", w32_ret0_2s); REG("_BinkOpenDirectSound@4", w32_ret0_1);
     REG("_BinkGetRealtime@12", w32_ret0_3); REG("_BinkCopyToBufferRect@44", w32_ret0_11);
     REG("DirectInput8Create", w32_DirectInput8Create);
+    REG("dsound.dll!#1", w32_DirectSoundCreate8); REG("DirectSoundCreate", w32_DirectSoundCreate8);
+    REG("dsound.dll!#2", w32_DirectSoundEnumerateA); REG("DirectSoundEnumerateA", w32_DirectSoundEnumerateA);
+    REG("dsound.dll!#3", w32_DirectSoundEnumerateW); REG("DirectSoundEnumerateW", w32_DirectSoundEnumerateW);
+    REG("dsound.dll!#6", w32_DirectSoundCaptureCreate); REG("DirectSoundCaptureCreate", w32_DirectSoundCaptureCreate);
     REG("dsound.dll!#11", w32_DirectSoundCreate8); REG("DirectSoundCreate8", w32_DirectSoundCreate8);
     REG("CoInitializeEx", w32_ret0_2s);
     REG("SHGetFolderPathA", w32_SHGetFolderPathA);
