@@ -196,6 +196,8 @@ static void fmt_sem_attr(const DxbcSigElem *e, char *out, size_t cap) {
     else           snprintf(out, cap, "sem_%s_%u", clean, e->semantic_index);
 }
 
+static _Thread_local uint32_t g_cb_emitted = 0xFFFFFFFFU;
+
 static void fmt_src(const DxbcOp *op, uint32_t dst_mask, char *out, size_t cap) {
     static const char ch[4] = {'x', 'y', 'z', 'w'};
     char base[192];
@@ -211,7 +213,11 @@ static void fmt_src(const DxbcOp *op, uint32_t dst_mask, char *out, size_t cap) 
     } else if (op->reg_type == 1) {
         snprintf(base, sizeof(base), "v%u", op->idx[0]);
     } else if (op->reg_type == 8) {
-        if (op->rel_dim[1]) {
+        if (op->idx[0] >= 14 || !(g_cb_emitted & (1U << op->idx[0]))) {
+            if (getenv("ELF64_D3D11_TRACE"))
+                fprintf(stderr, "[dxbc] dropped/undeclared cb%u reference\n", op->idx[0]);
+            snprintf(base, sizeof(base), "float4(0.0)");
+        } else if (op->rel_dim[1]) {
             snprintf(base, sizeof(base), "cb%u[(uint)(as_type<int>(r%u.%c) + %u)]",
                      op->idx[0], op->rel_reg[1], ch[op->rel_comp[1] & 3U], op->idx[1]);
         } else {
@@ -505,23 +511,35 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             out->uav_buf_slot[out->uav_buf_n++] = next_buf++;
         }
     }
-    uint32_t srv_buf_emitted = 0;
-    for (uint32_t k = 0; k < 32; k++) {
-        if (!(srv_buf_mask & (1U << k))) continue;
-        if (out->srv_buf_n < 16 && next_buf <= 30) {
-            out->srv_buf_reg[out->srv_buf_n] = (uint8_t)k;
-            out->srv_buf_slot[out->srv_buf_n++] = next_buf++;
-            srv_buf_emitted |= (1U << k);
-        } else if (getenv("ELF64_D3D11_TRACE")) {
-            fprintf(stderr, "[dxbc] buffer slots full: dropping t%u (cs=%d)\n", k, out->is_compute);
+    uint32_t srv_buf_emitted = 0, cb_emitted = 0;
+    /* Prioritize CBs over SRVs when total buffer count exceeds remaining Metal slots (e.g. VS has 15 slots: 16..30). */
+    int cb_first = (__builtin_popcount(srv_buf_mask) + __builtin_popcount(cb_mask) > 31 - next_buf);
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == (cb_first ? 0 : 1)) {
+            for (uint32_t k = 0; k < 14; k++) {
+                if (!(cb_mask & (1U << k))) continue;
+                if (next_buf <= 30) {
+                    out->cb_buf_reg[out->cb_buf_n] = (uint8_t)k;
+                    out->cb_buf_slot[out->cb_buf_n++] = next_buf++;
+                    cb_emitted |= (1U << k);
+                } else if (getenv("ELF64_D3D11_TRACE")) {
+                    fprintf(stderr, "[dxbc] buffer slots full: dropping cb%u (cs=%d px=%d)\n", k, out->is_compute, out->is_pixel);
+                }
+            }
+        } else {
+            for (uint32_t k = 0; k < 32; k++) {
+                if (!(srv_buf_mask & (1U << k))) continue;
+                if (out->srv_buf_n < 16 && next_buf <= 30) {
+                    out->srv_buf_reg[out->srv_buf_n] = (uint8_t)k;
+                    out->srv_buf_slot[out->srv_buf_n++] = next_buf++;
+                    srv_buf_emitted |= (1U << k);
+                } else if (getenv("ELF64_D3D11_TRACE")) {
+                    fprintf(stderr, "[dxbc] buffer slots full: dropping t%u (cs=%d)\n", k, out->is_compute);
+                }
+            }
         }
     }
-    for (uint32_t k = 0; k < 14; k++) {
-        if ((cb_mask & (1U << k)) && next_buf <= 30) {
-            out->cb_buf_reg[out->cb_buf_n] = (uint8_t)k;
-            out->cb_buf_slot[out->cb_buf_n++] = next_buf++;
-        }
-    }
+    g_cb_emitted = cb_emitted;
     if (uses_uav_ctr && next_buf <= 30) out->uav_ctr_slot = next_buf++;
     out->uses_cmp_samp = uses_cmp_samp;
     if (uses_cmp_samp && next_buf <= 30) out->cmp_samp_slot = next_buf++;

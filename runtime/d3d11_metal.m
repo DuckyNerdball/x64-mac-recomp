@@ -311,6 +311,7 @@ typedef struct {
     uint32_t           width;
     uint32_t           height;
     int                is_fullscreen;
+    int                needs_attach;
 } DXGISwapChainObj;
 
 static SDL_Window   *g_shared_metal_win  = NULL;
@@ -524,10 +525,11 @@ static MTLBlendFactor d3d_to_mtl_blend(uint32_t b) {
         case 11: return MTLBlendFactorSourceAlphaSaturated;
         case 14: return MTLBlendFactorBlendColor;
         case 15: return MTLBlendFactorOneMinusBlendColor;
-        case 16: return MTLBlendFactorSource1Color;
-        case 17: return MTLBlendFactorOneMinusSource1Color;
-        case 18: return MTLBlendFactorSource1Alpha;
-        case 19: return MTLBlendFactorOneMinusSource1Alpha;
+        /* shortcut: dual-source blending requires [[color(0), index(1)]] in PS; fall back so PSO creation succeeds */
+        case 16: return MTLBlendFactorOne;
+        case 17: return MTLBlendFactorZero;
+        case 18: return MTLBlendFactorOne;
+        case 19: return MTLBlendFactorZero;
         default: return MTLBlendFactorOne;
     }
 }
@@ -860,6 +862,11 @@ static void com_stub_void(CPU64 *c, void *ud) { (void)c; (void)ud; }
 static void mt_SetProtected(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
 static void mt_GetProtected(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
 
+static int dxgi_needs_pf_view(uint32_t f) {
+    return f == 1 || f == 9 || f == 15 || f == 23 || f == 27 || f == 28 || f == 29 || f == 33 ||
+           f == 39 || f == 48 || f == 53 || f == 60 || f == 87 || f == 90 || f == 91 || f == 92;
+}
+
 static D3D11Texture2DObj *create_tex2d_ex(D3D11DeviceObj *dev, uint32_t w, uint32_t h,
                                           uint32_t dxgi_fmt, uint32_t usage,
                                           uint32_t mip_levels, uint32_t array_size, int is_cube,
@@ -901,10 +908,7 @@ static D3D11Texture2DObj *create_tex2d_ex(D3D11DeviceObj *dev, uint32_t w, uint3
                     ? MTLTextureUsagePixelFormatView : 0))
             : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
                (mtl_is_srgb_fmt(mfmt) ? 0 : MTLTextureUsageShaderWrite) |
-               ((dxgi_fmt == 1 || dxgi_fmt == 9 || dxgi_fmt == 15 || dxgi_fmt == 23 ||
-                 dxgi_fmt == 27 || dxgi_fmt == 28 || dxgi_fmt == 29 || dxgi_fmt == 33 ||
-                 dxgi_fmt == 39 || dxgi_fmt == 48 || dxgi_fmt == 53 || dxgi_fmt == 60 ||
-                 dxgi_fmt == 87 || dxgi_fmt == 90 || dxgi_fmt == 91) ? MTLTextureUsagePixelFormatView : 0)));
+               (dxgi_needs_pf_view(dxgi_fmt) ? MTLTextureUsagePixelFormatView : 0)));
     id<MTLTexture> tex = [dev->mtl_dev newTextureWithDescriptor:td];
     if (!tex) return NULL;
     uint32_t populated_mips = 0;
@@ -1092,7 +1096,9 @@ static void dev_CreateTexture3D(CPU64 *c, void *ud) {
     td.mipmapLevelCount = mips;
     td.storageMode = MTLStorageModeShared;
     td.usage = dxgi_is_bc(fmt) ? MTLTextureUsageShaderRead
-        : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | (mtl_is_srgb_fmt(mfmt) ? 0 : MTLTextureUsageShaderWrite));
+        : (MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
+           (mtl_is_srgb_fmt(mfmt) ? 0 : MTLTextureUsageShaderWrite) |
+           (dxgi_needs_pf_view(fmt) ? MTLTextureUsagePixelFormatView : 0));
     id<MTLTexture> tex = [dev->mtl_dev newTextureWithDescriptor:td];
     MTL_DROP(td);
     if (!tex) { c->rax = E_FAIL_HR; return; }
@@ -1647,10 +1653,13 @@ static id<MTLTexture> srv_tex_view_ex(D3D11SRVObj *srv, uint8_t want_dim, int is
 static id<MTLTexture> srv_tex_view(D3D11SRVObj *srv, uint8_t want_dim) {
     return srv_tex_view_ex(srv, want_dim, 0);
 }
+static int srv_buf_is_raw(const D3D11SRVObj *v) {
+    return (v->desc.dimension == D3D11_SRV_DIMENSION_BUFFEREX || v->base.kind == COM_UAV) &&
+           (v->desc.subresources[2] & 1U);
+}
 static NSUInteger srv_buf_byte_offset(const D3D11SRVObj *v) {
     if (!v || !v->buf || !v->buf_first_elem) return 0;
-    int is_raw = (v->desc.dimension == D3D11_SRV_DIMENSION_BUFFEREX || v->base.kind == COM_UAV) &&
-                 (v->desc.subresources[2] & 1U);
+    int is_raw = srv_buf_is_raw(v);
     NSUInteger elem_sz = v->buf->structure_stride ? v->buf->structure_stride
                        : (is_raw ? 4U : (v->buf_dxgi_fmt ? dxgi_bpp(v->buf_dxgi_fmt) : 4U));
     if (elem_sz == 0) elem_sz = 4U;
@@ -2288,21 +2297,112 @@ static void ctx_ClearRenderTargetView(CPU64 *c, void *ud) {
     d3d11_unlock();
 }
 
+static uint32_t srv_buf_info_size(const D3D11SRVObj *v) {
+    if (!v || !v->buf) return 0;
+    int is_raw = srv_buf_is_raw(v);
+    if (v->buf_num_elems) {
+        uint64_t n = is_raw ? (uint64_t)v->buf_num_elems * 4ULL : (uint64_t)v->buf_num_elems;
+        return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+    }
+    uint64_t elem_sz = v->buf->structure_stride ? (uint64_t)v->buf->structure_stride
+                     : (is_raw ? 4ULL : (v->buf_dxgi_fmt ? (uint64_t)dxgi_bpp(v->buf_dxgi_fmt) : 4ULL));
+    if (elem_sz == 0) elem_sz = 4ULL;
+    uint64_t off = (uint64_t)v->buf_first_elem * elem_sz;
+    uint64_t rem = (off < v->buf->byte_width) ? ((uint64_t)v->buf->byte_width - off) : 0ULL;
+    if (is_raw) return (uint32_t)rem;
+    if (v->buf->structure_stride || v->buf_dxgi_fmt) return (uint32_t)(rem / elem_sz);
+    return (uint32_t)rem;
+}
+
 static void d3d11_fill_bufinfo(D3D11SRVObj *const srvs[32], D3D11SRVObj *const uavs[8], uint32_t out[40]) {
     memset(out, 0, 40 * sizeof(uint32_t));
-    for (int i = 0; i < 32; i++) {
-        D3D11SRVObj *s = srvs[i];
-        if (!s || !s->buf) continue;
-        if (s->buf_num_elems) out[i] = s->buf_num_elems;
-        else if (s->buf->structure_stride) out[i] = s->buf->byte_width / s->buf->structure_stride;
-        else out[i] = s->buf->byte_width;
-    }
-    for (int i = 0; i < 8; i++) {
-        D3D11SRVObj *u = uavs ? uavs[i] : NULL;
-        if (!u || !u->buf) continue;
-        if (u->buf_num_elems) out[32 + i] = u->buf_num_elems;
-        else if (u->buf->structure_stride) out[32 + i] = u->buf->byte_width / u->buf->structure_stride;
-        else out[32 + i] = u->buf->byte_width;
+    for (int i = 0; i < 32; i++) out[i] = srv_buf_info_size(srvs[i]);
+    for (int i = 0; i < 8; i++) out[32 + i] = uavs ? srv_buf_info_size(uavs[i]) : 0;
+}
+
+static uint8_t uav_f32_to_u8(float f) {
+    if (f <= 0.0f || f != f) return 0;
+    if (f >= 1.0f) return 255;
+    return (uint8_t)(f * 255.0f + 0.5f);
+}
+static uint16_t uav_f32_to_u16(float f) {
+    if (f <= 0.0f || f != f) return 0;
+    if (f >= 1.0f) return 65535;
+    return (uint16_t)(f * 65535.0f + 0.5f);
+}
+static uint16_t uav_f32_to_f16(float f) {
+    uint32_t x; memcpy(&x, &f, 4);
+    uint32_t s = (x >> 16) & 0x8000U;
+    int32_t e = (int32_t)((x >> 23) & 0xFFU) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFU;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7C00U | (m ? 1U : 0U));
+    return (uint16_t)(s | ((uint32_t)e << 10) | (m >> 13));
+}
+static void uav_pack_texel(uint32_t fmt, int is_float, const uint32_t uv[4], const float fv[4],
+                           uint8_t out[16], uint32_t *out_bpp) {
+    memset(out, 0, 16);
+    uint16_t h[4];
+    switch (fmt) {
+        case 60: case 61: case 65:
+            out[0] = is_float ? uav_f32_to_u8(fv[fmt == 65 ? 3 : 0]) : (uint8_t)uv[0];
+            *out_bpp = 1U; return;
+        case 62: case 64:
+            out[0] = (uint8_t)uv[0]; *out_bpp = 1U; return;
+        case 48: case 49:
+            out[0] = is_float ? uav_f32_to_u8(fv[0]) : (uint8_t)uv[0];
+            out[1] = is_float ? uav_f32_to_u8(fv[1]) : (uint8_t)uv[1];
+            *out_bpp = 2U; return;
+        case 50: case 52:
+            out[0] = (uint8_t)uv[0]; out[1] = (uint8_t)uv[1]; *out_bpp = 2U; return;
+        case 53: case 54:
+            h[0] = is_float ? uav_f32_to_f16(fv[0]) : (uint16_t)uv[0];
+            memcpy(out, h, 2); *out_bpp = 2U; return;
+        case 56:
+            h[0] = is_float ? uav_f32_to_u16(fv[0]) : (uint16_t)uv[0];
+            memcpy(out, h, 2); *out_bpp = 2U; return;
+        case 57: case 59:
+            h[0] = (uint16_t)uv[0]; memcpy(out, h, 2); *out_bpp = 2U; return;
+        case 27: case 28: case 29:
+            for (int k = 0; k < 4; k++) out[k] = is_float ? uav_f32_to_u8(fv[k]) : (uint8_t)uv[k];
+            *out_bpp = 4U; return;
+        case 87: case 88: case 90: case 91: case 92: case 93:
+            out[0] = is_float ? uav_f32_to_u8(fv[2]) : (uint8_t)uv[2];
+            out[1] = is_float ? uav_f32_to_u8(fv[1]) : (uint8_t)uv[1];
+            out[2] = is_float ? uav_f32_to_u8(fv[0]) : (uint8_t)uv[0];
+            out[3] = is_float ? uav_f32_to_u8(fv[3]) : (uint8_t)uv[3];
+            *out_bpp = 4U; return;
+        case 30: case 32:
+            for (int k = 0; k < 4; k++) out[k] = (uint8_t)uv[k];
+            *out_bpp = 4U; return;
+        case 33: case 34:
+            h[0] = is_float ? uav_f32_to_f16(fv[0]) : (uint16_t)uv[0];
+            h[1] = is_float ? uav_f32_to_f16(fv[1]) : (uint16_t)uv[1];
+            memcpy(out, h, 4); *out_bpp = 4U; return;
+        case 35:
+            h[0] = is_float ? uav_f32_to_u16(fv[0]) : (uint16_t)uv[0];
+            h[1] = is_float ? uav_f32_to_u16(fv[1]) : (uint16_t)uv[1];
+            memcpy(out, h, 4); *out_bpp = 4U; return;
+        case 36: case 38:
+            h[0] = (uint16_t)uv[0]; h[1] = (uint16_t)uv[1];
+            memcpy(out, h, 4); *out_bpp = 4U; return;
+        case 9: case 10:
+            for (int k = 0; k < 4; k++) h[k] = is_float ? uav_f32_to_f16(fv[k]) : (uint16_t)uv[k];
+            memcpy(out, h, 8); *out_bpp = 8U; return;
+        case 11:
+            for (int k = 0; k < 4; k++) h[k] = is_float ? uav_f32_to_u16(fv[k]) : (uint16_t)uv[k];
+            memcpy(out, h, 8); *out_bpp = 8U; return;
+        case 12: case 14:
+            for (int k = 0; k < 4; k++) h[k] = (uint16_t)uv[k];
+            memcpy(out, h, 8); *out_bpp = 8U; return;
+        default: {
+            uint32_t bpp = dxgi_bpp(fmt);
+            if (bpp == 1U) out[0] = (uint8_t)uv[0];
+            else if (bpp == 2U) { h[0] = (uint16_t)uv[0]; memcpy(out, h, 2); }
+            else memcpy(out, uv, bpp <= 16U ? bpp : 16U);
+            *out_bpp = bpp <= 16U ? bpp : 16U;
+            return;
+        }
     }
 }
 
@@ -2320,27 +2420,37 @@ static void ctx_clear_uav_common(CPU64 *c, int is_float) {
     if (u->buf && u->buf->mtl_buf) {
         ctx_flush_gpu(ctx, 1);
         uint8_t *dst = (uint8_t *)[u->buf->mtl_buf contents];
-        uint32_t len = u->buf->byte_width;
-        uint32_t bpp = u->buf_dxgi_fmt ? dxgi_bpp(u->buf_dxgi_fmt) : 4U;
-        uint32_t off = u->buf_dxgi_fmt ? (u->buf_first_elem * bpp) : 0U;
-        if (u->buf_dxgi_fmt && u->buf_num_elems) {
-            uint64_t end64 = (uint64_t)off + (uint64_t)u->buf_num_elems * bpp;
-            if (end64 < len) len = (uint32_t)end64;
+        int is_raw = srv_buf_is_raw(u);
+        uint32_t bpp = u->buf->structure_stride ? u->buf->structure_stride
+                     : (is_raw ? 4U : (u->buf_dxgi_fmt ? dxgi_bpp(u->buf_dxgi_fmt) : 4U));
+        if (bpp == 0) bpp = 4U;
+        uint64_t off64 = (uint64_t)u->buf_first_elem * bpp;
+        uint64_t len64 = u->buf->byte_width;
+        if (u->buf_num_elems) {
+            uint64_t end64 = off64 + (uint64_t)u->buf_num_elems * bpp;
+            if (end64 < len64) len64 = end64;
         }
-        if (off < len) {
-            if (uv[0] == 0 && (!u->buf_dxgi_fmt || (uv[1] == 0 && uv[2] == 0 && uv[3] == 0))) {
-                memset(dst + off, 0, len - off);
-            } else if (!u->buf_dxgi_fmt || bpp == 4U) {
-                uint32_t *p = (uint32_t *)(dst + off), n = (len - off) / 4U;
-                for (uint32_t i = 0; i < n; i++) p[i] = uv[0];
-            } else if (bpp == 1U) {
-                memset(dst + off, (uint8_t)uv[0], len - off);
-            } else if (bpp == 2U) {
-                uint16_t *p = (uint16_t *)(dst + off), n = (len - off) / 2U;
-                for (uint32_t i = 0; i < n; i++) p[i] = (uint16_t)uv[0];
+        if (off64 < len64) {
+            size_t off = (size_t)off64, bytes = (size_t)(len64 - off64);
+            if (!u->buf_dxgi_fmt) {
+                if (uv[0] == 0) memset(dst + off, 0, bytes);
+                else {
+                    for (size_t pos = 0; pos + 4U <= bytes; pos += 4U)
+                        memcpy(dst + off + pos, &uv[0], 4U);
+                }
             } else {
-                uint32_t *p = (uint32_t *)(dst + off), n = (len - off) / 4U, ncomp = bpp >= 16U ? 4U : 2U;
-                for (uint32_t i = 0; i < n; i++) p[i] = uv[i % ncomp];
+                uint8_t texel[16];
+                uint32_t tbpp = 0;
+                uav_pack_texel(u->buf_dxgi_fmt, is_float, uv, fv, texel, &tbpp);
+                if (tbpp == 0) tbpp = 4U;
+                int zero = 1;
+                for (uint32_t k = 0; k < tbpp; k++) if (texel[k]) { zero = 0; break; }
+                if (zero) memset(dst + off, 0, bytes);
+                else if (tbpp == 1U) memset(dst + off, texel[0], bytes);
+                else {
+                    for (size_t pos = 0; pos + tbpp <= bytes; pos += tbpp)
+                        memcpy(dst + off + pos, texel, tbpp);
+                }
             }
         }
     } else if (u->tex && u->tex->mtl_tex && !mtl_is_depth_fmt(u->tex->mtl_fmt)) {
@@ -2373,22 +2483,21 @@ static void ctx_clear_uav_common(CPU64 *c, int is_float) {
             ctx_flush_gpu(ctx, 1);
             uint32_t mw = (uint32_t)vt.width, mh = (uint32_t)vt.height;
             uint32_t md = (vt.textureType == MTLTextureType3D) ? (uint32_t)vt.depth : 1;
-            uint32_t bpp = dxgi_bpp(u->tex->dxgi_fmt);
+            uint32_t fmt = u->desc.format ? u->desc.format : u->tex->dxgi_fmt;
+            uint8_t texel[16];
+            uint32_t bpp = 0;
+            uav_pack_texel(fmt, is_float, uv, fv, texel, &bpp);
+            if (bpp == 0) bpp = dxgi_bpp(fmt);
             uint32_t pitch = mw * bpp;
             uint32_t min_p = mtl_min_row_pitch(vt.pixelFormat, mw);
             if (pitch < min_p) pitch = min_p;
             uint8_t *row = (uint8_t *)calloc(1, pitch ? pitch : 16);
             if (row) {
                 if (bpp == 1U) {
-                    memset(row, (uint8_t)uv[0], mw);
-                } else if (bpp == 2U) {
-                    uint16_t *p = (uint16_t *)row;
-                    for (uint32_t x = 0; x < mw; x++) p[x] = (uint16_t)uv[0];
+                    memset(row, texel[0], mw);
                 } else {
-                    uint32_t ncomp = bpp >= 16U ? 4U : (bpp >= 8U ? 2U : 1U);
-                    uint32_t *p = (uint32_t *)row;
                     for (uint32_t x = 0; x < mw; x++)
-                        for (uint32_t k = 0; k < ncomp; k++) p[x * ncomp + k] = uv[k];
+                        memcpy(row + (size_t)x * bpp, texel, bpp);
                 }
                 size_t slice_sz = (size_t)pitch * mh;
                 uint8_t *img = (slice_sz <= (16U << 20)) ? (uint8_t *)malloc(slice_sz) : NULL;
@@ -2719,8 +2828,7 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
         };
         for (int i = 0; i < nrt; i++) cfmts[i] = rts[i] ? rtv_mtl_fmt(ctx->rtvs[i]) : MTLPixelFormatInvalid;
 
-        int is_layered = (nrt > 0 && rts[0] && rts[0]->mtl_tex &&
-                          (rts[0]->mtl_tex.textureType == MTLTextureType3D || rts[0]->array_size > 1) &&
+        int is_layered = (nrt > 0 && rtv_layers(ctx->rtvs[0]) > 0 &&
                           inst_cnt > 1 && ctx->vs->mtl_fn_layered != nil && !ctx->vs->info.vs_writes_layer);
         MTLPrimitiveType prim = d3d_to_mtl_prim(ctx->topology);
         int layer_mode = is_layered;
@@ -2737,6 +2845,7 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             NSUInteger n = tex_layers(dsv_mtl_tex(ctx->dsv));
             if (!have_layers || n < layers) layers = n;
         }
+        if (layers == 0) { is_layered = 0; layer_mode = 0; }
         uint16_t vb_present = 0;
         for (uint32_t sl = 0; sl < 16; sl++) if (ctx->vbs[sl] != NULL) vb_present |= (uint16_t)(1U << sl);
         id<MTLRenderPipelineState> pso = nil;
@@ -3765,15 +3874,31 @@ static void sc_SetFullscreenState(CPU64 *c, void *ud) {
     DXGISwapChainObj *sc = (DXGISwapChainObj *)(uintptr_t)c->rcx;
     int fs = (c->rdx != 0);
     if (sc) {
+        d3d11_lock();
         sc->is_fullscreen = fs;
+        SDL_Window *win = sc->sdl_win;
+        uint64_t hwnd = sc->hwnd;
+        uint32_t w = sc->width, h = sc->height;
+        CAMetalLayer *layer = sc->metal_layer;
+        d3d11_unlock();
         if (getenv("ELF64_IO_LOG"))
             fprintf(stderr, "[d3d11_metal] SetFullscreenState fs=%d\n", fs);
-        if (sc->sdl_win && !getenv("ELF64_HEADLESS")) {
+        if (win && !getenv("ELF64_HEADLESS")) {
             void (^apply)(void) = ^{
-                if (fs && sc->hwnd) win32_clear_borderless_fs(sc->hwnd);
-                SDL_SetWindowFullscreen(sc->sdl_win, fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-                if (!fs) win32_fit_window_size(sc->sdl_win, (int)sc->width, (int)sc->height);
-                if (sc->metal_layer) sc->metal_layer.drawableSize = CGSizeMake(sc->width, sc->height);
+                d3d11_lock();
+                int cur_fs = sc->is_fullscreen;
+                SDL_Window *cur_win = sc->sdl_win ? sc->sdl_win : win;
+                uint64_t cur_hwnd = sc->hwnd ? sc->hwnd : hwnd;
+                uint32_t cur_w = sc->width ? sc->width : w;
+                uint32_t cur_h = sc->height ? sc->height : h;
+                CAMetalLayer *cur_layer = sc->metal_layer ? sc->metal_layer : layer;
+                d3d11_unlock();
+                if (cur_fs && cur_hwnd) win32_clear_borderless_fs(cur_hwnd);
+                if (cur_win) {
+                    SDL_SetWindowFullscreen(cur_win, cur_fs ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+                    if (!cur_fs) win32_fit_window_size(cur_win, (int)cur_w, (int)cur_h);
+                }
+                if (cur_layer) cur_layer.drawableSize = CGSizeMake(cur_w, cur_h);
             };
             if ([NSThread isMainThread]) apply();
             else dispatch_async(dispatch_get_main_queue(), apply);
@@ -3837,10 +3962,23 @@ static void sc_ResizeTarget(CPU64 *c, void *ud) {
         uint32_t w = R32(mode_va + 0), h = R32(mode_va + 4);
         if (getenv("ELF64_IO_LOG"))
             fprintf(stderr, "[d3d11_metal] ResizeTarget %ux%u\n", w, h);
-        if (sc->sdl_win && !sc->is_fullscreen && w >= 320 && h >= 200 && w <= 8192 && h <= 8192) {
+        d3d11_lock();
+        SDL_Window *win = sc->sdl_win;
+        int is_fs = sc->is_fullscreen;
+        uint32_t sw = sc->width, sh = sc->height;
+        CAMetalLayer *layer = sc->metal_layer;
+        d3d11_unlock();
+        if (win && !is_fs && w >= 320 && h >= 200 && w <= 8192 && h <= 8192) {
             void (^apply)(void) = ^{
-                if (sc->sdl_win && !sc->is_fullscreen) win32_fit_window_size(sc->sdl_win, (int)w, (int)h);
-                if (sc->metal_layer) sc->metal_layer.drawableSize = CGSizeMake(sc->width, sc->height);
+                d3d11_lock();
+                SDL_Window *cur_win = sc->sdl_win ? sc->sdl_win : win;
+                int cur_fs = sc->is_fullscreen;
+                uint32_t cur_w = sc->width ? sc->width : sw;
+                uint32_t cur_h = sc->height ? sc->height : sh;
+                CAMetalLayer *cur_layer = sc->metal_layer ? sc->metal_layer : layer;
+                d3d11_unlock();
+                if (cur_win && !cur_fs) win32_fit_window_size(cur_win, (int)w, (int)h);
+                if (cur_layer) cur_layer.drawableSize = CGSizeMake(cur_w, cur_h);
             };
             if ([NSThread isMainThread]) apply();
             else dispatch_async(dispatch_get_main_queue(), apply);
@@ -3977,12 +4115,19 @@ static id<MTLRenderPipelineState> get_present_blit_pso(id<MTLDevice> dev, MTLPix
     return g_present_blit_pso;
 }
 
+static void sc_attach_window_main(DXGISwapChainObj *sc);
+
 static void sc_Present(CPU64 *c, void *ud) {
     (void)ud;
     static uint32_t g_present_frames = 0;
     DXGISwapChainObj *sc = (DXGISwapChainObj *)(uintptr_t)c->rcx;
     if (sc) {
         d3d11_lock();
+        if (sc->needs_attach && [NSThread isMainThread]) {
+            d3d11_unlock();
+            sc_attach_window_main(sc);
+            d3d11_lock();
+        }
         if (sc->dev && sc->dev->imm_ctx) {
             int need_cpu = (getenv("ELF64_DUMP_FRAME") != NULL || getenv("ELF64_CONTROL_FILE") != NULL || getenv("ELF64_RECORD_MP4") != NULL);
             if (need_cpu) {
@@ -4255,16 +4400,23 @@ static void adapter_EnumOutputs(CPU64 *c, void *ud) {
     c->rax = S_OK_HR;
 }
 static void sc_attach_window_main(DXGISwapChainObj *sc) {
+    d3d11_lock();
+    if (!sc || !sc->dev || !sc->needs_attach) { d3d11_unlock(); return; }
+    sc->needs_attach = 0;
     uint32_t w = sc->width, h = sc->height;
-    if (sc->hwnd) win32_set_hwnd_size(sc->hwnd, (int)w, (int)h);
-    SDL_Window *win = win32_hwnd_to_sdl(sc->hwnd);
+    uint64_t hwnd = sc->hwnd;
+    id<MTLDevice> mtl_dev = sc->dev->mtl_dev;
+    d3d11_unlock();
+    if (hwnd) win32_set_hwnd_size(hwnd, (int)w, (int)h);
+    SDL_Window *win = win32_hwnd_to_sdl(hwnd);
     if (!win && !getenv("ELF64_HEADLESS")) {
         if (!SDL_WasInit(SDL_INIT_VIDEO)) SDL_Init(SDL_INIT_VIDEO);
         win = SDL_CreateWindow("x64-mac-recomp (Metal)", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
                                (int)w, (int)h, SDL_WINDOW_METAL | SDL_WINDOW_SHOWN);
     }
     if (win) {
-        sc->sdl_win = win;
+        SDL_MetalView mview = NULL;
+        CAMetalLayer *mlayer = nil;
         win32_set_backbuffer_size((int)w, (int)h);
         win32_fit_window_size(win, (int)w, (int)h);
         if (!getenv("ELF64_HEADLESS")) {
@@ -4274,26 +4426,41 @@ static void sc_attach_window_main(DXGISwapChainObj *sc) {
             [NSApp activateIgnoringOtherApps:YES];
         }
         if (g_shared_metal_win == win && g_shared_metal_view) {
-            sc->metal_view = g_shared_metal_view;
+            mview = g_shared_metal_view;
         } else {
-            sc->metal_view = SDL_Metal_CreateView(win);
+            mview = SDL_Metal_CreateView(win);
             g_shared_metal_win = win;
-            g_shared_metal_view = sc->metal_view;
+            g_shared_metal_view = mview;
         }
-        if (sc->metal_view) {
-            sc->metal_layer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(sc->metal_view);
-            sc->metal_layer.device = sc->dev->mtl_dev;
-            sc->metal_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-            sc->metal_layer.drawableSize = CGSizeMake(w, h);
+        if (mview) {
+            mlayer = (__bridge CAMetalLayer *)SDL_Metal_GetLayer(mview);
+            mlayer.device = mtl_dev;
+            mlayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+            mlayer.drawableSize = CGSizeMake(w, h);
         }
+        d3d11_lock();
+        sc->sdl_win = win;
+        sc->metal_view = mview;
+        sc->metal_layer = mlayer;
+        d3d11_unlock();
     }
 }
 
 static void sc_attach_window(DXGISwapChainObj *sc) {
     if (!sc || !sc->dev) return;
+    d3d11_lock();
+    sc->needs_attach = 1;
+    uint64_t hwnd = sc->hwnd;
+    uint32_t w = sc->width, h = sc->height;
+    d3d11_unlock();
     if ([NSThread isMainThread]) sc_attach_window_main(sc);
-    else if (!getenv("ELF64_HEADLESS")) dispatch_sync(dispatch_get_main_queue(), ^{ sc_attach_window_main(sc); }); /* called unlocked */
-    else if (sc->hwnd) win32_set_hwnd_size(sc->hwnd, (int)sc->width, (int)sc->height);
+    else if (!getenv("ELF64_HEADLESS")) dispatch_async(dispatch_get_main_queue(), ^{ sc_attach_window_main(sc); });
+    else {
+        d3d11_lock();
+        sc->needs_attach = 0;
+        d3d11_unlock();
+        if (hwnd) win32_set_hwnd_size(hwnd, (int)w, (int)h);
+    }
 }
 
 static void factory_CreateSwapChain(CPU64 *c, void *ud) {

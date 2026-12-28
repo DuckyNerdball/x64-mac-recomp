@@ -81,9 +81,10 @@ typedef struct {
     uint32_t          buffer_frames;
     uint8_t          *scratch;
     size_t            scratch_cap;
-    int               started;
-    uint64_t          event_handle;
+    atomic_int        started;
+    _Atomic uint64_t  event_handle;
     uint64_t          frames_written;
+    pthread_mutex_t   ev_mu;
     atomic_int        ev_thread_running;
     pthread_t         ev_thread;
 } WasapiClient;
@@ -236,7 +237,7 @@ static uint32_t wasapi_render_queue(WasapiClient *wc, uint32_t added) {
     if (wc->dev) return SDL_GetQueuedAudioSize(wc->dev) / wc->frame_bytes;
     pthread_mutex_lock(&g_play_clock_mu);
     uint64_t now = audio_now_ns();
-    if (!wc->started || !wc->play_start_ns) wc->play_start_ns = now;
+    if (!atomic_load(&wc->started) || !wc->play_start_ns) wc->play_start_ns = now;
     uint64_t due = (now - wc->play_start_ns) / 1000ULL * wc->sample_rate / 1000000ULL;
     if (due >= wc->play_written) { /* nothing left to play: the clock restarts with the next buffer */
         wc->play_start_ns = now;
@@ -264,7 +265,7 @@ static void audio_dump(const WasapiClient *wc, size_t bytes) {
 /* Bytes of captured audio waiting to be read. */
 static uint32_t wasapi_cap_pending(WasapiClient *wc) {
     if (wc->mic.pcm) {
-        if (!wc->started) return 0;
+        if (!atomic_load(&wc->started)) return 0;
         uint64_t due = (audio_now_ns() - wc->mic_start_ns) / 1000ULL * wc->sample_rate / 1000000ULL;
         uint64_t n = due > wc->frames_written ? due - wc->frames_written : 0;
         return (uint32_t)(n > wc->sample_rate ? wc->sample_rate : n) * wc->frame_bytes;
@@ -355,13 +356,14 @@ static void wasapi_signal_event(uint64_t hev) {
 }
 static void *wasapi_event_pump(void *arg) {
     WasapiClient *wc = (WasapiClient *)arg;
-    while (wc->ev_thread_running) {
-        if (wc->started && wc->event_handle) {
+    while (atomic_load(&wc->ev_thread_running)) {
+        uint64_t ev = atomic_load(&wc->event_handle);
+        if (atomic_load(&wc->started) && ev) {
             if (wc->is_capture) {
                 if (wc->frame_bytes && wasapi_cap_pending(wc) > 0)
-                    wasapi_signal_event(wc->event_handle);
+                    wasapi_signal_event(ev);
             } else if (wasapi_render_pending(wc) < wc->buffer_frames) {
-                wasapi_signal_event(wc->event_handle);
+                wasapi_signal_event(ev);
             }
         }
         usleep(10000); /* 10 ms period */
@@ -369,7 +371,9 @@ static void *wasapi_event_pump(void *arg) {
     return NULL;
 }
 static void wasapi_stop_pump(WasapiClient *wc) {
+    pthread_mutex_lock(&wc->ev_mu);
     if (atomic_exchange(&wc->ev_thread_running, 0)) pthread_join(wc->ev_thread, NULL);
+    pthread_mutex_unlock(&wc->ev_mu);
 }
 static void wasapi_log(const WasapiClient *wc, const char *what) {
     static int on = -1;
@@ -377,7 +381,7 @@ static void wasapi_log(const WasapiClient *wc, const char *what) {
     if (on && wc)
         fprintf(stderr, "[audio] %s %s %p: %u Hz x%u %u-bit dev=%u file=%d frames=%llu event=%d\n", wc->is_capture ? "capture" : "render",
                 what, (const void *)wc, wc->sample_rate, wc->channels, wc->bits, (unsigned)wc->dev, wc->mic.pcm != NULL,
-                (unsigned long long)wc->frames_written, wc->event_handle != 0);
+                (unsigned long long)wc->frames_written, atomic_load(&wc->event_handle) != 0);
 }
 static void wasapi_GetStreamLatency(CPU64 *c, void *ud) {
     (void)ud;
@@ -385,17 +389,22 @@ static void wasapi_GetStreamLatency(CPU64 *c, void *ud) {
     c->rax = 0;
 }
 static void wasapi_start_pump(WasapiClient *wc) {
-    if (!wc->event_handle || !wc->started) return;
-    wasapi_signal_event(wc->event_handle);
-    if (!atomic_exchange(&wc->ev_thread_running, 1) &&
-        pthread_create(&wc->ev_thread, NULL, wasapi_event_pump, wc) != 0)
-        atomic_store(&wc->ev_thread_running, 0);
+    uint64_t ev = atomic_load(&wc->event_handle);
+    if (!ev || !atomic_load(&wc->started)) return;
+    wasapi_signal_event(ev);
+    pthread_mutex_lock(&wc->ev_mu);
+    if (atomic_load(&wc->event_handle) && atomic_load(&wc->started) && !atomic_load(&wc->ev_thread_running)) {
+        atomic_store(&wc->ev_thread_running, 1);
+        if (pthread_create(&wc->ev_thread, NULL, wasapi_event_pump, wc) != 0)
+            atomic_store(&wc->ev_thread_running, 0);
+    }
+    pthread_mutex_unlock(&wc->ev_mu);
 }
 static void wasapi_SetEventHandle(CPU64 *c, void *ud) {
     (void)ud;
     WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
     if (wc) {
-        wc->event_handle = c->rdx;
+        atomic_store(&wc->event_handle, c->rdx);
         wasapi_start_pump(wc);
     }
     c->rax = 0;
@@ -404,7 +413,7 @@ static void wasapi_Start(CPU64 *c, void *ud) {
     (void)ud;
     WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
     if (wc) {
-        wc->started = 1;
+        atomic_store(&wc->started, 1);
         if (wc->mic.pcm) wc->mic_start_ns = audio_now_ns() - wc->frames_written * 1000000000ULL / wc->sample_rate;
         if (wc->dev) SDL_PauseAudioDevice(wc->dev, 0);
         wasapi_start_pump(wc);
@@ -416,7 +425,7 @@ static void wasapi_Stop(CPU64 *c, void *ud) {
     (void)ud;
     WasapiClient *wc = (WasapiClient *)(uintptr_t)c->rcx;
     if (wc) {
-        wc->started = 0;
+        atomic_store(&wc->started, 0);
         wasapi_stop_pump(wc);
         if (wc->dev) SDL_PauseAudioDevice(wc->dev, 1);
     }
@@ -426,8 +435,9 @@ static void wasapi_Stop(CPU64 *c, void *ud) {
 static void wasapi_client_unref(WasapiClient *wc) {
     if (atomic_fetch_sub(&wc->refs, 1) != 1) return;
     wasapi_log(wc, "Destroy");
-    wc->started = 0;
+    atomic_store(&wc->started, 0);
     wasapi_stop_pump(wc);
+    pthread_mutex_destroy(&wc->ev_mu);
     if (wc->dev) SDL_CloseAudioDevice(wc->dev);
     free(wc->mic.pcm);
     free(wc->scratch);
@@ -464,8 +474,9 @@ static void wasapi_Release(CPU64 *c, void *ud) {
     int prev = atomic_fetch_sub(&wc->refs, 1);
     if (prev == 1) {
         wasapi_log(wc, "Destroy");
-        wc->started = 0;
+        atomic_store(&wc->started, 0);
         wasapi_stop_pump(wc);
+        pthread_mutex_destroy(&wc->ev_mu);
         if (wc->dev) SDL_CloseAudioDevice(wc->dev);
         free(wc->mic.pcm);
         free(wc->scratch);
@@ -724,7 +735,7 @@ static uint64_t wave_next_done(WaveDev *w) {
     WasapiClient *io = &w->io;
     uint64_t done = 0;
     pthread_mutex_lock(&w->mu);
-    if (io->is_capture && io->started) {
+    if (io->is_capture && atomic_load(&io->started)) {
         uint32_t avail = wasapi_cap_pending(io) / io->frame_bytes * io->frame_bytes;
         if (w->n) {
             uint64_t hdr = w->q[0].hdr;
@@ -767,6 +778,7 @@ static void wave_free(WaveDev *w) {
     w->magic = 0;
     if (w->io.dev) SDL_CloseAudioDevice(w->io.dev);
     free(w->io.scratch); free(w->io.mic.pcm); free(w->q);
+    pthread_mutex_destroy(&w->io.ev_mu);
     pthread_mutex_destroy(&w->mu);
     free(w);
 }
@@ -784,12 +796,16 @@ static void w_waveOpen(CPU64 *c, void *ud) {
     if (!w) { c->rax = 7; return; }                            /* MMSYSERR_NOMEM */
     w->magic = WAVE_MAGIC;
     w->io.is_capture = ud != NULL;
+    pthread_mutex_init(&w->io.ev_mu, NULL);
+    atomic_init(&w->io.started, 0);
+    atomic_init(&w->io.event_handle, 0);
+    atomic_init(&w->io.ev_thread_running, 0);
     pthread_mutex_init(&w->mu, NULL);
     stream_open(&w->io, fmt);
     wasapi_log(&w->io, "waveOpen");
     if (ud && !w->io.dev && !w->io.mic.pcm && !getenv("ELF64_HEADLESS")) { wave_free(w); c->rax = 3; return; } /* MMSYSERR_NOTENABLED */
     w->cb_type = flags & 0x70000U; w->cb = w->cb_type ? c->r9 : 0; w->inst = win64_arg_i(c, 4);
-    if (!ud) { w->io.started = 1; if (w->io.dev) SDL_PauseAudioDevice(w->io.dev, 0); }
+    if (!ud) { atomic_store(&w->io.started, 1); if (w->io.dev) SDL_PauseAudioDevice(w->io.dev, 0); }
     atomic_init(&w->running, 1);
     W64(out, (uint64_t)(uintptr_t)w);
     if (pthread_create(&w->thread, NULL, wave_worker, w)) { W64(out, 0); wave_free(w); c->rax = 7; return; }
@@ -847,9 +863,9 @@ static void w_waveStart(CPU64 *c, void *ud) {
     WaveDev *w = wave_of(c->rcx);
     if (!w) { c->rax = 5; return; }
     pthread_mutex_lock(&w->mu);
-    if (!w->io.started) {
+    if (!atomic_load(&w->io.started)) {
         if (w->io.mic.pcm) w->io.mic_start_ns = audio_now_ns() - w->io.frames_written * 1000000000ULL / w->io.sample_rate;
-        w->io.started = 1;
+        atomic_store(&w->io.started, 1);
         if (w->io.dev) SDL_PauseAudioDevice(w->io.dev, 0);
     }
     pthread_mutex_unlock(&w->mu);
@@ -861,7 +877,7 @@ static void w_wavePause(CPU64 *c, void *ud) {
     WaveDev *w = wave_of(c->rcx);
     if (!w) { c->rax = 5; return; }
     pthread_mutex_lock(&w->mu);
-    w->io.started = 0;
+    atomic_store(&w->io.started, 0);
     if (w->io.dev) SDL_PauseAudioDevice(w->io.dev, 1);
     pthread_mutex_unlock(&w->mu);
     c->rax = 0;
@@ -889,7 +905,7 @@ static void w_waveReset(CPU64 *c, void *ud) {
     if (w->io.dev) SDL_ClearQueuedAudio(w->io.dev);
     w->io.play_start_ns = w->io.play_written = w->written = 0;
     for (size_t i = 0; i < w->n; i++) w->q[i].end = 0;
-    if (w->io.is_capture) { w->io.started = 0; if (w->io.dev) SDL_PauseAudioDevice(w->io.dev, 1); }
+    if (w->io.is_capture) { atomic_store(&w->io.started, 0); if (w->io.dev) SDL_PauseAudioDevice(w->io.dev, 1); }
     pthread_mutex_unlock(&w->mu);
     wave_flush(c, w, true);
     c->rax = 0;
@@ -977,6 +993,10 @@ static void mmd_Activate(CPU64 *c, void *ud) {
         WasapiClient *wc = (WasapiClient *)calloc(1, sizeof(WasapiClient));
         wc->lpVtbl = g_vt_wasapi_client;
         atomic_init(&wc->refs, 1);
+        atomic_init(&wc->started, 0);
+        atomic_init(&wc->event_handle, 0);
+        atomic_init(&wc->ev_thread_running, 0);
+        pthread_mutex_init(&wc->ev_mu, NULL);
         wc->is_capture = (c->rcx == (uint64_t)(uintptr_t)&g_mm_cap_dev_obj) ? 1 : 0;
         W64(ppv, (uint64_t)(uintptr_t)wc);
         c->rax = 0;
@@ -1062,8 +1082,14 @@ static void xa2_fire_buf_end(CPU64 *c, XA2SourceVoice *v, uint64_t ctx_va) {
 static _Thread_local XA2SourceVoice *g_tls_draining_voice = NULL;
 static void xa2_drain_voice_claimed(CPU64 *c, XA2SourceVoice *v, int force_all) {
     g_tls_draining_voice = v;
-    int more;
-    do {
+    int target_count = -1;
+    if (force_all) {
+        pthread_mutex_lock(&g_xa2_mu);
+        target_count = v->pend_count;
+        pthread_mutex_unlock(&g_xa2_mu);
+    }
+    int more = 0;
+    while ((!force_all || target_count > 0) && !__atomic_load_n(&v->destroyed, __ATOMIC_ACQUIRE)) {
         uint64_t done_ctx[32];
         int n_done = 0;
         more = 0;
@@ -1072,6 +1098,7 @@ static void xa2_drain_voice_claimed(CPU64 *c, XA2SourceVoice *v, int force_all) 
             uint32_t queued = v->dev ? SDL_GetQueuedAudioSize(v->dev) : 0;
             uint64_t played = (v->total_submitted > queued) ? (v->total_submitted - queued) : 0;
             int limit = (!force_all && !v->dev) ? 1 : 32;
+            if (force_all && limit > target_count) limit = target_count;
             while (v->pend_count > 0 && n_done < limit) {
                 XA2PendingBuf top = v->pend[v->pend_head];
                 /* Keep ~93ms (16 KiB) pre-buffered in CoreAudio to prevent underrun crackle. */
@@ -1080,12 +1107,20 @@ static void xa2_drain_voice_claimed(CPU64 *c, XA2SourceVoice *v, int force_all) 
                 v->pend_count--;
                 done_ctx[n_done++] = top.ctx_va;
             }
-            if (force_all && v->pend_count > 0) more = 1;
-            else if (n_done == 32 && v->pend_count > 0 && v->dev && v->pend[v->pend_head].end_byte <= played + 16384ULL) more = 1;
+            if (force_all) {
+                target_count -= n_done;
+                more = (target_count > 0 && v->pend_count > 0);
+            } else if (n_done == 32 && v->pend_count > 0 && v->dev && v->pend[v->pend_head].end_byte <= played + 16384ULL) {
+                more = 1;
+            }
         }
         pthread_mutex_unlock(&g_xa2_mu);
-        for (int i = 0; i < n_done; i++) xa2_fire_buf_end(c, v, done_ctx[i]);
-    } while (more && !__atomic_load_n(&v->destroyed, __ATOMIC_ACQUIRE));
+        for (int i = 0; i < n_done; i++) {
+            if (__atomic_load_n(&v->destroyed, __ATOMIC_ACQUIRE)) break;
+            xa2_fire_buf_end(c, v, done_ctx[i]);
+        }
+        if (!more) break;
+    }
     g_tls_draining_voice = NULL;
     int destroyed = __atomic_load_n(&v->destroyed, __ATOMIC_ACQUIRE);
     __atomic_store_n(&v->draining, 0, __ATOMIC_RELEASE);
@@ -1292,22 +1327,21 @@ static void xa2s_Stop(CPU64 *c, void *ud) {
     if (sv && sv->dev) SDL_PauseAudioDevice(sv->dev, 1);
     c->rax = 0;
 }
-static void xa2_queue_pcm(XA2SourceVoice *sv, uint64_t data, uint32_t bytes) {
-    if (!sv->is_float && sv->bits == 16 && sv->volume >= 0.0f && sv->volume < 0.999f) {
+static void xa2_queue_pcm(SDL_AudioDeviceID dev, int is_float, uint32_t bits, float vol, uint64_t data, uint32_t bytes) {
+    if (!is_float && bits == 16 && vol >= 0.0f && vol < 0.999f) {
         int16_t tmp[2048];
         uint32_t n = bytes / 2;
         const int16_t *src = (const int16_t *)(uintptr_t)data;
         uint32_t pos = 0;
         while (pos < n) {
             uint32_t chunk = (n - pos > 2048) ? 2048 : (n - pos);
-            for (uint32_t i = 0; i < chunk; i++) tmp[i] = (int16_t)(src[pos + i] * sv->volume);
-            SDL_QueueAudio(sv->dev, tmp, chunk * 2);
+            for (uint32_t i = 0; i < chunk; i++) tmp[i] = (int16_t)(src[pos + i] * vol);
+            SDL_QueueAudio(dev, tmp, chunk * 2);
             pos += chunk;
         }
     } else {
-        SDL_QueueAudio(sv->dev, (const void *)(uintptr_t)data, bytes);
+        SDL_QueueAudio(dev, (const void *)(uintptr_t)data, bytes);
     }
-    sv->total_submitted += bytes;
 }
 static void xa2s_SubmitSourceBuffer(CPU64 *c, void *ud) {
     (void)ud;
@@ -1316,34 +1350,60 @@ static void xa2s_SubmitSourceBuffer(CPU64 *c, void *ud) {
     if (sv && buf_va) {
         uint32_t bytes       = R32(buf_va + 4);
         uint64_t data        = R64(buf_va + 8);
+        uint32_t play_begin  = R32(buf_va + 16);
+        uint32_t play_length = R32(buf_va + 20);
         uint32_t loop_begin  = R32(buf_va + 24);
         uint32_t loop_length = R32(buf_va + 28);
         uint32_t loop_count  = R32(buf_va + 32);
         /* xaudio2.h uses #pragma pack(push, 1), so pContext sits at +36 (0x24). */
         uint64_t ctx_va = R64(buf_va + 36);
-        uint32_t bpf = (sv->channels ? sv->channels : 2) * ((sv->bits ? sv->bits : 16) / 8);
-        uint64_t queued_bytes = 0;
         pthread_mutex_lock(&g_xa2_mu);
-        if (sv->dev && data && bytes > 0) {
-            xa2_queue_pcm(sv, data, bytes);
-            queued_bytes += bytes;
+        SDL_AudioDeviceID dev = sv->dev;
+        int is_float = sv->is_float;
+        uint32_t bits = sv->bits;
+        float vol = sv->volume;
+        uint32_t bpf = (sv->channels ? sv->channels : 2) * ((bits ? bits : 16) / 8);
+        pthread_mutex_unlock(&g_xa2_mu);
+        uint64_t play_off = bpf ? (uint64_t)play_begin * bpf : 0;
+        if (play_off > bytes) play_off = bytes;
+        uint64_t play_len = play_length ? (uint64_t)play_length * bpf : (uint64_t)bytes - play_off;
+        if (play_len > (uint64_t)bytes - play_off) play_len = (uint64_t)bytes - play_off;
+        uint64_t play_end = play_off + play_len;
+        uint64_t queued_bytes = 0;
+        int queued_audio = (dev && data && play_len > 0);
+        if (queued_audio) {
             /* shortcut: XAUDIO2_LOOP_INFINITE (255) needs an audio pull callback, not SDL_QueueAudio */
-            if (loop_count > 0 && loop_count < 255 && bpf > 0) {
-                uint64_t loff = (uint64_t)loop_begin * bpf;
-                uint64_t llen = loop_length ? (uint64_t)loop_length * bpf : (loff < bytes ? bytes - loff : 0);
-                if (loff < bytes && llen > 0 && llen <= bytes - loff) {
-                    for (uint32_t lp = 0; lp < loop_count && queued_bytes + llen <= (64ULL << 20); lp++) {
-                        xa2_queue_pcm(sv, data + loff, (uint32_t)llen);
-                        queued_bytes += llen;
-                    }
+            uint64_t loff = bpf ? (uint64_t)loop_begin * bpf : 0;
+            uint64_t llen = loop_length ? (uint64_t)loop_length * bpf : (loff < play_end ? play_end - loff : 0);
+            if (loop_count > 0 && loop_count < 255 && bpf > 0 && loff >= play_off && loff < play_end && llen > 0 && llen <= play_end - loff) {
+                uint64_t lend = loff + llen;
+                uint64_t head_len = lend - play_off;
+                if (head_len <= (64ULL << 20)) {
+                    xa2_queue_pcm(dev, is_float, bits, vol, data + play_off, (uint32_t)head_len);
+                    queued_bytes += head_len;
                 }
+                for (uint32_t lp = 0; lp < loop_count && queued_bytes + llen <= (64ULL << 20); lp++) {
+                    xa2_queue_pcm(dev, is_float, bits, vol, data + loff, (uint32_t)llen);
+                    queued_bytes += llen;
+                }
+                uint64_t tail_len = play_end - lend;
+                if (tail_len > 0 && queued_bytes + tail_len <= (64ULL << 20)) {
+                    xa2_queue_pcm(dev, is_float, bits, vol, data + lend, (uint32_t)tail_len);
+                    queued_bytes += tail_len;
+                }
+            } else {
+                xa2_queue_pcm(dev, is_float, bits, vol, data + play_off, (uint32_t)play_len);
+                queued_bytes = play_len;
             }
         } else {
-            queued_bytes = bytes;
+            queued_bytes = play_len;
         }
+        pthread_mutex_lock(&g_xa2_mu);
+        if (queued_audio) sv->total_submitted += queued_bytes;
         if (bpf) sv->samples_played += queued_bytes / bpf;
-        if (sv->pend_count == sv->pend_cap) {
+        if (sv->pend_count == sv->pend_cap && sv->pend_cap < 4096) {
             int ncap = sv->pend_cap ? sv->pend_cap * 2 : 32;
+            if (ncap > 4096) ncap = 4096;
             XA2PendingBuf *np = (XA2PendingBuf *)malloc((size_t)ncap * sizeof(*np));
             if (np) {
                 for (int i = 0; i < sv->pend_count; i++) np[i] = sv->pend[(sv->pend_head + i) % sv->pend_cap];
@@ -1367,7 +1427,9 @@ static void xa2s_FlushSourceBuffers(CPU64 *c, void *ud) {
     (void)ud;
     XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
     if (sv) {
+        pthread_mutex_lock(&g_xa2_mu);
         if (sv->dev) SDL_ClearQueuedAudio(sv->dev);
+        pthread_mutex_unlock(&g_xa2_mu);
         xa2_drain_voice(c, sv, 1);
     }
     c->rax = 0;
@@ -1377,10 +1439,14 @@ static void xa2s_GetState(CPU64 *c, void *ud) {
     XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
     if (sv) xa2_drain_voice(c, sv, 0);
     if (c->rdx && sv) {
+        pthread_mutex_lock(&g_xa2_mu);
+        uint32_t pend = (uint32_t)sv->pend_count;
+        uint64_t played = sv->samples_played;
+        pthread_mutex_unlock(&g_xa2_mu);
         /* xaudio2.h uses #pragma pack(push, 1), so SamplesPlayed sits at +12. */
         W64(c->rdx + 0, 0);
-        W32(c->rdx + 8, (uint32_t)sv->pend_count);
-        W64(c->rdx + 12, sv->samples_played);
+        W32(c->rdx + 8, pend);
+        W64(c->rdx + 12, played);
     }
 }
 static void xa2s_GetFreqRatio(CPU64 *c, void *ud) {
