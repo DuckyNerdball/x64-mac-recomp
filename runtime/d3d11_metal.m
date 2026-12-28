@@ -2951,6 +2951,65 @@ static void ctx_draw_common(D3D11ContextObj *ctx, int indexed, uint32_t count,
             }
             NSError *err = nil;
             pso = [ctx->dev->mtl_dev newRenderPipelineStateWithDescriptor:ppd error:&err];
+            if (!pso && ctx->vs->info.msl_source && ctx->ps && ctx->ps->info.msl_source) {
+                /* D3D11 lets a PS declare interpolators the VS never writes; Metal rejects the link. */
+                const char *ps_src = ctx->ps->info.msl_source;
+                const char *vs_src = ctx->vs->info.msl_source;
+                const char *psin = strstr(ps_src, "struct PSIn {");
+                const char *psin_end = psin ? strstr(psin, "\n};") : NULL;
+                const char *vsout = strstr(vs_src, is_layered ? "struct VSOutL {" : "struct VSOut {");
+                const char *vsout_end = vsout ? strstr(vsout, "\n};") : NULL;
+                if (psin && psin_end && vsout && vsout_end) {
+                    char pad[2048];
+                    size_t plen = 0;
+                    int npad = 0;
+                    for (const char *q = psin; q < psin_end; ) {
+                        const char *u = strstr(q, "[[user(");
+                        if (!u || u >= psin_end) break;
+                        const char *e = strstr(u, ")]]");
+                        if (!e || e >= psin_end) break;
+                        size_t tlen = (size_t)(e + 3 - u);
+                        char tag[96];
+                        if (tlen < sizeof(tag)) {
+                            memcpy(tag, u, tlen);
+                            tag[tlen] = '\0';
+                            const char *hit = strstr(vsout, tag);
+                            if (!hit || hit >= vsout_end) {
+                                int n = snprintf(pad + plen, sizeof(pad) - plen, "    float4 _pad_%d %s;\n", npad++, tag);
+                                if (n > 0 && plen + (size_t)n < sizeof(pad)) plen += (size_t)n;
+                            }
+                        }
+                        q = e + 3;
+                    }
+                    if (npad > 0) {
+                        size_t vlen = strlen(vs_src);
+                        size_t ins = (size_t)(vsout_end + 1 - vs_src);
+                        char *patched = (char *)malloc(vlen + plen + 1);
+                        if (patched) {
+                            memcpy(patched, vs_src, ins);
+                            memcpy(patched + ins, pad, plen);
+                            memcpy(patched + ins + plen, vs_src + ins, vlen - ins + 1);
+                            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                            opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+                            opts.preserveInvariance = YES;
+                            NSError *lerr = nil;
+                            id<MTLLibrary> plib = [ctx->dev->mtl_dev newLibraryWithSource:[NSString stringWithUTF8String:patched] options:opts error:&lerr];
+                            free(patched);
+                            id<MTLFunction> pfn = plib ? [plib newFunctionWithName:(is_layered ? @"vs_main_layered" : @"vs_main")] : nil;
+                            if (pfn) {
+                                ppd.vertexFunction = pfn;
+                                err = nil;
+                                pso = [ctx->dev->mtl_dev newRenderPipelineStateWithDescriptor:ppd error:&err];
+                                if (pso && (getenv("ELF64_TRACE") || getenv("ELF64_D3D11_TRACE")))
+                                    fprintf(stderr, "[d3d11_metal] padded VS with %d missing PS input(s)\n", npad);
+                            }
+                        }
+                    }
+                }
+            }
             if (!pso) {
                 g_dbg_pso_fail++;
                 if (getenv("ELF64_TRACE") || getenv("ELF64_D3D11_TRACE")) {

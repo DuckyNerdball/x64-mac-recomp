@@ -1042,7 +1042,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 sb_appendf(&sb, "    return;\n");
             } else if (!out->is_pixel) {
                 uint32_t seen_out = 0;
-                sb_appendf(&sb, "    VSOut _out;\n");
+                sb_appendf(&sb, "    VSOut _out = {};\n");
                 for (int i = 0; i < out->num_outputs; i++) {
                     uint32_t r = out->outputs[i].reg & 31U;
                     if (seen_out & (1U << r)) continue;
@@ -2031,7 +2031,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
     if (!emitted_ret && !out->is_compute) {
         if (!out->is_pixel) {
             uint32_t seen_out2 = 0;
-            sb_appendf(&sb, "    VSOut _out;\n");
+            sb_appendf(&sb, "    VSOut _out = {};\n");
             for (int i = 0; i < out->num_outputs; i++) {
                 uint32_t r = out->outputs[i].reg & 31U;
                 if (seen_out2 & (1U << r)) continue;
@@ -2089,7 +2089,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             if (!layered) {
                 sb_appendf(&sb, ");\n    return _o;\n}\n");
             } else {
-                sb_appendf(&sb, ");\n    VSOutL _l;\n");
+                sb_appendf(&sb, ");\n    VSOutL _l = {};\n");
                 uint32_t seen_l = 0;
                 for (int i = 0; i < out->num_outputs; i++) {
                     uint32_t r = out->outputs[i].reg & 31U;
