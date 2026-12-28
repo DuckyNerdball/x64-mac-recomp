@@ -476,10 +476,9 @@ def disassemble_module(
                             ins = _parse_capstone_line(line)
                             if ins is None:
                                 continue
-                            if span_insns and (ins.addr in orig_addr_to_idx or (next_mr and ins.addr >= next_mr)):
+                            if ins.addr in orig_addr_to_idx or (span_insns and next_mr and ins.addr >= next_mr):
                                 break
-                            if ins.addr not in orig_addr_to_idx:
-                                span_insns.append(ins)
+                            span_insns.append(ins)
             else:
                 raw_start = mr - shift
                 raw_stop = stop_addr - shift
@@ -505,7 +504,7 @@ def disassemble_module(
                             span_insns[-1].size += len(raw_hex)
                         continue
                     # Stop once we resynchronize with the primary disassembly stream or hit next root.
-                    if span_insns and (addr in orig_addr_to_idx or (next_mr and addr >= next_mr)):
+                    if addr in orig_addr_to_idx or (span_insns and next_mr and addr >= next_mr):
                         break
                     prefix, mnem, ops = parse_insn_text(text)
                     if shift and ops and (
@@ -521,10 +520,9 @@ def disassemble_module(
                     elif r_pending:
                         prefix = r_pending
                         r_pending = ""
-                    if addr not in orig_addr_to_idx:
-                        span_insns.append(Insn(addr, len(raw_hex), text, prefix, mnem, ops))
+                    span_insns.append(Insn(addr, len(raw_hex), text, prefix, mnem, ops))
             if span_insns:
-                span_lo, span_hi = mr, span_insns[-1].next_addr
+                span_lo, span_hi = span_insns[0].addr, span_insns[-1].next_addr
                 # Drop any earlier resynced instructions overlapped by this fresher root span
                 # (including an instruction starting before `span_lo` that swallowed `span_lo`).
                 if resynced_insns:
@@ -4435,7 +4433,7 @@ def _lift_missed_ext_shard(
     eff_fmt = fmt or ("pe64" if (is_pe and not is_arch32) else ("pe32" if (is_pe and is_arch32) else ""))
     mod_base = int(mod["base"])
     er = sorted((int(lo), int(hi)) for lo, hi in (mod.get("exec_ranges") or []) if hi > lo)
-    all_roots = sorted({int(r) for r in (mod.get("code_roots") or [])} | set(missed))
+    all_roots = sorted({int(r) for r in (mod.get("code_roots") or [])})
     map_addr = int(mod.get("map_addr", mod_base))
     with open(mod["image_path"], "rb") as f:
         img = f.read()
@@ -4464,7 +4462,9 @@ def _lift_missed_ext_shard(
         stop = min(hi_lim, addr + 0x4000)
         if ri < len(all_roots) and all_roots[ri] < stop:
             stop = all_roots[ri]
-        off, end_off = addr - map_addr, stop - map_addr
+        # Give Capstone room past `stop` so a boundary cannot bisect a multi-byte call/insn.
+        dec_end = min(hi_lim, stop + 15)
+        off, end_off = addr - map_addr, dec_end - map_addr
         if off < 0 or end_off <= off or end_off > len(img):
             continue
         raw_tsv = _x86dec.decode_raw(img[off:end_off], addr, is_arch32)
@@ -4474,6 +4474,8 @@ def _lift_missed_ext_shard(
         for line in raw_tsv.splitlines():
             ins = _parse_capstone_line(line)
             if ins is not None:
+                if insns and ins.addr >= stop:
+                    break
                 insns.append(ins)
         if not insns:
             continue

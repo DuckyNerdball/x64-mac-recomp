@@ -63,6 +63,26 @@ class TestDisassembleModuleJumpTable(unittest.TestCase):
         funcs = _by_addr(_disassemble(func + STUB_CODE + bytes.fromhex("31c0c3")))
         self.assertGreater(funcs[BASE + STUB].insns[-1].next_addr, BASE + TABLE)
 
+    def test_skipped_root_byte_does_not_wipe_following_code(self):
+        # `c7 2d ...` is invalid in 32-bit x86 (Capstone skips 0xc7 and lands on 0x2d).
+        # A code_root at +0x00 must not erase valid code between it and a later gap.
+        base32 = 0x3000000
+        bad = bytes.fromhex("c72d01030000" "90" * 10)
+        good = bytes.fromhex("5589e531c05dc3")  # push ebp; mov ebp,esp; xor eax,eax; pop ebp; ret
+        gap_and_tail = bytes.fromhex("cc" "0f0f0f")
+        img_bytes = bad + good + gap_and_tail
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "mod32.img")
+            with open(img, "wb") as f:
+                f.write(img_bytes)
+            funcs = _by_addr(lift64.disassemble_module(
+                img, base32, [base32, base32 + len(bad)], is_pe=True,
+                image_path=img, map_addr=base32,
+                exec_ranges=[[base32, base32 + len(img_bytes)]],
+                is_arch32=True, fmt="pe32",
+            ))
+        self.assertIn(base32 + len(bad), funcs)
+
 
 if __name__ == "__main__":
     unittest.main()

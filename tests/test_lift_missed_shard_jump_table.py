@@ -69,6 +69,28 @@ class TestMissedShardJumpTable(unittest.TestCase):
         code = _lift_leaf(body)
         self.assertIn("c->zf=1", code)  # the xor at +0x20 (sets zf) is still lifted
 
+    def test_bogus_missed_target_does_not_bisect_call(self):
+        # 5-byte `call +0x10` at +0x00..+0x05; bogus missed entry at +0x04 must not cut it.
+        base32 = 0x1d000000
+        body = bytes.fromhex("e80b000000" "c3") + b"\x90" * 10 + bytes.fromhex("31c0c3")
+        with tempfile.TemporaryDirectory() as d:
+            img = os.path.join(d, "mod.img")
+            with open(img, "wb") as f:
+                f.write(body)
+            mod = {
+                "base": base32, "map_addr": base32, "image_path": img,
+                "exec_ranges": [[base32, base32 + len(body)]],
+                "code_roots": [], "eh_funcs": [],
+            }
+            out = os.path.join(d, "ext.c")
+            lift64._lift_missed_ext_shard(
+                mod, out, "", [base32, base32 + 4], is_arch32=True, is_pe=True,
+                u_sites=set(), u_ov={}, import_addrs=set(), seen_addrs=set(),
+            )
+            with open(out) as f:
+                code = f.read()
+        self.assertIn(f"rt_call(c, 0x{base32 + 0x10:x}ULL)", code)
+
 
 if __name__ == "__main__":
     unittest.main()
