@@ -114,6 +114,7 @@ typedef struct {
     uint32_t                            src_blend;
     uint32_t                            dst_blend;
     int                                 has_depth;
+    MTLPixelFormat                      depth_fmt;
     int                                 mrt_count;
     MTLPixelFormat                      rt_fmts[D3D9_MAX_MRTS];
     __strong id<MTLRenderPipelineState> pso;
@@ -286,6 +287,9 @@ static void d9_free_guest(uint32_t va, size_t cap) {
 static int d9_fmt_is_depth(uint32_t fmt) {
     return fmt == 71U /* D32 */ || fmt == 75U /* D24S8 */ || fmt == 77U /* D24X8 */ ||
            fmt == 80U /* D16 */ || fmt == 0x5A544E49U /* INTZ */;
+}
+static int d9_pf_has_stencil(MTLPixelFormat pf) {
+    return pf == MTLPixelFormatDepth32Float_Stencil8;
 }
 static MTLPixelFormat d9_fmt_to_mtl(uint32_t fmt) {
     switch (fmt) {
@@ -462,6 +466,9 @@ static void d9_unk_QI(CPU64 *c, void *ud) {
     if (ppv) W32(ppv, self);
     if (self) W32(self + 12U, R32(self + 12U) + 1U);
     c->rax = 0;
+}
+static void d9_addref_obj(uint32_t obj) {
+    if (obj) W32(obj + 12U, R32(obj + 12U) + 1U);
 }
 static void d9_unk_AddRef(CPU64 *c, void *ud) {
     (void)ud;
@@ -646,6 +653,7 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
     D3D9Surf *sf = &g_d3d9_surfs[id];
     if (sf->tex_id >= 1U && sf->tex_id < D3D9_MAX_TEXS && g_d3d9_texs[sf->tex_id].used) {
         D3D9Tex *tx = &g_d3d9_texs[sf->tex_id];
+        if (d9_fmt_is_depth(tx->fmt) || !tx->guest_va) { c->rax = 0x8876086CU /* D3DERR_INVALIDCALL */; return; }
         if (sf->level > 0U) {
             int mw = sf->w > 0 ? sf->w : 1;
             W32(lr + 0, (uint32_t)d9_row_pitch(tx->fmt, mw));
@@ -802,6 +810,8 @@ static void d9t_GetSurfaceLevel(CPU64 *c, void *ud) {
         if (level == 0U) {
             if (!g_d3d9_texs[id].surf_obj) {
                 g_d3d9_texs[id].surf_obj = d9_alloc_surf_lvl(g_d3d9_texs[id].w, g_d3d9_texs[id].h, id, 0U);
+            } else {
+                d9_addref_obj(g_d3d9_texs[id].surf_obj);
             }
             W32(out, g_d3d9_texs[id].surf_obj);
         } else {
@@ -821,6 +831,7 @@ static void d9t_LockRect(CPU64 *c, void *ud) {
     uint32_t id = self ? R32(self + 4U) : 0;
     if (id >= 1U && id < D3D9_MAX_TEXS && g_d3d9_texs[id].used && lr) {
         D3D9Tex *tx = &g_d3d9_texs[id];
+        if (d9_fmt_is_depth(tx->fmt) || !tx->guest_va) { c->rax = 0x8876086CU /* D3DERR_INVALIDCALL */; return; }
         if (level > 0U) {
             int mw = tx->w >> (level < 16U ? level : 15U); if (mw < 1) mw = 1;
             W32(lr + 0, (uint32_t)d9_row_pitch(tx->fmt, mw));
@@ -998,7 +1009,7 @@ static void d9d_GetBackBuffer(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t out = x86_arg(c, 4); stdcall_clean(c, 5);
     if (!g_d3d9.backbuf_surf_obj) g_d3d9.backbuf_surf_obj = d9_alloc_surf(g_d3d9.w, g_d3d9.h, 0);
-    if (out) W32(out, g_d3d9.backbuf_surf_obj);
+    if (out) { d9_addref_obj(g_d3d9.backbuf_surf_obj); W32(out, g_d3d9.backbuf_surf_obj); }
     c->rax = 0;
 }
 static id<MTLTexture> d9_get_rt_tex(int idx) {
@@ -1028,12 +1039,15 @@ static void d9d_GetRenderTarget(CPU64 *c, void *ud) {
     uint32_t idx = x86_arg(c, 1), out = x86_arg(c, 2); stdcall_clean(c, 3);
     if (!g_d3d9.backbuf_surf_obj) g_d3d9.backbuf_surf_obj = d9_alloc_surf(g_d3d9.w, g_d3d9.h, 0);
     if (out) {
+        uint32_t ret = 0U;
         uint32_t sid = (idx < D3D9_MAX_MRTS) ? g_d3d9.rt_surf[idx] : 0U;
         if (sid && sid < D3D9_MAX_SURFS && g_d3d9_surfs[sid].used && g_d3d9_surfs[sid].tex_id) {
-            W32(out, g_d3d9_texs[g_d3d9_surfs[sid].tex_id].surf_obj);
+            ret = g_d3d9_texs[g_d3d9_surfs[sid].tex_id].surf_obj;
         } else {
-            W32(out, (idx == 0) ? g_d3d9.backbuf_surf_obj : 0U);
+            ret = (idx == 0) ? g_d3d9.backbuf_surf_obj : 0U;
         }
+        d9_addref_obj(ret);
+        W32(out, ret);
     }
     c->rax = 0;
 }
@@ -1065,7 +1079,11 @@ static void d9d_GetDepthStencilSurface(CPU64 *c, void *ud) {
     uint32_t out = x86_arg(c, 1); stdcall_clean(c, 2);
     if (!g_d3d9.ds_surf_obj) g_d3d9.ds_surf_obj = d9_alloc_surf(g_d3d9.w, g_d3d9.h, 0);
     if (!g_d3d9.bound_ds_surf_obj && !g_d3d9.ds_explicit_null) g_d3d9.bound_ds_surf_obj = g_d3d9.ds_surf_obj;
-    if (out) W32(out, g_d3d9.ds_explicit_null ? 0U : g_d3d9.bound_ds_surf_obj);
+    if (out) {
+        uint32_t ret = g_d3d9.ds_explicit_null ? 0U : g_d3d9.bound_ds_surf_obj;
+        d9_addref_obj(ret);
+        W32(out, ret);
+    }
     c->rax = g_d3d9.ds_explicit_null ? 0x8876086CU /* D3DERR_NOTFOUND */ : 0U;
 }
 static void d9d_CreateDepthStencilSurface(CPU64 *c, void *ud) {
@@ -1152,7 +1170,7 @@ static void d9sc_GetBackBuffer(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t out = x86_arg(c, 3); stdcall_clean(c, 4);
     if (!g_d3d9.backbuf_surf_obj) g_d3d9.backbuf_surf_obj = d9_alloc_surf(g_d3d9.w, g_d3d9.h, 0);
-    if (out) W32(out, g_d3d9.backbuf_surf_obj);
+    if (out) { d9_addref_obj(g_d3d9.backbuf_surf_obj); W32(out, g_d3d9.backbuf_surf_obj); }
     c->rax = 0;
 }
 static void d9d_GetSwapChain(CPU64 *c, void *ud) {
@@ -1355,7 +1373,7 @@ static void d9d_Clear(CPU64 *c, void *ud) {
                     rp.depthAttachment.clearDepth = (double)zval;
                     attached = 1;
                 }
-                if (flags & 4U /* D3DCLEAR_STENCIL */) {
+                if ((flags & 4U /* D3DCLEAR_STENCIL */) && d9_pf_has_stencil(ds.pixelFormat)) {
                     rp.stencilAttachment.texture = ds;
                     rp.stencilAttachment.loadAction = MTLLoadActionClear;
                     rp.stencilAttachment.storeAction = MTLStoreActionStore;
@@ -2441,7 +2459,8 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
     return fn;
 }
 
-static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) {
+static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, MTLPixelFormat depth_fmt, int mrt_cnt) {
+    if (!has_depth) depth_fmt = MTLPixelFormatInvalid;
     if (g_d3d9.bound_vs && (g_d3d9.bound_vs >= D3D9_MAX_SHADERS ||
                             !g_d3d9_shaders[g_d3d9.bound_vs].used ||
                             g_d3d9_shaders[g_d3d9.bound_vs].compile_failed ||
@@ -2464,7 +2483,8 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
         if (!rtm || (rt0 && (rtm.width != rt0.width || rtm.height != rt0.height))) rtm = rt0;
         rt_fmts[m] = rtm ? rtm.pixelFormat : MTLPixelFormatBGRA8Unorm;
     }
-    if (!g_d3d9.bound_vs && !g_d3d9.bound_ps && has_depth && mrt_cnt == 1 &&
+    if (!g_d3d9.bound_vs && !g_d3d9.bound_ps && has_depth &&
+        depth_fmt == MTLPixelFormatDepth32Float_Stencil8 && mrt_cnt == 1 &&
         rt_fmts[0] == MTLPixelFormatBGRA8Unorm && (!blend || (sb == 5U && db == 6U))) {
         return (blend && g_d3d9.mtl_pso_blend) ? g_d3d9.mtl_pso_blend : g_d3d9.mtl_pso;
     }
@@ -2472,7 +2492,8 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
         if (g_d3d9_psos[i].used && g_d3d9_psos[i].vs_id == g_d3d9.bound_vs &&
             g_d3d9_psos[i].ps_id == g_d3d9.bound_ps && g_d3d9_psos[i].blend == blend &&
             g_d3d9_psos[i].src_blend == sb && g_d3d9_psos[i].dst_blend == db &&
-            g_d3d9_psos[i].has_depth == has_depth && g_d3d9_psos[i].mrt_count == mrt_cnt &&
+            g_d3d9_psos[i].has_depth == has_depth && g_d3d9_psos[i].depth_fmt == depth_fmt &&
+            g_d3d9_psos[i].mrt_count == mrt_cnt &&
             memcmp(g_d3d9_psos[i].rt_fmts, rt_fmts, sizeof(rt_fmts)) == 0) {
             return g_d3d9_psos[i].pso;
         }
@@ -2496,8 +2517,8 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
             }
         }
         if (has_depth) {
-            pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
-            pd.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+            pd.depthAttachmentPixelFormat = depth_fmt;
+            pd.stencilAttachmentPixelFormat = d9_pf_has_stencil(depth_fmt) ? depth_fmt : MTLPixelFormatInvalid;
         }
         id<MTLRenderPipelineState> pso = [g_d3d9.mtl_dev newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!pso) {
@@ -2517,6 +2538,7 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, int mrt_cnt) 
                 g_d3d9_psos[i].src_blend = sb;
                 g_d3d9_psos[i].dst_blend = db;
                 g_d3d9_psos[i].has_depth = has_depth;
+                g_d3d9_psos[i].depth_fmt = depth_fmt;
                 g_d3d9_psos[i].mrt_count = mrt_cnt;
                 memcpy(g_d3d9_psos[i].rt_fmts, rt_fmts, sizeof(rt_fmts));
                 g_d3d9_psos[i].pso = pso;
@@ -2694,7 +2716,7 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
     if (draw_verts == 0 || draw_verts > 262144U) return;
 
     uint32_t inst_cnt = 1U;
-    if (g_d3d9.stream_freq[0] & 0x40000000U /* D3DSTREAMSOURCE_INDEXEDDATA */) {
+    if (idx_ptr && (g_d3d9.stream_freq[0] & 0x40000000U /* D3DSTREAMSOURCE_INDEXEDDATA */)) {
         uint32_t n = g_d3d9.stream_freq[0] & 0x3FFFFFFFU;
         if (n > 0U) inst_cnt = n;
     }
@@ -2761,7 +2783,8 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
     id<MTLTexture> ds = d9_get_ds_tex();
     int has_depth = (ds && ds.width == rt0.width && ds.height == rt0.height);
 
-    id<MTLRenderPipelineState> pso = d9_get_active_pso(has_depth, ps_mrt);
+    MTLPixelFormat depth_fmt = has_depth ? ds.pixelFormat : MTLPixelFormatInvalid;
+    id<MTLRenderPipelineState> pso = d9_get_active_pso(has_depth, depth_fmt, ps_mrt);
     if (!pso) { free(verts); return; }
 
     @autoreleasepool {
@@ -2778,9 +2801,11 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
             rp.depthAttachment.texture = ds;
             rp.depthAttachment.loadAction = MTLLoadActionLoad;
             rp.depthAttachment.storeAction = MTLStoreActionStore;
-            rp.stencilAttachment.texture = ds;
-            rp.stencilAttachment.loadAction = MTLLoadActionLoad;
-            rp.stencilAttachment.storeAction = MTLStoreActionStore;
+            if (d9_pf_has_stencil(depth_fmt)) {
+                rp.stencilAttachment.texture = ds;
+                rp.stencilAttachment.loadAction = MTLLoadActionLoad;
+                rp.stencilAttachment.storeAction = MTLStoreActionStore;
+            }
         }
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         [enc setRenderPipelineState:pso];

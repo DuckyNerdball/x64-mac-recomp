@@ -2352,6 +2352,49 @@ static void w32_Sleep(CPU64 *c, void *ud) {
     if (ms) usleep(ms * 1000U);
     else sched_yield();
 }
+#define SYS_MOD32_BASE 0x76000000U
+#define SYS_MOD32_STEP 0x1000U
+#define SYS_MOD32_MAX  64U
+static pthread_mutex_t g_sys_mod32_mu = PTHREAD_MUTEX_INITIALIZER;
+static char     g_sys_mod32_names[SYS_MOD32_MAX][64];
+static uint32_t g_sys_mod32_count = 0;
+
+static void w32_norm_dll_name(const char *nm, char *out, size_t cap) {
+    const char *base = nm ? nm : "";
+    for (const char *p = base; *p; p++) if (*p == '\\' || *p == '/') base = p + 1;
+    size_t i = 0;
+    for (; base[i] && i + 5 < cap; i++) out[i] = (char)tolower((unsigned char)base[i]);
+    out[i] = '\0';
+    if (i > 0 && !strchr(out, '.')) memcpy(out + i, ".dll", 5);
+}
+static uint32_t w32_sys_mod_handle(const char *base) {
+    char norm[64];
+    w32_norm_dll_name(base, norm, sizeof(norm));
+    pthread_mutex_lock(&g_sys_mod32_mu);
+    for (uint32_t i = 0; i < g_sys_mod32_count; i++) {
+        if (strcmp(g_sys_mod32_names[i], norm) == 0) {
+            pthread_mutex_unlock(&g_sys_mod32_mu);
+            return SYS_MOD32_BASE + i * SYS_MOD32_STEP;
+        }
+    }
+    uint32_t h = SYS_MOD32_BASE;
+    if (g_sys_mod32_count < SYS_MOD32_MAX) {
+        uint32_t idx = g_sys_mod32_count++;
+        memcpy(g_sys_mod32_names[idx], norm, sizeof(norm));
+        h = SYS_MOD32_BASE + idx * SYS_MOD32_STEP;
+    }
+    pthread_mutex_unlock(&g_sys_mod32_mu);
+    return h;
+}
+static int w32_sys_mod_name(uint32_t mod, char *out, size_t cap) {
+    if (mod < SYS_MOD32_BASE || ((mod - SYS_MOD32_BASE) % SYS_MOD32_STEP) != 0) return 0;
+    uint32_t idx = (mod - SYS_MOD32_BASE) / SYS_MOD32_STEP;
+    pthread_mutex_lock(&g_sys_mod32_mu);
+    int ok = (idx < g_sys_mod32_count);
+    if (ok) snprintf(out, cap, "%s", g_sys_mod32_names[idx]);
+    pthread_mutex_unlock(&g_sys_mod32_mu);
+    return ok;
+}
 static uint32_t w32_find_mod_or_sys(const char *nm) {
     if (!nm || !nm[0]) return (uint32_t)rt_find_module_base(NULL);
     const char *base = nm;
@@ -2371,7 +2414,7 @@ static uint32_t w32_find_mod_or_sys(const char *nm) {
         "iphlpapi", "setupapi", "psapi", "uxtheme", "dwmapi", "msacm32", "sdl2"
     };
     for (size_t i = 0; i < sizeof(k_sys) / sizeof(k_sys[0]); i++) {
-        if (strncasecmp(base, k_sys[i], strlen(k_sys[i])) == 0) return 0x76000000U;
+        if (strncasecmp(base, k_sys[i], strlen(k_sys[i])) == 0) return w32_sys_mod_handle(base);
     }
     return 0;
 }
@@ -2628,18 +2671,24 @@ static void w32_GetProcAddress(CPU64 *c, void *ud) {
     if (!name || !name[0]) { c->rax = 0; return; }
     uint64_t a = mod ? rt_lookup_export_in_module((uint64_t)mod, name) : 0;
     if (!a && mod) {
-        for (size_t i = 0; i < g_rt_module_count; i++) {
-            if ((uint32_t)g_rt_modules[i].map_addr == mod && g_rt_modules[i].name) {
-                char qual[320];
-                const char *bn = g_rt_modules[i].name;
-                for (const char *q = bn; *q; q++) if (*q == '/' || *q == '\\') bn = q + 1;
-                size_t k = 0;
-                for (; bn[k] && k < 120; k++) qual[k] = (char)tolower((unsigned char)bn[k]);
-                snprintf(qual + k, sizeof(qual) - k, "!%s", name);
-                void *sud = NULL;
-                RTShimFn fn = rt_find_shim(qual, &sud);
-                if (fn) { a = rt_alloc_dynamic_thunk(qual, fn, sud); break; }
-                break;
+        char dll[64];
+        if (w32_sys_mod_name(mod, dll, sizeof(dll))) {
+            char qual[320];
+            snprintf(qual, sizeof(qual), "%s!%s", dll, name);
+            void *sud = NULL;
+            RTShimFn fn = rt_find_shim(qual, &sud);
+            if (fn) a = rt_alloc_dynamic_thunk(qual, fn, sud);
+        } else {
+            for (size_t i = 0; i < g_rt_module_count; i++) {
+                if ((uint32_t)g_rt_modules[i].map_addr == mod && g_rt_modules[i].name) {
+                    char qual[320], bn[128];
+                    w32_norm_dll_name(g_rt_modules[i].name, bn, sizeof(bn));
+                    snprintf(qual, sizeof(qual), "%s!%s", bn, name);
+                    void *sud = NULL;
+                    RTShimFn fn = rt_find_shim(qual, &sud);
+                    if (fn) a = rt_alloc_dynamic_thunk(qual, fn, sud);
+                    break;
+                }
             }
         }
     }
@@ -2795,6 +2844,12 @@ static void w32_GetCPInfo(CPU64 *c, void *ud) {
     if (lp) { memset(RT_PTR(lp), 0, 20); W32(lp, 1U); ((uint8_t *)RT_PTR(lp))[4] = '?'; }
     c->rax = 1;
 }
+static const uint16_t k_w32_cp1252[32] = {
+    0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+    0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+    0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+    0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+};
 static void w32_MultiByteToWideChar(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t cp = x86_arg(c, 0), src_p = x86_arg(c, 2); int cb = (int)(int32_t)x86_arg(c, 3);
@@ -2803,7 +2858,7 @@ static void w32_MultiByteToWideChar(CPU64 *c, void *ud) {
     if (!src_p) { c->rax = 0; return; }
     const uint8_t *s = (const uint8_t *)RT_PTR(src_p);
     int n = (cb < 0) ? (int)strlen((const char *)s) + 1 : cb;
-    if (cp == 65001U || cp == 0U || cp == 3U) {
+    if (cp == 65001U) {
         uint16_t *d = (dst_p && cch > 0) ? (uint16_t *)RT_PTR(dst_p) : NULL;
         int out = 0, i = 0;
         while (i < n) {
@@ -2843,7 +2898,11 @@ static void w32_MultiByteToWideChar(CPU64 *c, void *ud) {
     if (!dst_p || cch == 0) { c->rax = (uint32_t)n; return; }
     if (cch < n) { g_last_err32 = 122U; c->rax = 0; return; }
     uint16_t *d = (uint16_t *)RT_PTR(dst_p);
-    for (int i = 0; i < n; i++) d[i] = s[i];
+    int is_1252 = (cp == 0U || cp == 3U || cp == 1252U);
+    for (int i = 0; i < n; i++) {
+        uint8_t b = s[i];
+        d[i] = (is_1252 && b >= 0x80U && b <= 0x9FU) ? k_w32_cp1252[b - 0x80U] : (uint16_t)b;
+    }
     c->rax = (uint32_t)n;
 }
 static void w32_WideCharToMultiByte(CPU64 *c, void *ud) {
@@ -2855,7 +2914,7 @@ static void w32_WideCharToMultiByte(CPU64 *c, void *ud) {
     const uint16_t *s = (const uint16_t *)RT_PTR(src_p);
     int n = 0;
     if (cch < 0) { while (s[n]) n++; n++; } else n = cch;
-    if (cp == 65001U || cp == 0U || cp == 3U) {
+    if (cp == 65001U) {
         uint8_t *d = (dst_p && cb > 0) ? (uint8_t *)RT_PTR(dst_p) : NULL;
         int out = 0, i = 0;
         while (i < n) {
@@ -2898,7 +2957,21 @@ static void w32_WideCharToMultiByte(CPU64 *c, void *ud) {
     if (!dst_p || cb == 0) { c->rax = (uint32_t)n; return; }
     if (cb < n) { g_last_err32 = 122U; c->rax = 0; return; }
     uint8_t *d = (uint8_t *)RT_PTR(dst_p);
-    for (int i = 0; i < n; i++) d[i] = (uint8_t)(s[i] < 128 ? s[i] : '?');
+    int is_1252 = (cp == 0U || cp == 3U || cp == 1252U);
+    for (int i = 0; i < n; i++) {
+        uint16_t u = s[i];
+        if (u < 0x80U || (is_1252 && u >= 0xA0U && u <= 0xFFU)) {
+            d[i] = (uint8_t)u;
+        } else if (is_1252) {
+            uint8_t mapped = '?';
+            for (int j = 0; j < 32; j++) {
+                if (k_w32_cp1252[j] == u) { mapped = (uint8_t)(0x80U + j); break; }
+            }
+            d[i] = mapped;
+        } else {
+            d[i] = '?';
+        }
+    }
     c->rax = (uint32_t)n;
 }
 static void w32_GetStringTypeW(CPU64 *c, void *ud) {
