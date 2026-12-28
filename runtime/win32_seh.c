@@ -526,9 +526,8 @@ static int seh_dispatch(CPU64 *c, uint8_t *exc_rec, const uint8_t *ctx_buf) {
     for (int depth = 0; depth < SEH_MAX_WALK_DEPTH; depth++) {
         uint64_t cur_rip = R64((uint64_t)(uintptr_t)walk_ctx + 0xF8);
         if (cur_rip < 0x10000ULL) break;
-        uint64_t img_base = 0, lookup_pc = (depth > 0) ? (cur_rip - 1ULL) : cur_rip;
+        uint64_t img_base = 0, lookup_pc = cur_rip - 1ULL;
         uint64_t rf = seh_lookup_pdata(lookup_pc, &img_base);
-        if (!rf && depth == 0) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
         if (!rf) {
             uint64_t sp = R64((uint64_t)(uintptr_t)walk_ctx + 0x98);
             if (sp < 0x10000ULL) break;

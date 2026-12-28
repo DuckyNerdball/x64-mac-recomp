@@ -759,27 +759,11 @@ static void w_MsgWaitForMultipleObjectsEx(CPU64 *c, void *ud) {
     fn(&tmp, sud);
     c->rax = tmp.rax;
 }
+extern uint32_t win32_current_tid(void);
+extern uint32_t win32_signal_and_wait(uint64_t hsig, uint64_t hwait, uint32_t ms, int alertable);
 static void w_SignalObjectAndWait(CPU64 *c, void *ud) {
     (void)ud;
-    uint64_t hsig = c->rcx, hwait = c->rdx;
-    uint32_t ms = (uint32_t)c->r8;
-    int signaled = 0;
-    void *sud = NULL;
-    RTShimFn fn = rt_find_shim("SetEvent", &sud);
-    if (fn) { CPU64 tmp = {0}; tmp.rcx = hsig; fn(&tmp, sud); signaled = (tmp.rax != 0); }
-    if (!signaled && (fn = rt_find_shim("ReleaseSemaphore", &sud))) {
-        CPU64 tmp = {0}; tmp.rcx = hsig; tmp.rdx = 1; fn(&tmp, sud); signaled = (tmp.rax != 0);
-    }
-    if (!signaled && hsig >= WIN32_HANDLE_MUTEX_BASE && hsig < WIN32_HANDLE_MUTEX_LIMIT &&
-        (fn = rt_find_shim("ReleaseMutex", &sud))) {
-        CPU64 tmp = {0}; tmp.rcx = hsig; fn(&tmp, sud); signaled = (tmp.rax != 0);
-    }
-    if (!signaled) { win32_set_last_error(6U /* ERROR_INVALID_HANDLE */); c->rax = 0xFFFFFFFFU; return; }
-    fn = rt_find_shim("WaitForSingleObject", &sud);
-    if (!fn) { c->rax = 0xFFFFFFFFU; return; }
-    CPU64 tmp = {0}; tmp.rcx = hwait; tmp.rdx = ms;
-    fn(&tmp, sud);
-    c->rax = tmp.rax;
+    c->rax = win32_signal_and_wait(c->rcx, c->rdx, (uint32_t)c->r8, (int)(c->r9 != 0));
 }
 static void w_GetOverlappedResultEx(CPU64 *c, void *ud) {
     (void)ud;
@@ -1088,7 +1072,7 @@ static void w_msvcp_Thrd_join(CPU64 *c, void *ud) {
 }
 static void w_msvcp_Thrd_id(CPU64 *c, void *ud) {
     (void)ud;
-    c->rax = (uint32_t)(uintptr_t)pthread_self();
+    c->rax = win32_current_tid();
 }
 static void w_msvcp_Thrd_sleep(CPU64 *c, void *ud) {
     (void)ud;

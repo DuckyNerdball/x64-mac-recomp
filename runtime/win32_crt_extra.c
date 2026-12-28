@@ -1144,8 +1144,8 @@ static void w_ReadFile(CPU64 *c, void *ud) {
             st = 0xC0000011ULL; /* STATUS_END_OF_FILE */
             win32_set_last_error(38U /* ERROR_HANDLE_EOF */);
         }
-        __atomic_store_n((uint64_t *)(uintptr_t)(ov + 0), st, __ATOMIC_RELEASE);
         W64(ov + 8, n >= 0 ? (uint64_t)n : 0ULL);
+        __atomic_store_n((uint64_t *)(uintptr_t)(ov + 0), st, __ATOMIC_RELEASE);
         uint64_t hev = R64(ov + 24) & ~1ULL;
         if (hev) {
             void *sud = NULL;

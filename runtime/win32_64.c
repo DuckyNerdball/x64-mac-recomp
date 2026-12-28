@@ -299,7 +299,7 @@ static void w_HeapFree(CPU64 *c, void *ud) {
     free((void *)(uintptr_t)c->r8);
     c->rax = 1;
 }
-typedef struct { uint64_t base; size_t size; } VmRegion;
+typedef struct { uint64_t base; size_t size; uint8_t *page_prot; } VmRegion;
 static pthread_mutex_t g_vm_mu = PTHREAD_MUTEX_INITIALIZER;
 static VmRegion *g_vm_regs = NULL;
 static size_t    g_vm_n = 0, g_vm_cap = 0;
@@ -312,6 +312,7 @@ static void vm_track_add(uint64_t base, size_t size) {
     }
     g_vm_regs[g_vm_n].base = base;
     g_vm_regs[g_vm_n].size = size;
+    g_vm_regs[g_vm_n].page_prot = NULL;
     g_vm_n++;
     pthread_mutex_unlock(&g_vm_mu);
 }
@@ -332,31 +333,33 @@ int win32_vm_region(uint64_t addr, uint64_t *base, uint64_t *size) {
 
 /* Decommitted pages read back as zero once committed again; garbage collectors rely on it. */
 static void vm_decommit(uint64_t addr, uint64_t size) {
-    uint64_t base = 0, len = 0;
-    if (!win32_vm_region(addr, &base, &len)) return;
+    pthread_mutex_lock(&g_vm_mu);
+    VmRegion *r = NULL;
+    for (size_t i = 0; i < g_vm_n; i++) {
+        if (addr >= g_vm_regs[i].base && addr - g_vm_regs[i].base < g_vm_regs[i].size) {
+            r = &g_vm_regs[i];
+            break;
+        }
+    }
+    if (!r) { pthread_mutex_unlock(&g_vm_mu); return; }
+    uint64_t base = r->base, len = r->size;
     uint64_t lo = addr & ~0xFFFULL;
     uint64_t hi = size ? (addr + size + 0xFFFULL) & ~0xFFFULL : base + len;
-    if (hi > base + len) hi = base + len;
+    if (hi < lo || hi > base + len) hi = base + len;
     uint64_t plo = (lo + 0x3FFFULL) & ~0x3FFFULL, phi = hi & ~0x3FFFULL; /* whole 16 KiB host pages */
     if (plo >= phi || mmap((void *)(uintptr_t)plo, (size_t)(phi - plo), PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
         memset((void *)(uintptr_t)lo, 0, (size_t)(hi - lo));
-        return;
+    } else {
+        memset((void *)(uintptr_t)lo, 0, (size_t)(plo - lo));
+        memset((void *)(uintptr_t)phi, 0, (size_t)(hi - phi));
     }
-    memset((void *)(uintptr_t)lo, 0, (size_t)(plo - lo));
-    memset((void *)(uintptr_t)phi, 0, (size_t)(hi - phi));
-}
-
-static int vm_contains(uint64_t addr) {
-    pthread_mutex_lock(&g_vm_mu);
-    for (size_t i = 0; i < g_vm_n; i++) {
-        if (addr >= g_vm_regs[i].base && addr < g_vm_regs[i].base + g_vm_regs[i].size) {
-            pthread_mutex_unlock(&g_vm_mu);
-            return 1;
-        }
+    if (r->page_prot) {
+        size_t i0 = (size_t)((lo - base) >> 12);
+        size_t i1 = (size_t)((hi - base) >> 12);
+        for (size_t i = i0; i < i1; i++) r->page_prot[i] = (uint8_t)(PROT_READ | PROT_WRITE);
     }
     pthread_mutex_unlock(&g_vm_mu);
-    return 0;
 }
 
 static size_t vm_track_remove(uint64_t base) {
@@ -364,6 +367,7 @@ static size_t vm_track_remove(uint64_t base) {
     for (size_t i = 0; i < g_vm_n; i++) {
         if (g_vm_regs[i].base == base) {
             size_t sz = g_vm_regs[i].size;
+            free(g_vm_regs[i].page_prot);
             g_vm_regs[i] = g_vm_regs[--g_vm_n];
             pthread_mutex_unlock(&g_vm_mu);
             return sz;
@@ -391,14 +395,55 @@ static void w_VirtualAlloc(CPU64 *c, void *ud) {
     sz = (sz + 0x3FFFULL) & ~0x3FFFULL;
 
     /* MEM_COMMIT (0x1000) without MEM_RESERVE (0x2000) inside an already-reserved region. */
-    if ((fl_type & 0x1000) && !(fl_type & 0x2000) && req_addr && vm_contains(req_addr)) {
-        uint64_t pg = (uint64_t)getpagesize();
-        uint64_t base = req_addr & ~0xFFFULL;
-        uint64_t lo = base & ~(pg - 1ULL);
-        uint64_t hi = (base + (req_sz ? req_sz : 0x1000) + pg - 1ULL) & ~(pg - 1ULL);
-        mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), win_prot_to_posix((uint32_t)c->r9));
-        c->rax = base; /* guest pages are 4 KiB: callers check they got what they asked */
-        return;
+    if ((fl_type & 0x1000) && !(fl_type & 0x2000) && req_addr) {
+        pthread_mutex_lock(&g_vm_mu);
+        VmRegion *r = NULL;
+        for (size_t i = 0; i < g_vm_n; i++) {
+            if (req_addr >= g_vm_regs[i].base && req_addr - g_vm_regs[i].base < g_vm_regs[i].size) {
+                r = &g_vm_regs[i];
+                break;
+            }
+        }
+        if (r) {
+            uint64_t pg = (uint64_t)getpagesize();
+            if (pg < 0x1000ULL) pg = 0x1000ULL;
+            uint64_t rbase = r->base, rsize = r->size, rend = rbase + rsize;
+            uint64_t base = req_addr & ~0xFFFULL;
+            uint64_t span = req_sz ? (uint64_t)req_sz : 0x1000ULL;
+            if (span > rend - base) span = rend - base;
+            uint64_t sub_hi = base + ((span + 0xFFFULL) & ~0xFFFULL);
+            if (sub_hi > rend) sub_hi = rend;
+            if (!r->page_prot) {
+                size_t npages = (size_t)(rsize >> 12);
+                r->page_prot = (uint8_t *)malloc(npages);
+                if (r->page_prot) memset(r->page_prot, (uint8_t)(PROT_READ | PROT_WRITE), npages);
+            }
+            int new_prot = win_prot_to_posix((uint32_t)c->r9);
+            uint64_t lo = base & ~(pg - 1ULL);
+            uint64_t hi = (sub_hi + pg - 1ULL) & ~(pg - 1ULL);
+            if (lo < rbase) lo = rbase;
+            if (hi > rend) hi = rend;
+            if (r->page_prot) {
+                size_t i0 = (size_t)((base - rbase) >> 12);
+                size_t i1 = (size_t)((sub_hi - rbase) >> 12);
+                for (size_t i = i0; i < i1; i++) r->page_prot[i] = (uint8_t)new_prot;
+                size_t step = (size_t)(pg >> 12);
+                size_t total_sub = (size_t)(rsize >> 12);
+                for (uint64_t hpg = lo; hpg < hi; hpg += pg) {
+                    size_t s0 = (size_t)((hpg - rbase) >> 12);
+                    size_t s1 = (s0 + step <= total_sub) ? (s0 + step) : total_sub;
+                    int uprot = PROT_NONE;
+                    for (size_t s = s0; s < s1; s++) uprot |= (int)r->page_prot[s];
+                    mprotect((void *)(uintptr_t)hpg, (size_t)((hpg + pg <= rend) ? pg : (rend - hpg)), uprot);
+                }
+            } else {
+                mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), new_prot);
+            }
+            pthread_mutex_unlock(&g_vm_mu);
+            c->rax = base; /* guest pages are 4 KiB: callers check they got what they asked */
+            return;
+        }
+        pthread_mutex_unlock(&g_vm_mu);
     }
 
     /* Windows VirtualAlloc guarantees >=64 KiB alignment; align >=4 MiB requests to 4 MiB
@@ -481,21 +526,80 @@ static int is_host_system_dll(const char *name) {
     return 0;
 }
 
+#define HOST_DLL_MAX 64
+static pthread_mutex_t g_host_dll_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t g_host_dll_pe[HOST_DLL_MAX][4096];
+static char    g_host_dll_names[HOST_DLL_MAX][64];
+static size_t  g_host_dll_n = 0;
+
+static void init_host_pe_hdr(uint8_t pe[4096]) {
+    pe[0] = 'M'; pe[1] = 'Z';
+    pe[0x3C] = 0x80; /* e_lfanew = 0x80 */
+    pe[0x80] = 'P'; pe[0x81] = 'E';
+    pe[0x84] = 0x64; pe[0x85] = 0x86; /* IMAGE_FILE_MACHINE_AMD64 */
+    pe[0x94] = 0xF0;                  /* SizeOfOptionalHeader = 240 */
+    pe[0x98] = 0x0B; pe[0x99] = 0x02; /* IMAGE_NT_OPTIONAL_HDR64_MAGIC */
+    pe[0xD0] = 0x00; pe[0xD1] = 0x10; /* SizeOfImage = 0x1000 */
+}
+
 uint64_t win32_host_hmodule(void) {
     /* Readable minimal PE32+ header so guest code inspecting DOS/NT headers on host DLLs never faults. */
     static uint8_t pe[4096];
     static int inited = 0;
     if (!inited) {
-        pe[0] = 'M'; pe[1] = 'Z';
-        pe[0x3C] = 0x80; /* e_lfanew = 0x80 */
-        pe[0x80] = 'P'; pe[0x81] = 'E';
-        pe[0x84] = 0x64; pe[0x85] = 0x86; /* IMAGE_FILE_MACHINE_AMD64 */
-        pe[0x94] = 0xF0;                  /* SizeOfOptionalHeader = 240 */
-        pe[0x98] = 0x0B; pe[0x99] = 0x02; /* IMAGE_NT_OPTIONAL_HDR64_MAGIC */
-        pe[0xD0] = 0x00; pe[0xD1] = 0x10; /* SizeOfImage = 0x1000 */
+        init_host_pe_hdr(pe);
         inited = 1;
     }
     return (uint64_t)(uintptr_t)pe;
+}
+
+static void norm_host_dll_name(const char *name, char *out, size_t cap) {
+    const char *base = name ? name : "";
+    for (const char *p = base; *p; p++) if (*p == '/' || *p == '\\') base = p + 1;
+    size_t i = 0;
+    for (; base[i] && i + 5 < cap; i++) {
+        char ch = base[i];
+        out[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch + 32) : ch;
+    }
+    out[i] = '\0';
+    if (i > 0 && !strchr(out, '.')) memcpy(out + i, ".dll", 5);
+}
+
+static uint64_t host_dll_hmodule(const char *name) {
+    if (!name || !*name) return win32_host_hmodule();
+    char norm[64];
+    norm_host_dll_name(name, norm, sizeof(norm));
+    pthread_mutex_lock(&g_host_dll_mu);
+    for (size_t i = 0; i < g_host_dll_n; i++) {
+        if (strcmp(g_host_dll_names[i], norm) == 0) {
+            uint64_t h = (uint64_t)(uintptr_t)g_host_dll_pe[i];
+            pthread_mutex_unlock(&g_host_dll_mu);
+            return h;
+        }
+    }
+    uint64_t h = win32_host_hmodule();
+    if (g_host_dll_n < HOST_DLL_MAX) {
+        size_t idx = g_host_dll_n++;
+        init_host_pe_hdr(g_host_dll_pe[idx]);
+        memcpy(g_host_dll_names[idx], norm, sizeof(norm));
+        h = (uint64_t)(uintptr_t)g_host_dll_pe[idx];
+    }
+    pthread_mutex_unlock(&g_host_dll_mu);
+    return h;
+}
+
+static int host_dll_name_from_hmodule(uint64_t hmod, char *out, size_t cap) {
+    if (!hmod) return 0;
+    pthread_mutex_lock(&g_host_dll_mu);
+    for (size_t i = 0; i < g_host_dll_n; i++) {
+        if ((uint64_t)(uintptr_t)g_host_dll_pe[i] == hmod) {
+            snprintf(out, cap, "%s", g_host_dll_names[i]);
+            pthread_mutex_unlock(&g_host_dll_mu);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_host_dll_mu);
+    return 0;
 }
 
 /* GetModuleHandle reports loaded modules only. The Mono runtime is loaded on demand: before the game
@@ -532,7 +636,7 @@ static void w_GetModuleHandleA(CPU64 *c, void *ud) {
         base = rt_find_module_base("shaderapivk.dll");
     if (!base && name && is_host_system_dll(name) && !is_unloaded_mono(name)) {
         remember_host_dll(name);
-        base = win32_host_hmodule();
+        base = host_dll_hmodule(name);
     }
     if (!base && name && getenv("ELF64_TRACE")) {
         fprintf(stderr, "[win32] LoadLibrary/GetModuleHandle('%s') -> NULL (not loaded)\n", name);
@@ -549,7 +653,7 @@ static void w_GetModuleHandleW(CPU64 *c, void *ud) {
         base = rt_find_module_base("shaderapivk.dll");
     if (!base && c->rcx && is_host_system_dll(buf) && !is_unloaded_mono(buf)) {
         remember_host_dll(buf);
-        base = win32_host_hmodule();
+        base = host_dll_hmodule(buf);
     }
     if (!base && c->rcx && getenv("ELF64_TRACE")) {
         fprintf(stderr, "[win32] LoadLibraryW/GetModuleHandleW('%s') -> NULL (not loaded)\n", buf);
@@ -605,9 +709,14 @@ static uint64_t resolve_ordinal_shim(uint64_t hmod, uint32_t ord) {
         "comctl32.dll", "winspool.drv", "dsound.dll", "dinput8.dll",
         "xaudio2_9redist.dll", "xaudio2_8.dll", "xinput1_3.dll", "xinput9_1_0.dll", NULL
     };
-    char key[96];
+    char key[96], hdll[64];
     void *sud = NULL;
     RTShimFn fn = NULL;
+    if (host_dll_name_from_hmodule(hmod, hdll, sizeof(hdll))) {
+        snprintf(key, sizeof(key), "%s!#%u", hdll, ord);
+        fn = rt_find_shim(key, &sud);
+        return fn ? rt_alloc_dynamic_thunk(key, fn, sud) : 0;
+    }
     if (hmod && hmod != win32_host_hmodule()) {
         for (size_t i = 0; i < g_rt_module_count; i++) {
             if (g_rt_modules[i].map_addr == hmod) {
@@ -650,11 +759,13 @@ static void w_GetProcAddress(CPU64 *c, void *ud) {
         return;
     }
     uint64_t host_hm = win32_host_hmodule();
-    if (sym[0] == 'S' && (!c->rcx || c->rcx == host_hm)) {
+    char hdll[64];
+    int is_host = (c->rcx == host_hm) || host_dll_name_from_hmodule(c->rcx, hdll, sizeof(hdll));
+    if (sym[0] == 'S' && (!c->rcx || is_host)) {
         uint64_t st = win32_steam_flat_proc(sym);
         if (st) { c->rax = st; return; }
     }
-    if (c->rcx && c->rcx != host_hm) {
+    if (c->rcx && !is_host) {
         uint64_t mod_exp = rt_lookup_export_in_module(c->rcx, sym);
         if (mod_exp) { c->rax = mod_exp; return; }
         /* Guest module does not export this symbol; do not cross-leak another DLL's export! */
@@ -662,7 +773,7 @@ static void w_GetProcAddress(CPU64 *c, void *ud) {
             if (g_rt_modules[i].map_addr == c->rcx) { c->rax = 0; return; }
         }
     }
-    if (c->rcx == host_hm) {
+    if (is_host) {
         void *sud = NULL;
         RTShimFn fn = rt_find_shim(sym, &sud);
         c->rax = fn ? rt_alloc_dynamic_thunk(sym, fn, sud) : 0;
@@ -1201,8 +1312,7 @@ static void wh_consume_locked(uint64_t h) {
     else if (ho->kind == WH_SEMAPHORE && ho->sem_count > 0) ho->sem_count--;
 }
 
-static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int wait_all, uint32_t ms) {
-    if (count == 0) return 0xFFFFFFFFU;
+static uint32_t wait_handles_locked(const uint64_t *handles, uint32_t count, int wait_all, uint32_t ms) {
     struct timespec deadline;
     int has_timeout = (ms != 0xFFFFFFFFU && ms != 0);
     if (has_timeout) {
@@ -1212,7 +1322,6 @@ static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int w
         if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
     }
 
-    pthread_mutex_lock(&g_wh_mu);
     for (;;) {
         struct timespec now;
         int have_now = 0;
@@ -1268,6 +1377,11 @@ static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int w
                 win32_set_last_error(6U /* ERROR_INVALID_HANDLE */);
                 return 0xFFFFFFFFU;
             }
+            if (rc == EINVAL) {
+                pthread_mutex_unlock(&g_wh_mu);
+                win32_set_last_error(87U /* ERROR_INVALID_PARAMETER */);
+                return 0xFFFFFFFFU;
+            }
             if (rc == ETIMEDOUT && !use_timer_dl) {
                 pthread_mutex_unlock(&g_wh_mu);
                 return 0x102;
@@ -1278,12 +1392,23 @@ static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int w
                 ? pthread_cond_timedwait(&g_wh_cv, &g_wh_mu, eff_dl)
                 : pthread_cond_wait(&g_wh_cv, &g_wh_mu);
             g_wh_multi_waiters--;
+            if (rc == EINVAL) {
+                pthread_mutex_unlock(&g_wh_mu);
+                win32_set_last_error(87U /* ERROR_INVALID_PARAMETER */);
+                return 0xFFFFFFFFU;
+            }
             if (rc == ETIMEDOUT && !use_timer_dl) {
                 pthread_mutex_unlock(&g_wh_mu);
                 return 0x102;
             }
         }
     }
+}
+
+static uint32_t wait_handles_impl(const uint64_t *handles, uint32_t count, int wait_all, uint32_t ms) {
+    if (count == 0) return 0xFFFFFFFFU;
+    pthread_mutex_lock(&g_wh_mu);
+    return wait_handles_locked(handles, count, wait_all, ms);
 }
 
 static void wh_join_if_thread(uint64_t h) {
@@ -1298,6 +1423,37 @@ static void wh_join_if_thread(uint64_t h) {
     }
     pthread_mutex_unlock(&g_wh_mu);
     if (do_join) pthread_join(to_join, NULL);
+}
+
+uint32_t win32_signal_and_wait(uint64_t hsig, uint64_t hwait, uint32_t ms, int alertable) {
+    (void)alertable;
+    g_tls_waited_thread = 0;
+    pthread_mutex_lock(&g_wh_mu);
+    WinHandleObj *so = wh_get(hsig);
+    int signaled = 0;
+    if (so && so->kind == WH_EVENT) {
+        so->ev_signaled = 1;
+        if (so->ev_manual) pthread_cond_broadcast(&so->ev_cv);
+        else               pthread_cond_signal(&so->ev_cv);
+        if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
+        signaled = 1;
+    } else if (so && so->kind == WH_SEMAPHORE && so->sem_count < so->sem_max) {
+        so->sem_count++;
+        pthread_cond_signal(&so->ev_cv);
+        if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
+        signaled = 1;
+    } else if (hsig >= WIN32_HANDLE_MUTEX_BASE && hsig < WIN32_HANDLE_MUTEX_LIMIT) {
+        signaled = 1;
+    }
+    if (!signaled) {
+        uint32_t err = (so && so->kind == WH_SEMAPHORE) ? 298U /* ERROR_TOO_MANY_POSTS */ : 6U /* ERROR_INVALID_HANDLE */;
+        pthread_mutex_unlock(&g_wh_mu);
+        win32_set_last_error(err);
+        return 0xFFFFFFFFU;
+    }
+    uint32_t r = wait_handles_locked(&hwait, 1, 0, ms);
+    if (r == 0 && g_tls_waited_thread) wh_join_if_thread(hwait);
+    return r;
 }
 
 static void w_WaitForSingleObject(CPU64 *c, void *ud) {
@@ -1452,8 +1608,8 @@ static void w_WriteFile(CPU64 *c, void *ud) {
             st = (errno == ENOSPC) ? 112U : (errno == EBADF) ? 6U : (errno == EACCES || errno == EPERM) ? 5U : 1117U;
             win32_set_last_error((uint32_t)st);
         }
-        __atomic_store_n((uint64_t *)(uintptr_t)(ov + 0), st, __ATOMIC_RELEASE);
         W64(ov + 8, n >= 0 ? (uint64_t)n : 0ULL);
+        __atomic_store_n((uint64_t *)(uintptr_t)(ov + 0), st, __ATOMIC_RELEASE);
         uint64_t hev = R64(ov + 24) & ~1ULL;
         if (hev) { CPU64 tmp = {0}; tmp.rcx = hev; w_SetEvent(&tmp, NULL); }
     } else {
