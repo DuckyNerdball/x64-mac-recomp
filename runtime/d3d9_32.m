@@ -84,6 +84,7 @@ typedef struct {
     uint8_t                 is_rt_only;
     uint8_t                 tex_obj_alive;
     __strong id<MTLTexture> mtl_tex;
+    __strong id<MTLTexture> mtl_tex_srgb;
     uint32_t                surf_obj;
 } D3D9Tex;
 
@@ -161,6 +162,7 @@ typedef struct {
     __strong id<MTLDevice>              mtl_dev;
     __strong id<MTLCommandQueue>        mtl_q;
     __strong id<MTLTexture>             mtl_rt;
+    __strong id<MTLTexture>             mtl_rt_srgb;
     __strong id<MTLTexture>             mtl_depth;
     __strong id<MTLTexture>             mtl_dummy_tex;
     __strong id<MTLDepthStencilState>   mtl_dss_off;
@@ -291,6 +293,24 @@ static int d9_fmt_is_depth(uint32_t fmt) {
 }
 static int d9_pf_has_stencil(MTLPixelFormat pf) {
     return pf == MTLPixelFormatDepth32Float_Stencil8;
+}
+static MTLPixelFormat d9_pf_to_srgb(MTLPixelFormat pf) {
+    switch (pf) {
+        case MTLPixelFormatBGRA8Unorm:     return MTLPixelFormatBGRA8Unorm_sRGB;
+        case MTLPixelFormatRGBA8Unorm:     return MTLPixelFormatRGBA8Unorm_sRGB;
+        case MTLPixelFormatBC1_RGBA:       return MTLPixelFormatBC1_RGBA_sRGB;
+        case MTLPixelFormatBC2_RGBA:       return MTLPixelFormatBC2_RGBA_sRGB;
+        case MTLPixelFormatBC3_RGBA:       return MTLPixelFormatBC3_RGBA_sRGB;
+        case MTLPixelFormatBC7_RGBAUnorm:  return MTLPixelFormatBC7_RGBAUnorm_sRGB;
+        default:                           return MTLPixelFormatInvalid;
+    }
+}
+static id<MTLTexture> d9_get_srgb_view(id<MTLTexture> base, __strong id<MTLTexture> *cache, int want_srgb) {
+    if (!base || !want_srgb) return base;
+    MTLPixelFormat spf = d9_pf_to_srgb(base.pixelFormat);
+    if (spf == MTLPixelFormatInvalid) return base;
+    if (!*cache) *cache = [base newTextureViewWithPixelFormat:spf];
+    return *cache ? *cache : base;
 }
 static MTLPixelFormat d9_fmt_to_mtl(uint32_t fmt) {
     switch (fmt) {
@@ -453,10 +473,11 @@ static void d3d9_ensure_metal(int w, int h) {
                                                                                           width:(NSUInteger)w
                                                                                          height:(NSUInteger)h
                                                                                       mipmapped:NO];
-            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
             td.storageMode = MTLStorageModeShared;
             d9_flush_gpu();
             g_d3d9.mtl_rt = [g_d3d9.mtl_dev newTextureWithDescriptor:td];
+            g_d3d9.mtl_rt_srgb = nil;
             MTLTextureDescriptor *zd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                           width:(NSUInteger)w
                                                                                          height:(NSUInteger)h
@@ -523,6 +544,7 @@ static void d9_reclaim_tex_if_unused(uint32_t tid) {
     }
     d9_free_guest(tx->guest_va, tx->guest_cap);
     tx->mtl_tex = nil;
+    tx->mtl_tex_srgb = nil;
     *tx = (D3D9Tex){0};
 }
 static void d9_unk_Release(CPU64 *c, void *ud) {
@@ -673,10 +695,12 @@ static void d9_ensure_tex_mtl(D3D9Tex *tx) {
             td.storageMode = MTLStorageModePrivate;
         } else {
             int can_rt = !d9_fmt_is_bc(tx->fmt) && pf != MTLPixelFormatA8Unorm;
-            td.usage = MTLTextureUsageShaderRead | (can_rt ? MTLTextureUsageRenderTarget : 0);
+            MTLTextureUsage view_u = (d9_pf_to_srgb(pf) != MTLPixelFormatInvalid) ? MTLTextureUsagePixelFormatView : 0;
+            td.usage = MTLTextureUsageShaderRead | (can_rt ? MTLTextureUsageRenderTarget : 0) | view_u;
             td.storageMode = MTLStorageModeShared;
         }
         tx->mtl_tex = [g_d3d9.mtl_dev newTextureWithDescriptor:td];
+        tx->mtl_tex_srgb = nil;
     }
 }
 static void d9s_LockRect(CPU64 *c, void *ud) {
@@ -1048,19 +1072,25 @@ static void d9d_GetBackBuffer(CPU64 *c, void *ud) {
     if (out) { d9_addref_obj(g_d3d9.backbuf_surf_obj); W32(out, g_d3d9.backbuf_surf_obj); }
     c->rax = 0;
 }
-static id<MTLTexture> d9_get_rt_tex(int idx) {
+static id<MTLTexture> d9_get_rt_tex_srgb(int idx, int want_srgb) {
     if (idx < 0 || idx >= D3D9_MAX_MRTS) return nil;
     uint32_t sid = g_d3d9.rt_surf[idx];
-    if (sid == 0U) return (idx == 0) ? g_d3d9.mtl_rt : nil;
+    if (sid == 0U) {
+        if (idx != 0) return nil;
+        return d9_get_srgb_view(g_d3d9.mtl_rt, &g_d3d9.mtl_rt_srgb, want_srgb);
+    }
     if (sid < D3D9_MAX_SURFS && g_d3d9_surfs[sid].used) {
         uint32_t tid = g_d3d9_surfs[sid].tex_id;
-        if (tid == 0U) return g_d3d9.mtl_rt;
+        if (tid == 0U) return d9_get_srgb_view(g_d3d9.mtl_rt, &g_d3d9.mtl_rt_srgb, want_srgb);
         if (tid < D3D9_MAX_TEXS && g_d3d9_texs[tid].used) {
             d9_ensure_tex_mtl(&g_d3d9_texs[tid]);
-            return g_d3d9_texs[tid].mtl_tex;
+            return d9_get_srgb_view(g_d3d9_texs[tid].mtl_tex, &g_d3d9_texs[tid].mtl_tex_srgb, want_srgb);
         }
     }
-    return (idx == 0) ? g_d3d9.mtl_rt : nil;
+    return (idx == 0) ? d9_get_srgb_view(g_d3d9.mtl_rt, &g_d3d9.mtl_rt_srgb, want_srgb) : nil;
+}
+static id<MTLTexture> d9_get_rt_tex(int idx) {
+    return d9_get_rt_tex_srgb(idx, 0);
 }
 static void d9d_SetRenderTarget(CPU64 *c, void *ud) {
     (void)ud;
@@ -2591,10 +2621,11 @@ static id<MTLRenderPipelineState> d9_get_active_pso(int has_depth, MTLPixelForma
     int blend = g_d3d9.render_states[27 /* D3DRS_ALPHABLENDENABLE */] != 0;
     uint32_t sb = g_d3d9.render_states[19 /* D3DRS_SRCBLEND */];
     uint32_t db = g_d3d9.render_states[20 /* D3DRS_DESTBLEND */];
+    int srgb_wr = (g_d3d9.render_states[194 /* D3DRS_SRGBWRITEENABLE */] != 0);
     MTLPixelFormat rt_fmts[D3D9_MAX_MRTS] = {0};
-    id<MTLTexture> rt0 = d9_get_rt_tex(0);
+    id<MTLTexture> rt0 = d9_get_rt_tex_srgb(0, srgb_wr);
     for (int m = 0; m < mrt_cnt && m < D3D9_MAX_MRTS; m++) {
-        id<MTLTexture> rtm = d9_get_rt_tex(m);
+        id<MTLTexture> rtm = d9_get_rt_tex_srgb(m, srgb_wr && m == 0);
         if (!rtm || (rt0 && (rtm.width != rt0.width || rtm.height != rt0.height))) rtm = rt0;
         rt_fmts[m] = rtm ? rtm.pixelFormat : MTLPixelFormatBGRA8Unorm;
     }
@@ -2903,11 +2934,16 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
     if (!pso) { free(verts); return; }
 
     @autoreleasepool {
+        int srgb_wr = (g_d3d9.render_states[194 /* D3DRS_SRGBWRITEENABLE */] != 0);
+        if (srgb_wr && getenv("ELF64_D3D9_TRACE")) {
+            static int once_sw = 0;
+            if (!once_sw) { once_sw = 1; fprintf(stderr, "[D3D9-sRGB] SRGBWRITEENABLE active\n"); }
+        }
         id<MTLCommandBuffer> cb = [g_d3d9.mtl_q commandBuffer];
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         for (int m = 0; m < ps_mrt; m++) {
-            id<MTLTexture> rtm = d9_get_rt_tex(m);
-            if (!rtm || rtm.width != rt0.width || rtm.height != rt0.height) rtm = rt0;
+            id<MTLTexture> rtm = d9_get_rt_tex_srgb(m, srgb_wr && m == 0);
+            if (!rtm || rtm.width != rt0.width || rtm.height != rt0.height) rtm = d9_get_rt_tex_srgb(0, srgb_wr);
             rp.colorAttachments[(NSUInteger)m].texture = rtm;
             rp.colorAttachments[(NSUInteger)m].loadAction = MTLLoadActionLoad;
             rp.colorAttachments[(NSUInteger)m].storeAction = MTLStoreActionStore;
@@ -2965,8 +3001,14 @@ static void d9_submit_draw(uint32_t ptype, uint32_t pcnt, const uint8_t *vbase, 
         [enc setFragmentBytes:g_d3d9.ps_const_b length:sizeof(g_d3d9.ps_const_b) atIndex:5];
         for (int s = 0; s < D3D9_MAX_STAGES; s++) {
             uint32_t tid = g_d3d9.bound_tex[s];
+            int want_srgb = (g_d3d9.samp_states[s][11 /* D3DSAMP_SRGBTEXTURE */] != 0);
+            if (want_srgb && getenv("ELF64_D3D9_TRACE")) {
+                static int once_st = 0;
+                if (!once_st) { once_st = 1; fprintf(stderr, "[D3D9-sRGB] SRGBTEXTURE active on stage %d\n", s); }
+            }
             id<MTLTexture> t = (tid >= 1U && tid < D3D9_MAX_TEXS && g_d3d9_texs[tid].used && g_d3d9_texs[tid].mtl_tex)
-                               ? g_d3d9_texs[tid].mtl_tex : g_d3d9.mtl_dummy_tex;
+                               ? d9_get_srgb_view(g_d3d9_texs[tid].mtl_tex, &g_d3d9_texs[tid].mtl_tex_srgb, want_srgb)
+                               : g_d3d9.mtl_dummy_tex;
             if (t) [enc setFragmentTexture:t atIndex:(NSUInteger)s];
             id<MTLSamplerState> smp = d9_get_sampler(s);
             if (smp) [enc setFragmentSamplerState:smp atIndex:(NSUInteger)s];
