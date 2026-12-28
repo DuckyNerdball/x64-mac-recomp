@@ -1225,6 +1225,50 @@ int main(void) {
     fn_sow(&g_cpu, NULL); assert(g_cpu.rax == 0);
     g_cpu.rcx = h_ev; fn_cls(&g_cpu, NULL);
 
+    /* 10h. Bug-hunt regressions: distinct host HMODULE ordinals, _Thrd_id == GetCurrentThreadId,
+     * _sopen_s missing file, VS >15 buffer slots prioritizing CBs over excess SRV buffers. */
+    call_shim("LoadLibraryA", (uint64_t)(uintptr_t)"oleaut32.dll", 0, 0, 0, 0);
+    uint64_t h_oleaut = g_cpu.rax;
+    call_shim("LoadLibraryA", (uint64_t)(uintptr_t)"ws2_32.dll", 0, 0, 0, 0);
+    uint64_t h_ws2 = g_cpu.rax;
+    assert(h_oleaut != 0 && h_ws2 != 0 && h_oleaut != h_ws2);
+    call_shim("GetProcAddress", h_oleaut, 2, 0, 0, 0);
+    uint64_t p_oleaut2 = g_cpu.rax;
+    call_shim("GetProcAddress", h_ws2, 2, 0, 0, 0);
+    uint64_t p_ws2_2 = g_cpu.rax;
+    assert(p_oleaut2 != 0 && p_ws2_2 != 0 && p_oleaut2 != p_ws2_2);
+
+    call_shim("GetCurrentThreadId", 0, 0, 0, 0, 0);
+    uint32_t win_tid = (uint32_t)g_cpu.rax;
+    call_shim("_Thrd_id", 0, 0, 0, 0, 0);
+    assert((uint32_t)g_cpu.rax == win_tid);
+
+    int sopen_fh = 12345;
+    call_shim("_sopen_s", (uint64_t)(uintptr_t)&sopen_fh, (uint64_t)(uintptr_t)"/nonexistent_x64_recomp_test_file", 0, 0, 0);
+    assert(g_cpu.rax != 0 && sopen_fh == -1);
+
+    uint32_t vs_ov_toks[2 + 2 * 3 + 14 * 4 + 1];
+    size_t vi = 0;
+    vs_ov_toks[vi++] = 0x00010050U; vs_ov_toks[vi++] = 0U;
+    for (uint32_t k = 0; k < 2; k++) {
+        vs_ov_toks[vi++] = (3U << 24) | 161U; vs_ov_toks[vi++] = 0x00107000U; vs_ov_toks[vi++] = k; /* DCL_RESOURCE_RAW t0..t1 */
+    }
+    for (uint32_t k = 0; k < 14; k++) {
+        vs_ov_toks[vi++] = (4U << 24) | 89U; vs_ov_toks[vi++] = 0x00208000U; vs_ov_toks[vi++] = k; vs_ov_toks[vi++] = 1U;
+    }
+    vs_ov_toks[vi++] = (1U << 24) | 62U;
+    vs_ov_toks[1] = (uint32_t)vi;
+    uint8_t vs_ov_dxbc[400];
+    memset(vs_ov_dxbc, 0, sizeof(vs_ov_dxbc));
+    memcpy(vs_ov_dxbc, "DXBC", 4);
+    W32((uint64_t)(uintptr_t)vs_ov_dxbc + 28, 1);
+    W32((uint64_t)(uintptr_t)vs_ov_dxbc + 32, 36);
+    memcpy(vs_ov_dxbc + 36, "SHEX", 4);
+    W32((uint64_t)(uintptr_t)vs_ov_dxbc + 40, (uint32_t)(vi * 4));
+    memcpy(vs_ov_dxbc + 44, vs_ov_toks, vi * 4);
+    assert(dxbc_to_msl(vs_ov_dxbc, 44 + vi * 4, &tr) == 0 && tr.cb_buf_n == 14 && tr.srv_buf_n == 1);
+    free(tr.msl_source);
+
     /* 11. Dynamic x86_64 thunk fallback, VEH + RtlCaptureContext, POSIX DNS, thread cleanup, CRC32C */
     uint8_t thunk1[32] = {
         0x48, 0x83, 0xE9, 0x10, /* sub rcx, 0x10 */
