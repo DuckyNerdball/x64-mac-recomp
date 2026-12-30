@@ -181,10 +181,11 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
         rel_rva, rel_sz = data_dirs[5]
         has_reloc = False
         if rel_rva and rel_sz:
-            pos, end = rel_rva, rel_rva + rel_sz
+            pos = rel_rva
+            end = min(rel_rva + rel_sz, len(mem))
             while pos + 8 <= end:
                 page_rva, blk_sz = struct.unpack_from("<II", mem, pos)
-                if blk_sz < 8:
+                if blk_sz < 8 or pos + blk_sz > end:
                     break
                 for i in range((blk_sz - 8) // 2):
                     ent = struct.unpack_from("<H", mem, pos + 8 + i * 2)[0]
@@ -206,14 +207,22 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
 
         # Exports
         exports: Dict[str, int] = {}
+        forwarders: Dict[str, str] = {}
         exp_rva, exp_sz = data_dirs[0]
         if exp_rva and exp_sz and exp_rva + 40 <= len(mem):
             ord_base, nfuncs, nnames, fn_rva, nm_rva, ord_rva = struct.unpack_from("<IIIIII", mem, exp_rva + 16)
             if fn_rva + nfuncs * 4 <= len(mem):
                 for oi in range(nfuncs):
                     frva = struct.unpack_from("<I", mem, fn_rva + oi * 4)[0]
-                    if frva and not (exp_rva <= frva < exp_rva + exp_sz):
-                        exports.setdefault(f"#{ord_base + oi}", base + frva)
+                    if not frva:
+                        continue
+                    ok = f"#{ord_base + oi}"
+                    if exp_rva <= frva < exp_rva + exp_sz:
+                        fwd = read_cstr(mem, frva)
+                        if fwd:
+                            forwarders.setdefault(ok, fwd)
+                    else:
+                        exports.setdefault(ok, base + frva)
             for i in range(nnames):
                 if nm_rva + (i + 1) * 4 > len(mem) or ord_rva + (i + 1) * 2 > len(mem):
                     break
@@ -221,9 +230,18 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
                 oi = struct.unpack_from("<H", mem, ord_rva + i * 2)[0]
                 if oi < nfuncs and fn_rva + (oi + 1) * 4 <= len(mem):
                     frva = struct.unpack_from("<I", mem, fn_rva + oi * 4)[0]
-                    if exp_rva <= frva < exp_rva + exp_sz:
-                        continue
                     ename = read_cstr(mem, nrva)
+                    if not frva or not ename:
+                        continue
+                    if exp_rva <= frva < exp_rva + exp_sz:
+                        fwd = read_cstr(mem, frva)
+                        if fwd:
+                            forwarders[ename] = fwd
+                            if "@" in ename and not ename.startswith("?"):
+                                head, tail = ename.rsplit("@", 1)
+                                if tail.isdigit():
+                                    forwarders.setdefault(head.removeprefix("_"), fwd)
+                        continue
                     exports[ename] = base + frva
                     if "@" in ename and not ename.startswith("?"):
                         head, tail = ename.rsplit("@", 1)
@@ -259,6 +277,7 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
             "reloc_raw": reloc_raw,
             "data_dirs": data_dirs,
             "exports": exports,
+            "forwarders": forwarders,
             "tls_cbs": tls_cbs,
             "rel_code_roots": rel_code_roots,
             "exec_ranges": exec_ranges,
@@ -268,15 +287,67 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
 
     # Resolve 32-bit standard and delay-load IAT/ILT imports across loaded modules + host thunks
     exp_by_dll: Dict[str, Dict[str, int]] = {}
+    fwd_by_dll: Dict[str, Dict[str, str]] = {}
     mod_key_by_alias: Dict[str, str] = {}
     for m in loaded:
         dk = m["name"].lower()
         exp_by_dll[dk] = m["exports"]
+        fwd_by_dll[dk] = m["forwarders"]
         mod_key_by_alias[dk] = dk
         if dk.endswith(".dll"):
             exp_by_dll[dk[:-4]] = m["exports"]
+            fwd_by_dll[dk[:-4]] = m["forwarders"]
             mod_key_by_alias[dk[:-4]] = dk
     guest_deps: Dict[str, List[str]] = {m["name"].lower(): [] for m in loaded}
+
+    def _norm_sym32(sym: str) -> str:
+        if "@" in sym and not sym.startswith("?"):
+            head, tail = sym.rsplit("@", 1)
+            if tail.isdigit():
+                return head.removeprefix("_")
+        return sym
+
+    def _resolve_fwd32(fwd: str, depth: int, allow_thunk: bool) -> Optional[int]:
+        if "." not in fwd:
+            return None
+        fdll, fsym = fwd.rsplit(".", 1)
+        if not fdll.lower().endswith(".dll"):
+            fdll += ".dll"
+        if not fsym:
+            return None
+        return _resolve_pe32_import(fdll, fsym, depth + 1, allow_thunk)
+
+    def _resolve_pe32_import(dll: str, sym: str, depth: int = 0, allow_thunk: bool = True) -> Optional[int]:
+        if depth > 6:
+            raise ValueError(f"cyclic PE32 forwarder for {dll}!{sym}")
+        dk = dll.lower()
+        alt = dk[:-4] if dk.endswith(".dll") else dk
+        key = dk if dk in exp_by_dll else (alt if alt in exp_by_dll else None)
+        sym_norm = _norm_sym32(sym)
+        if key is not None:
+            tbl = exp_by_dll[key]
+            ftbl = fwd_by_dll[key]
+            if sym in tbl:
+                return tbl[sym]
+            if sym_norm in tbl:
+                return tbl[sym_norm]
+            if sym in ftbl:
+                return _resolve_fwd32(ftbl[sym], depth, allow_thunk)
+            if sym_norm in ftbl:
+                return _resolve_fwd32(ftbl[sym_norm], depth, allow_thunk)
+        if not allow_thunk:
+            return None
+        return alloc_thunk(dll, sym_norm)
+
+    for m in loaded:
+        for ename, fwd in m["forwarders"].items():
+            if ename not in m["exports"]:
+                try:
+                    addr = _resolve_fwd32(fwd, 0, False)
+                except ValueError:
+                    continue
+                if addr is not None:
+                    m["exports"][ename] = addr
 
     for m in loaded:
         mem = m["mem"]
@@ -287,7 +358,6 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
             dep = mod_key_by_alias.get(dk) or (mod_key_by_alias.get(dk[:-4]) if dk.endswith(".dll") else None)
             if dep and dep not in guest_deps[mkey]:
                 guest_deps[mkey].append(dep)
-            tbl = exp_by_dll.get(dk) or (exp_by_dll.get(dk[:-4]) if dk.endswith(".dll") else None) or {}
             idx = 0
             while src_rva + idx * 4 + 4 <= len(mem) and iat_rva + idx * 4 + 4 <= len(mem):
                 ent = struct.unpack_from("<I", mem, src_rva + idx * 4)[0]
@@ -296,15 +366,8 @@ def prepare_pe32_modules(pe_paths: List[str], out_dir: str) -> dict:
                 if ent & 0x80000000:
                     sym = f"#{ent & 0xFFFF}"
                 else:
-                    sym = read_cstr(mem, (ent & 0x7FFFFFFF) + 2)
-                    if "@" in sym and not sym.startswith("?"):
-                        # Normalize Win32 stdcall decoration 'ExitProcess@4' -> 'ExitProcess'
-                        head, tail = sym.rsplit("@", 1)
-                        if tail.isdigit():
-                            sym = head.removeprefix("_")
-                target = tbl.get(sym)
-                if target is None:
-                    target = alloc_thunk(dll, sym)
+                    sym = _norm_sym32(read_cstr(mem, (ent & 0x7FFFFFFF) + 2))
+                target = _resolve_pe32_import(dll, sym)
                 struct.pack_into("<I", mem, iat_rva + idx * 4, target & 0xFFFFFFFF)
                 idx += 1
 

@@ -32,6 +32,7 @@ S_NON_LAZY_SYMBOL_POINTERS = 0x6
 S_LAZY_SYMBOL_POINTERS = 0x7
 S_SYMBOL_STUBS = 0x8
 S_MOD_INIT_FUNC_POINTERS = 0x9
+S_INIT_FUNC_OFFSETS = 0x16
 
 MODULE_BASE_START = 0x7000000000
 THUNK_BASE = 0x7F00000000
@@ -312,49 +313,64 @@ def prepare_macho64_modules(paths: List[str], out_dir: str) -> dict:
                 if seg_info_off == 0:
                     continue
                 sib = sbase + seg_info_off
-                (_sz, page_size, ptr_fmt, seg_off, _max_vp, page_cnt) = struct.unpack_from("<IHHQI H", raw, sib)
+                seg_sz, page_size, ptr_fmt, seg_off, _max_vp, page_cnt = struct.unpack_from("<IHHQI H", raw, sib)
+                seg_end = min(sib + seg_sz, len(raw)) if seg_sz >= 22 else len(raw)
                 for pi in range(page_cnt):
+                    if sib + 22 + (pi + 1) * 2 > seg_end:
+                        break
                     pstart = struct.unpack_from("<H", raw, sib + 22 + pi * 2)[0]
-                    if pstart == 0xFFFF or (pstart & 0x8000):
+                    if pstart == 0xFFFF:
                         continue
-                    cur = seg_off + pi * page_size + pstart
-                    # Map file offset -> guest memory offset via matching segment
-                    seg_match = next(
-                        (s for s in load_segs if s["fileoff"] <= cur < s["fileoff"] + s["filesize"]),
-                        None,
-                    )
-                    if seg_match is None:
-                        continue
-                    mem_delta = (seg_match["vmaddr"] - min_va) - seg_match["fileoff"]
-                    for _guard in range(65536):
-                        moff = cur + mem_delta
-                        if moff < 0 or moff + 8 > len(mem):
-                            break
-                        val = struct.unpack_from("<Q", mem, moff)[0]
-                        is_bind = (val >> 63) & 1
-                        nxt = (val >> 51) & 0xFFF
-                        if is_bind:
-                            ordinal = val & 0xFFFFFF
-                            inline_add = (val >> 24) & 0xFF
-                            if ordinal < len(chained_syms):
-                                sname, sym_add = chained_syms[ordinal]
-                                target = resolve_import(sname) + sym_add + inline_add
+                    if pstart & 0x8000:
+                        starts: List[int] = []
+                        oi = pstart & 0x7FFF
+                        while sib + 22 + (oi + 1) * 2 <= seg_end:
+                            sub = struct.unpack_from("<H", raw, sib + 22 + oi * 2)[0]
+                            starts.append(sub & 0x7FFF)
+                            if sub & 0x8000:
+                                break
+                            oi += 1
+                    else:
+                        starts = [pstart]
+                    for st in starts:
+                        cur = seg_off + pi * page_size + st
+                        # Map file offset -> guest memory offset via matching segment
+                        seg_match = next(
+                            (s for s in load_segs if s["fileoff"] <= cur < s["fileoff"] + s["filesize"]),
+                            None,
+                        )
+                        if seg_match is None:
+                            continue
+                        mem_delta = (seg_match["vmaddr"] - min_va) - seg_match["fileoff"]
+                        for _guard in range(65536):
+                            moff = cur + mem_delta
+                            if moff < 0 or moff + 8 > len(mem):
+                                break
+                            val = struct.unpack_from("<Q", mem, moff)[0]
+                            is_bind = (val >> 63) & 1
+                            nxt = (val >> 51) & 0xFFF
+                            if is_bind:
+                                ordinal = val & 0xFFFFFF
+                                inline_add = (val >> 24) & 0xFF
+                                if ordinal < len(chained_syms):
+                                    sname, sym_add = chained_syms[ordinal]
+                                    target = resolve_import(sname) + sym_add + inline_add
+                                    struct.pack_into("<Q", mem, moff, target & 0xFFFFFFFFFFFFFFFF)
+                            else:
+                                raw_t = val & 0xFFFFFFFFF
+                                if ptr_fmt == 6:  # DYLD_CHAINED_PTR_64_OFFSET (offset from text_vmaddr)
+                                    target = base + (text_vmaddr - min_va) + raw_t
+                                else:  # DYLD_CHAINED_PTR_64 (absolute vmaddr)
+                                    target = raw_t + vma_delta
                                 struct.pack_into("<Q", mem, moff, target & 0xFFFFFFFFFFFFFFFF)
-                        else:
-                            raw_t = val & 0xFFFFFFFFF
-                            if ptr_fmt == 6:  # DYLD_CHAINED_PTR_64_OFFSET (offset from text_vmaddr)
-                                target = base + (text_vmaddr - min_va) + raw_t
-                            else:  # DYLD_CHAINED_PTR_64 (absolute vmaddr)
-                                target = raw_t + vma_delta
-                            struct.pack_into("<Q", mem, moff, target & 0xFFFFFFFFFFFFFFFF)
-                            if in_exec(target):
-                                code_roots.append(target)
-                        if nxt == 0:
-                            break
-                        cur += nxt * 4
+                                if in_exec(target):
+                                    code_roots.append(target)
+                            if nxt == 0:
+                                break
+                            cur += nxt * 4
 
     # Fallback / supplement: classic LC_DYSYMTAB indirect pointers (__got / __nl_symbol_ptr / __la_symbol_ptr)
-    if dysymtab_info and syms:
+    if not chained_info and dysymtab_info and syms:
         ind_off, nind = dysymtab_info
         for sec in sections:
             stype = sec["flags"] & 0xFF
@@ -372,10 +388,11 @@ def prepare_macho64_modules(paths: List[str], out_dir: str) -> dict:
                                     target = resolve_import(syms[si][0])
                                     struct.pack_into("<Q", mem, moff, target & 0xFFFFFFFFFFFFFFFF)
 
-    # Collect __mod_init_func C/C++ initializers (already rebased by chained fixups above)
+    # Collect __mod_init_func / __init_offsets C/C++ initializers (already rebased by chained fixups above)
     init_array: List[int] = []
     for sec in sections:
-        if (sec["flags"] & 0xFF) == S_MOD_INIT_FUNC_POINTERS:
+        stype = sec["flags"] & 0xFF
+        if stype == S_MOD_INIT_FUNC_POINTERS:
             cnt = sec["size"] // 8
             for i in range(cnt):
                 moff = (sec["addr"] + i * 8) - min_va
@@ -384,6 +401,16 @@ def prepare_macho64_modules(paths: List[str], out_dir: str) -> dict:
                     if min_va <= fn < max_va:
                         fn += vma_delta
                         struct.pack_into("<Q", mem, moff, fn)
+                    if in_exec(fn):
+                        init_array.append(fn)
+                        code_roots.append(fn)
+        elif stype == S_INIT_FUNC_OFFSETS:
+            cnt = sec["size"] // 4
+            for i in range(cnt):
+                moff = (sec["addr"] + i * 4) - min_va
+                if 0 <= moff <= len(mem) - 4:
+                    rel = struct.unpack_from("<I", mem, moff)[0]
+                    fn = text_vmaddr + rel + vma_delta
                     if in_exec(fn):
                         init_array.append(fn)
                         code_roots.append(fn)

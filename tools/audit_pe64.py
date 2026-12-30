@@ -34,6 +34,7 @@ def collect_implemented_shims() -> Set[str]:
     pat = re.compile(r'(?:REG|rt_register_shim)\(\s*"([^"]+)"')
     pat_tbl = re.compile(r'\{\s*LIB_[A-Z0-9_]+\s*,\s*"([^"]+)"')
     pat_gl = re.compile(r'\{\s*"(gl[A-Z]\w*)"\s*,\s*sh_gl')
+    pat_vk = re.compile(r'\{\s*"(vk[A-Z]\w*)"\s*,\s*vk_tramp_')
     for fn in os.listdir(RUNTIME_DIR):
         if fn in ("libc64.c", "sdl2_64.c"):
             continue
@@ -43,12 +44,14 @@ def collect_implemented_shims() -> Set[str]:
                 shims.update(pat.findall(txt))
                 shims.update(pat_tbl.findall(txt))
                 shims.update(pat_gl.findall(txt))
+                shims.update(pat_vk.findall(txt))
     return shims
 
 
 def collect_pe_files(target: str, main_exe: str | None = None) -> List[str]:
     if os.path.isfile(target):
         return [os.path.abspath(target)]
+    import recomp_exe
     exes, dlls = [], []
     for name in sorted(os.listdir(target)):
         full = os.path.join(target, name)
@@ -63,14 +66,29 @@ def collect_pe_files(target: str, main_exe: str | None = None) -> List[str]:
         exes = [p for p in exes if os.path.basename(p).lower() == main_exe.lower()] + [
             p for p in exes if os.path.basename(p).lower() != main_exe.lower()
         ]
-    ordered = (exes[:1] if exes else []) + dlls
+    main = exes[0] if exes else None
+    main_info = recomp_exe.inspect_pe(main) if main else None
+    ref_pe32: bool | None = main_info.is_pe32 if (main_info and (main_info.is_pe32 or main_info.is_pe64)) else None
+    filtered_dlls = []
+    for p in dlls:
+        if recomp_exe.is_host_shimmed_dll(os.path.basename(p)):
+            continue
+        dinfo = recomp_exe.inspect_pe(p)
+        if dinfo.is_managed_il or not (dinfo.is_pe32 or dinfo.is_pe64):
+            continue
+        if ref_pe32 is None:
+            ref_pe32 = dinfo.is_pe32
+        elif dinfo.is_pe32 != ref_pe32:
+            continue
+        filtered_dlls.append(p)
+    ordered = ([main] if main else []) + filtered_dlls
     if not ordered:
         raise FileNotFoundError(f"no .exe/.dll found in {target}")
     return ordered
 
 
-def audit_target(target: str, main_exe: str | None = None, lift_audit: bool = False) -> dict:
-    pes = collect_pe_files(target, main_exe=main_exe)
+def audit_target(target: str | List[str], main_exe: str | None = None, lift_audit: bool = False) -> dict:
+    pes = [os.path.abspath(p) for p in target] if isinstance(target, (list, tuple)) else collect_pe_files(target, main_exe=main_exe)
     impl_shims = collect_implemented_shims()
 
     with tempfile.TemporaryDirectory(prefix="pe64_audit_") as tmp:

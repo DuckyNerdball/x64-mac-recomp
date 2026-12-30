@@ -39,6 +39,17 @@ def resolve_vst2_binary(path: str) -> str:
     path = os.path.abspath(path)
     if os.path.isdir(path):
         macos_dir = os.path.join(path, "Contents", "MacOS")
+        info_plist = os.path.join(path, "Contents", "Info.plist")
+        if os.path.isfile(info_plist):
+            try:
+                with open(info_plist, "rb") as f:
+                    cf_exec = plistlib.load(f).get("CFBundleExecutable")
+                if isinstance(cf_exec, str) and cf_exec and os.path.basename(cf_exec) == cf_exec:
+                    fp = os.path.join(macos_dir, cf_exec)
+                    if os.path.isfile(fp) and os.access(fp, os.X_OK):
+                        return fp
+            except Exception:
+                pass
         if os.path.isdir(macos_dir):
             for fn in sorted(os.listdir(macos_dir)):
                 fp = os.path.join(macos_dir, fn)
@@ -89,7 +100,7 @@ def build_vst2_au(
     kind = prep32.detect_binary_kind(bin_path)
     if kind == "macho64":
         machoprep64.prepare_macho64_modules([bin_path], prep_dir)
-    elif kind == "pe64" or build64.is_pe_file(bin_path):
+    elif kind == "pe64":
         peprep64.prepare_pe_modules([bin_path], prep_dir)
     else:
         raise RuntimeError(f"Unsupported VST2 binary kind '{kind}' for {bin_path} (expected PE64 .dll or Mach-O x86_64 .vst)")

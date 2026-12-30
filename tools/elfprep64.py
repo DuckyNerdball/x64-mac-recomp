@@ -547,7 +547,9 @@ def prepare_modules(elf_paths: List[str], out_dir: str) -> dict:
         mod_exports = {}
         for sym in mod.dynsyms:
             if sym.name and sym.shndx != SHN_UNDEF and sym.bind in (STB_GLOBAL, STB_WEAK, STB_GNU_UNIQUE):
-                mod_exports[sym.name] = mod.base + sym.value
+                mod_exports[sym.name] = (
+                    sym.value if (sym.stype == STT_TLS or sym.shndx == 0xFFF1) else (mod.base + sym.value)
+                )
 
         mod_layouts.append({
             "name": mod.name,

@@ -317,12 +317,22 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
                 else:
                     mod.exports[sname] = base + fn_rva
 
-    # Parse TLS Directory (addresses already relocated via .reloc!)
+    # Parse TLS Directory (already relocated if .reloc is present; otherwise rebase manually)
     tls_rva, tls_sz = data_dirs[DIR_TLS]
     if tls_rva and tls_sz >= 32 and tls_rva + 32 <= len(mod.mem):
         start_va, end_va, idx_va, cb_va = struct.unpack_from("<QQQQ", mod.mem, tls_rva)
         zero_fill = struct.unpack_from("<I", mod.mem, tls_rva + 32)[0] if tls_sz >= 36 and tls_rva + 36 <= len(mod.mem) else 0
-        if end_va > start_va:
+        rebase_tls = not mod.has_reloc and mod.vma_delta != 0
+        if rebase_tls:
+            if start_va:
+                start_va = (start_va + mod.vma_delta) & 0xFFFFFFFFFFFFFFFF
+            if end_va:
+                end_va = (end_va + mod.vma_delta) & 0xFFFFFFFFFFFFFFFF
+            if idx_va:
+                idx_va = (idx_va + mod.vma_delta) & 0xFFFFFFFFFFFFFFFF
+            if cb_va:
+                cb_va = (cb_va + mod.vma_delta) & 0xFFFFFFFFFFFFFFFF
+        if start_va and end_va > start_va:
             mod.tls_vaddr = start_va
             mod.tls_size = end_va - start_va
         mod.tls_zero_fill = zero_fill
@@ -333,6 +343,8 @@ def parse_pe64(path: str, base_cursor: int, is_main: bool) -> Tuple[PeModule, in
                 fn = mod.r64(cb_rva)
                 if fn == 0:
                     break
+                if rebase_tls:
+                    fn = (fn + mod.vma_delta) & 0xFFFFFFFFFFFFFFFF
                 mod.tls_callbacks.append(fn)
                 cb_rva += 8
 
@@ -360,7 +372,7 @@ def prepare_pe_modules(pe_paths: List[str], out_dir: str) -> dict:
     def _resolve_fwd(fwd: str, depth: int, allow_thunk: bool) -> int:
         if "." not in fwd:
             return 0
-        fdll, fsym = fwd.split(".", 1)
+        fdll, fsym = fwd.rsplit(".", 1)
         if not fdll.lower().endswith(".dll"):
             fdll += ".dll"
         if fsym.startswith("#"):

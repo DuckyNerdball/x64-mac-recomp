@@ -204,7 +204,8 @@ def clone_tree_deref(src_root: str, dst_root: str, skip_rel: Set[str], allow_ext
 
 
 def otool_deps(path: str) -> List[str]:
-    out = subprocess.check_output(["otool", "-L", path], text=True)
+    r = subprocess.run(["otool", "-arch", "arm64", "-L", path], capture_output=True, text=True)
+    out = r.stdout if r.returncode == 0 else subprocess.check_output(["otool", "-L", path], text=True)
     deps: List[str] = []
     for line in out.splitlines()[1:]:
         p = line.strip().split(" (", 1)[0]
@@ -282,12 +283,18 @@ def bundle_dylibs(bin_dst: str, frameworks_dir: str, extra_seeds: Iterable[str])
         if not os.path.exists(lp) and os.path.exists(os.path.join(frameworks_dir, target)):
             os.symlink(target, lp)
 
+    copied_bases = set(real_to_base.values())
     for dep in otool_deps(bin_dst):
         db = os.path.basename(dep)
         target = alias_links.get(db, db)
-        subprocess.check_call(
-            ["install_name_tool", "-change", dep, f"@executable_path/../Frameworks/{target}", bin_dst]
-        )
+        if target in copied_bases:
+            subprocess.check_call(
+                ["install_name_tool", "-change", dep, f"@executable_path/../Frameworks/{target}", bin_dst]
+            )
+        elif db in copied_bases:
+            subprocess.check_call(
+                ["install_name_tool", "-change", dep, f"@executable_path/../Frameworks/{db}", bin_dst]
+            )
 
     return len(real_to_base)
 
@@ -328,7 +335,10 @@ def package_app(
             apfs_clone_file(os.path.join(prep_dir, fn), os.path.join(img_dir, fn))
             n_img += 1
 
+    exec_name = "".join(ch for ch in name if ch.isalnum()) or "AppLauncher"
     bin_name = os.path.basename(binary)
+    if bin_name.lower() == exec_name.lower():
+        bin_name = f"{bin_name}.bin"
     bin_dst = os.path.join(macos, bin_name)
     shutil.copy2(binary, bin_dst)
     os.chmod(bin_dst, 0o755)
@@ -352,7 +362,6 @@ def package_app(
     with open(os.path.join(resources, "fonts.conf"), "w") as f:
         f.write(FONTS_CONF)
 
-    exec_name = "".join(ch for ch in name if ch.isalnum()) or "AppLauncher"
     esc_name = xml_escape(name)
     esc_bundle_id = xml_escape(bundle_id)
     with open(os.path.join(contents, "Info.plist"), "w") as f:
@@ -436,7 +445,12 @@ def package_app(
             os.unlink(dmg_path)
         with tempfile.TemporaryDirectory(prefix="elf64_dmg_") as stage:
             app_name = os.path.basename(app_path)
-            subprocess.check_call(["cp", "-cR", app_path, os.path.join(stage, app_name)])
+            dst_app = os.path.join(stage, app_name)
+            r = subprocess.run(["cp", "-cR", app_path, dst_app], capture_output=True)
+            if r.returncode != 0:
+                if os.path.exists(dst_app):
+                    shutil.rmtree(dst_app)
+                shutil.copytree(app_path, dst_app, symlinks=True)
             os.symlink("/Applications", os.path.join(stage, "Applications"))
             subprocess.check_call([
                 "hdiutil", "create", "-volname", name,

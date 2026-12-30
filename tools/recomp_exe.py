@@ -24,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -99,6 +100,23 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 
+static bool CollectHfa(Type t, ref Type elem, ref int count, int depth) {
+    if (depth > 8 || count > 4) return false;
+    if (t == typeof(float)) {
+        if (elem == null) elem = t;
+        else if (elem != t) return false;
+        count++;
+        return count <= 4;
+    }
+    if (!t.IsValueType || t.IsPrimitive || t.IsEnum || t.IsPointer || t.IsByRef || t.IsFunctionPointer) return false;
+    var flds = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+    if (flds.Length == 0) return false;
+    foreach (var f in flds) {
+        if (!CollectHfa(f.FieldType, ref elem, ref count, depth + 1)) return false;
+    }
+    return true;
+}
+
 static object DescribeType(Type t) {
     if (t == typeof(void)) return new { kind = "void", size = 0, signed = false, hfa = "" };
     if (t.IsPointer || t.IsByRef) return new { kind = "ptr", size = 8, signed = false, hfa = "" };
@@ -118,12 +136,12 @@ static object DescribeType(Type t) {
     if (t.IsValueType) {
         int sz = 0;
         try { sz = Marshal.SizeOf(t); } catch { sz = 8; }
-        var flds = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
         string hfa = "";
-        if (flds.Length >= 2 && flds.Length <= 4) {
-            bool allFloat = true;
-            foreach (var f in flds) if (f.FieldType != typeof(float)) { allFloat = false; break; }
-            if (allFloat && sz == flds.Length * 4) hfa = "f" + flds.Length;
+        Type hfaElem = null;
+        int hfaCount = 0;
+        // shortcut: emit float HFAs only; gen_godot_dotnet64.py lacks d2..d4 and omits GdBytes* when hfa is set.
+        if (CollectHfa(t, ref hfaElem, ref hfaCount, 0) && hfaElem == typeof(float) && hfaCount >= 2 && hfaCount <= 4 && sz == hfaCount * 4) {
+            hfa = "f" + hfaCount;
         }
         return new { kind = "struct", size = sz, signed = false, hfa = hfa };
     }
@@ -521,23 +539,24 @@ def analyze_exe(exe_path: str) -> ExePlan:
                         scan_dirs.append(dp)
 
     seen_dlls: Set[str] = set()
-    for d in scan_dirs:
-        for fn in sorted(os.listdir(d)):
-            if not fn.lower().endswith(".dll"):
-                continue
-            low = fn.lower()
-            if low == "steam_api64.dll":
-                plan.needs_steam_dylib = True
-            if is_host_shimmed_dll(fn) or low in seen_dlls or low in ("libcef.dll", "chrome_elf.dll"):
-                continue
-            full = os.path.join(d, fn)
-            if not os.path.isfile(full):
-                continue
-            dinfo = inspect_pe(full)
-            arch_ok = dinfo.is_pe32 if plan.is_pe32 else dinfo.is_pe64
-            if arch_ok and not dinfo.is_managed_il:
-                plan.guest_dlls.append(full)
-                seen_dlls.add(low)
+    if not (plan.is_elf64 or plan.is_macho64 or plan.is_macho32):
+        for d in scan_dirs:
+            for fn in sorted(os.listdir(d)):
+                if not fn.lower().endswith(".dll"):
+                    continue
+                low = fn.lower()
+                if low == "steam_api64.dll":
+                    plan.needs_steam_dylib = True
+                if is_host_shimmed_dll(fn) or low in seen_dlls or low in ("libcef.dll", "chrome_elf.dll"):
+                    continue
+                full = os.path.join(d, fn)
+                if not os.path.isfile(full):
+                    continue
+                dinfo = inspect_pe(full)
+                arch_ok = dinfo.is_pe32 if plan.is_pe32 else dinfo.is_pe64
+                if arch_ok and not dinfo.is_managed_il:
+                    plan.guest_dlls.append(full)
+                    seen_dlls.add(low)
 
     if plan.dotnet_src_dir:
         for fn in os.listdir(plan.dotnet_src_dir):
@@ -702,7 +721,7 @@ def prepare_godot_dotnet(plan: ExePlan, work_dir: str) -> Tuple[Optional[str], O
         low = fn.lower()
         if low.endswith(".dll"):
             # Skip Windows self-contained BCL DLLs so native macOS ARM64 Microsoft.NETCore.App provides them.
-            if low in bcl_dlls or (low.startswith("system.") and low not in ("system.io.hashing.dll",)):
+            if low in bcl_dlls:
                 continue
             info = inspect_pe(src)
             if not info.is_managed_il:
@@ -1066,6 +1085,17 @@ def resolve_dropped_input(raw_path: str, work_base: str) -> Tuple[str, str]:
 
     if os.path.isdir(p) and low.endswith(".app"):
         macos_dir = os.path.join(p, "Contents", "MacOS")
+        info_plist = os.path.join(p, "Contents", "Info.plist")
+        if os.path.isfile(info_plist):
+            try:
+                with open(info_plist, "rb") as f:
+                    cf_exec = plistlib.load(f).get("CFBundleExecutable")
+                if isinstance(cf_exec, str) and cf_exec and os.path.basename(cf_exec) == cf_exec:
+                    fp = os.path.join(macos_dir, cf_exec)
+                    if os.path.isfile(fp) and prep32.detect_binary_kind(fp) in ("macho64", "macho32"):
+                        return "app", fp
+            except Exception:
+                pass
         if os.path.isdir(macos_dir):
             for fn in sorted(os.listdir(macos_dir)):
                 fp = os.path.join(macos_dir, fn)
@@ -1206,7 +1236,7 @@ def run_pipeline(args: argparse.Namespace) -> int:
         if prep32.detect_binary_kind(plan.exe_path) not in ("pe64", "pe32"):
             print(f"recomp_exe audit: skipped (only PE32/PE64 supported, got {prep32.detect_binary_kind(plan.exe_path)})")
             return 0
-        rep = audit_pe64.audit_target(plan.exe_path, lift_audit=args.lift_audit)
+        rep = audit_pe64.audit_target(pe_paths, lift_audit=args.lift_audit)
         covered = rep["total_imports"] - rep["missing_imports"]
         print(
             f"recomp_exe audit: {rep['total_imports']} host import(s) "
