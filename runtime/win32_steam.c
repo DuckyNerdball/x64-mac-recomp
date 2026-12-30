@@ -112,8 +112,9 @@ typedef struct {
 } LocalAch;
 
 static pthread_mutex_t g_steam_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_cb_reg_mu = PTHREAD_MUTEX_INITIALIZER;
 static void           *g_steam_dl = NULL;
-static int             g_steam_dl_tried = 0;
+static pthread_once_t  g_steam_dl_once = PTHREAD_ONCE_INIT;
 static int             g_steam_live = 0;
 static int             g_steam_inited = 0;
 static uint64_t        g_steam_ctx_gen = 1;
@@ -319,11 +320,7 @@ static int steam_is_csteamid_sret(SteamIfaceKind kind, size_t slot) {
 }
 
 /* ---- Native macOS libsteam_api.dylib loader ---- */
-static void *steam_dl(void) {
-    const char *off = getenv("ELF64_STEAM_OFFLINE");
-    if (off && off[0] && off[0] != '0') return NULL;
-    if (g_steam_dl_tried) return g_steam_dl;
-    g_steam_dl_tried = 1;
+static void steam_dl_init(void) {
     const char *env = getenv("ELF64_STEAM_DYLIB");
     if (env && *env) g_steam_dl = dlopen(env, RTLD_LAZY | RTLD_LOCAL);
     const char *home = getenv("HOME");
@@ -340,6 +337,12 @@ static void *steam_dl(void) {
         }
     }
     if (!g_steam_dl) g_steam_dl = dlopen("libsteam_api.dylib", RTLD_LAZY | RTLD_LOCAL);
+}
+
+static void *steam_dl(void) {
+    const char *off = getenv("ELF64_STEAM_OFFLINE");
+    if (off && off[0] && off[0] != '0') return NULL;
+    pthread_once(&g_steam_dl_once, steam_dl_init);
     return g_steam_dl;
 }
 
@@ -505,11 +508,15 @@ static int looks_like_steam_ver(uint64_t va) {
 
 static uint64_t steam_maybe_unwrap_arg(uint64_t arg) {
     if (arg < 0x100000ULL) return arg;
+    pthread_mutex_lock(&g_steam_mu);
     for (int i = 0; i < g_proxy_cnt; i++) {
         if ((uint64_t)(uintptr_t)g_proxies[i] == arg && g_proxies[i]->real_obj) {
-            return (uint64_t)(uintptr_t)g_proxies[i]->real_obj;
+            uint64_t real = (uint64_t)(uintptr_t)g_proxies[i]->real_obj;
+            pthread_mutex_unlock(&g_steam_mu);
+            return real;
         }
     }
+    pthread_mutex_unlock(&g_steam_mu);
     if (rt_is_lifted_code(arg)) return (uint64_t)(uintptr_t)steam_noop_cb;
     return arg;
 }
@@ -713,7 +720,6 @@ static void steam_local_trampoline(CPU64 *c, void *ud) {
         case ST_IFACE_UTILS: {
             if (slot == 0) { c->rax = (uint64_t)(time(NULL) - g_steam_start_ts); return; } /* GetSecondsSinceAppActive */
             if (slot == 4) { c->rax = (uint64_t)(uintptr_t)"US"; return; } /* GetIPCountry */
-            if (slot == 7) { c->rax = 255; return; } /* GetCurrentBatteryPower (AC) */
             if (slot == 8) { c->rax = 255U; return; } /* GetCurrentBatteryPower (AC) */
             if (slot == 9) { c->rax = g_steam_appid; return; } /* GetAppID */
             if (slot == 11) { /* IsAPICallCompleted */
@@ -721,7 +727,7 @@ static void steam_local_trampoline(CPU64 *c, void *ud) {
                 c->rax = 1;
                 return;
             }
-            if (slot == 14) { c->rax = 1; return; } /* IsOverlayEnabled */
+            if (slot == 16) { c->rax = 1; return; } /* IsOverlayEnabled */
             c->rax = 0;
             return;
         }
@@ -1007,13 +1013,14 @@ static void w_SteamAPI_RegisterCallback(CPU64 *c, void *ud) {
     if (!guest_cb) return;
     W8(guest_cb + 8ULL, R8(guest_cb + 8ULL) | 1U);
     W32(guest_cb + 12ULL, (uint32_t)cb_id);
+    pthread_mutex_lock(&g_cb_reg_mu);
     pthread_mutex_lock(&g_steam_mu);
     HostCallbackProxy *hp = NULL;
     for (int i = 0; i < STEAM_MAX_CBS; i++) {
         if (!g_cb_proxies[i].used) { hp = &g_cb_proxies[i]; break; }
     }
     if (hp) {
-        hp->used = 1;
+        hp->used = 2; /* keep invisible until native registration completes */
         hp->vtable = g_host_cb_vtbl;
         hp->flags = 0;
         hp->callback_id = cb_id;
@@ -1021,18 +1028,25 @@ static void w_SteamAPI_RegisterCallback(CPU64 *c, void *ud) {
         hp->api_call = 0;
     }
     pthread_mutex_unlock(&g_steam_mu);
-    if (hp && g_steam_live) {
-        void *dl = steam_dl();
-        typedef void (*RegFn)(void *, int32_t);
-        RegFn fn = dl ? (RegFn)dlsym(dl, "SteamAPI_RegisterCallback") : NULL;
-        if (fn) fn(hp, cb_id);
+    if (hp) {
+        if (g_steam_live) {
+            void *dl = steam_dl();
+            typedef void (*RegFn)(void *, int32_t);
+            RegFn fn = dl ? (RegFn)dlsym(dl, "SteamAPI_RegisterCallback") : NULL;
+            if (fn) fn(hp, cb_id);
+        }
+        pthread_mutex_lock(&g_steam_mu);
+        hp->used = 1;
+        pthread_mutex_unlock(&g_steam_mu);
     }
+    pthread_mutex_unlock(&g_cb_reg_mu);
 }
 
 static void w_SteamAPI_UnregisterCallback(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t guest_cb = c->rcx;
     HostCallbackProxy *found = NULL;
+    pthread_mutex_lock(&g_cb_reg_mu);
     pthread_mutex_lock(&g_steam_mu);
     for (int i = 0; i < STEAM_MAX_CBS; i++) {
         if (g_cb_proxies[i].used == 1 && g_cb_proxies[i].guest_cb == guest_cb && g_cb_proxies[i].api_call == 0) {
@@ -1053,19 +1067,21 @@ static void w_SteamAPI_UnregisterCallback(CPU64 *c, void *ud) {
         found->used = 0;
         pthread_mutex_unlock(&g_steam_mu);
     }
+    pthread_mutex_unlock(&g_cb_reg_mu);
 }
 
 static void w_SteamAPI_RegisterCallResult(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t guest_cb = c->rcx, hcall = c->rdx;
     if (!guest_cb || !hcall) return;
+    pthread_mutex_lock(&g_cb_reg_mu);
     pthread_mutex_lock(&g_steam_mu);
     HostCallbackProxy *hp = NULL;
     for (int i = 0; i < STEAM_MAX_CBS; i++) {
         if (!g_cb_proxies[i].used) { hp = &g_cb_proxies[i]; break; }
     }
     if (hp) {
-        hp->used = 1;
+        hp->used = 2;
         hp->vtable = g_host_cb_vtbl;
         hp->flags = 0;
         hp->callback_id = (int32_t)R32(guest_cb + 12ULL);
@@ -1073,18 +1089,25 @@ static void w_SteamAPI_RegisterCallResult(CPU64 *c, void *ud) {
         hp->api_call = hcall;
     }
     pthread_mutex_unlock(&g_steam_mu);
-    if (hp && g_steam_live) {
-        void *dl = steam_dl();
-        typedef void (*RegFn)(void *, uint64_t);
-        RegFn fn = dl ? (RegFn)dlsym(dl, "SteamAPI_RegisterCallResult") : NULL;
-        if (fn) fn(hp, hcall);
+    if (hp) {
+        if (g_steam_live) {
+            void *dl = steam_dl();
+            typedef void (*RegFn)(void *, uint64_t);
+            RegFn fn = dl ? (RegFn)dlsym(dl, "SteamAPI_RegisterCallResult") : NULL;
+            if (fn) fn(hp, hcall);
+        }
+        pthread_mutex_lock(&g_steam_mu);
+        hp->used = 1;
+        pthread_mutex_unlock(&g_steam_mu);
     }
+    pthread_mutex_unlock(&g_cb_reg_mu);
 }
 
 static void w_SteamAPI_UnregisterCallResult(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t guest_cb = c->rcx, hcall = c->rdx;
     HostCallbackProxy *found = NULL;
+    pthread_mutex_lock(&g_cb_reg_mu);
     pthread_mutex_lock(&g_steam_mu);
     for (int i = 0; i < STEAM_MAX_CBS; i++) {
         if (g_cb_proxies[i].used == 1 && g_cb_proxies[i].guest_cb == guest_cb && g_cb_proxies[i].api_call == hcall) {
@@ -1105,6 +1128,7 @@ static void w_SteamAPI_UnregisterCallResult(CPU64 *c, void *ud) {
         found->used = 0;
         pthread_mutex_unlock(&g_steam_mu);
     }
+    pthread_mutex_unlock(&g_cb_reg_mu);
 }
 
 static void w_SteamAPI_RunCallbacks(CPU64 *c, void *ud) {
@@ -1406,11 +1430,15 @@ static void w_steam_flat(CPU64 *c, void *ud) {
         c->rax = 0;
         return;
     }
-    if (!e->tried) {
+    if (!__atomic_load_n(&e->tried, __ATOMIC_ACQUIRE)) {
         void *dl = steam_dl();
-        e->fn = dl ? dlsym(dl, e->name) : NULL;
-        e->tried = 1;
-        if (!e->fn) fprintf(stderr, "[steam] %s is not in this libsteam_api.dylib\n", e->name);
+        pthread_mutex_lock(&g_steam_mu);
+        if (!__atomic_load_n(&e->tried, __ATOMIC_RELAXED)) {
+            e->fn = dl ? dlsym(dl, e->name) : NULL;
+            __atomic_store_n(&e->tried, 1, __ATOMIC_RELEASE);
+            if (!e->fn) fprintf(stderr, "[steam] %s is not in this libsteam_api.dylib\n", e->name);
+        }
+        pthread_mutex_unlock(&g_steam_mu);
     }
     if (!e->fn) { c->rax = 0; return; }
     if (strcmp(e->name, "SteamAPI_ISteamUtils_GetAPICallResult") == 0) {

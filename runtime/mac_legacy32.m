@@ -392,14 +392,13 @@ static void m32_CFNumberCreate(CPU64 *c, void *ud) {
     uint32_t type = x86_arg(c, 1), vptr = x86_arg(c, 2);
     if (!vptr) { c->rax = 0; return; }
     @autoreleasepool {
-        NSNumber *num = (type == 5 || type == 6 || type == 12 || type == 13)
-                        ? @(x86_arg_f32(c, 2))
-                        : @((int32_t)R32(vptr));
-        if (type == 5 || type == 12) { float f; memcpy(&f, RT_PTR(vptr), 4); num = @(f); }
-        else if (type == 6 || type == 13) { double d; memcpy(&d, RT_PTR(vptr), 8); num = @(d); }
-        else if (type == 1 || type == 7) { int8_t v = (int8_t)R8(vptr); num = @(v); }
+        NSNumber *num = nil;
+        if (type == 1 || type == 7) { int8_t v = (int8_t)R8(vptr); num = @(v); }
         else if (type == 2 || type == 8) { int16_t v = (int16_t)R16(vptr); num = @(v); }
         else if (type == 4 || type == 11) { int64_t v = (int64_t)R64(vptr); num = @(v); }
+        else if (type == 5 || type == 12 || type == 16 /* kCFNumberCGFloatType */) { float f; memcpy(&f, RT_PTR(vptr), 4); num = @(f); }
+        else if (type == 6 || type == 13) { double d; memcpy(&d, RT_PTR(vptr), 8); num = @(d); }
+        else { int32_t v = (int32_t)R32(vptr); num = @(v); }
         c->rax = mac32_wrap_obj(num);
     }
 }
@@ -409,7 +408,7 @@ static void m32_CFNumberGetValue(CPU64 *c, void *ud) {
     uint32_t type = x86_arg(c, 1), dst = x86_arg(c, 2);
     if (![o isKindOfClass:[NSNumber class]] || !dst) { c->rax = 0; return; }
     NSNumber *n = (NSNumber *)o;
-    if (type == 5 || type == 12) { float f = [n floatValue]; memcpy(RT_PTR(dst), &f, 4); }
+    if (type == 5 || type == 12 || type == 16 /* kCFNumberCGFloatType */) { float f = [n floatValue]; memcpy(RT_PTR(dst), &f, 4); }
     else if (type == 6 || type == 13) { double d = [n doubleValue]; memcpy(RT_PTR(dst), &d, 8); }
     else if (type == 1 || type == 7) W8(dst, (uint8_t)[n charValue]);
     else if (type == 2 || type == 8) W16(dst, (uint16_t)[n shortValue]);
@@ -915,8 +914,8 @@ static void m32_Microseconds(CPU64 *c, void *ud) {
     if (out) {
         struct timeval tv; gettimeofday(&tv, NULL);
         uint64_t us = (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
-        W32(out + 0, (uint32_t)(us >> 32));
-        W32(out + 4, (uint32_t)us);
+        W32(out + 0, (uint32_t)us);
+        W32(out + 4, (uint32_t)(us >> 32));
     }
 }
 
@@ -1103,6 +1102,9 @@ static void mac32_msg_send_impl(CPU64 *c, int is_stret) {
                     } else if (ch == 'c' || ch == 'B') {
                         BOOL b = x86_arg(c, slot++) != 0;
                         [inv setArgument:&b atIndex:(NSInteger)i];
+                    } else if (ch == 'C') {
+                        uint8_t uv = (uint8_t)x86_arg(c, slot++);
+                        [inv setArgument:&uv atIndex:(NSInteger)i];
                     } else if (ch == 's' || ch == 'S') {
                         int16_t v = (int16_t)x86_arg(c, slot++);
                         [inv setArgument:&v atIndex:(NSInteger)i];
@@ -1110,12 +1112,28 @@ static void mac32_msg_send_impl(CPU64 *c, int is_stret) {
                         int32_t v = (int32_t)x86_arg(c, slot++);
                         [inv setArgument:&v atIndex:(NSInteger)i];
                     } else if (ch == 'l' || ch == 'q') {
-                        /* On arm64, NSInteger encodes as 'q' but i386 callers pass 1 32-bit slot. */
-                        int64_t v = (int64_t)(int32_t)x86_arg(c, slot++);
-                        [inv setArgument:&v atIndex:(NSInteger)i];
+                        /* On arm64, NSInteger encodes as 'q' (1 i386 slot), while explicit LongLong/Int64 takes 2 slots. */
+                        const char *sn = sel_getName(sel);
+                        if (ch == 'q' && sn && (strstr(sn, "LongLong") || strstr(sn, "Int64") || strstr(sn, "int64"))) {
+                            uint64_t lo = x86_arg(c, slot), hi = x86_arg(c, slot + 1);
+                            slot += 2;
+                            int64_t v = (int64_t)(lo | (hi << 32));
+                            [inv setArgument:&v atIndex:(NSInteger)i];
+                        } else {
+                            int64_t v = (int64_t)(int32_t)x86_arg(c, slot++);
+                            [inv setArgument:&v atIndex:(NSInteger)i];
+                        }
                     } else if (ch == 'L' || ch == 'Q') {
-                        uint64_t v = (uint64_t)x86_arg(c, slot++);
-                        [inv setArgument:&v atIndex:(NSInteger)i];
+                        const char *sn = sel_getName(sel);
+                        if (ch == 'Q' && sn && (strstr(sn, "LongLong") || strstr(sn, "Int64") || strstr(sn, "int64"))) {
+                            uint64_t lo = x86_arg(c, slot), hi = x86_arg(c, slot + 1);
+                            slot += 2;
+                            uint64_t v = lo | (hi << 32);
+                            [inv setArgument:&v atIndex:(NSInteger)i];
+                        } else {
+                            uint64_t v = (uint64_t)x86_arg(c, slot++);
+                            [inv setArgument:&v atIndex:(NSInteger)i];
+                        }
                     } else if (ch == 'f') {
                         float fv = x86_arg_f32(c, slot++);
                         [inv setArgument:&fv atIndex:(NSInteger)i];

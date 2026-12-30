@@ -91,7 +91,11 @@ static PFN_hostfxr_close        g_hfxr_close    = NULL;
 static PFN_load_asm_and_get_fp  g_native_load_asm_fp = NULL;
 static PFN_get_fp               g_native_get_fp      = NULL;
 static PFN_load_asm             g_native_load_asm    = NULL;
-static PFN_godot_init_game      g_native_godot_init  = NULL;
+
+static int parse_semver(const char *s, int *maj, int *min, int *pat) {
+    *maj = *min = *pat = 0;
+    return sscanf(s, "%d.%d.%d", maj, min, pat) >= 2;
+}
 
 static int ensure_hostfxr_loaded(void) {
     if (g_hfxr_dl) return 1;
@@ -110,12 +114,19 @@ static int ensure_hostfxr_loaded(void) {
         if (!d) continue;
         struct dirent *de;
         char best[1024] = {0};
+        int best_maj = -1, best_min = -1, best_pat = -1;
         while ((de = readdir(d)) != NULL) {
             if (de->d_name[0] == '.') continue;
             char cand[1024];
             snprintf(cand, sizeof(cand), "%s/%s/libhostfxr.dylib", fxr_dir, de->d_name);
             if (access(cand, R_OK) == 0) {
-                snprintf(best, sizeof(best), "%s", cand);
+                int maj = 0, min = 0, pat = 0;
+                parse_semver(de->d_name, &maj, &min, &pat);
+                if (!best[0] || maj > best_maj ||
+                    (maj == best_maj && (min > best_min || (min == best_min && pat > best_pat)))) {
+                    best_maj = maj; best_min = min; best_pat = pat;
+                    snprintf(best, sizeof(best), "%s", cand);
+                }
             }
         }
         closedir(d);
@@ -154,8 +165,8 @@ static void remap_dotnet_path(const char *win_u8, char *out, size_t cap) {
 }
 
 static void w_godot_dotnet_init(CPU64 *c, void *ud) {
-    (void)ud;
-    if (!g_native_godot_init) { c->rax = 0; return; }
+    PFN_godot_init_game init_fn = (PFN_godot_init_game)ud;
+    if (!init_fn) { c->rax = 0; return; }
     void    *godot_dll = (void *)(uintptr_t)c->rcx;
     uint64_t out_mc_va = c->rdx;
     uint64_t in_uc_va  = c->r8;
@@ -171,8 +182,8 @@ static void w_godot_dotnet_init(CPU64 *c, void *ud) {
             n_uc, GD_UC_COUNT, uc_size);
 
     memset(g_gd_mcb_native, 0, sizeof(g_gd_mcb_native));
-    uint8_t ok = g_native_godot_init(godot_dll, g_gd_mcb_native, (void *)g_gd_ucb_arm64,
-                                     (int32_t)(GD_UC_COUNT * sizeof(void *)));
+    uint8_t ok = init_fn(godot_dll, g_gd_mcb_native, (void *)g_gd_ucb_arm64,
+                         (int32_t)(GD_UC_COUNT * sizeof(void *)));
     fprintf(stderr, "[hostfxr] InitializeFromGameProject -> %u\n", (unsigned)ok);
 
     if (ok && out_mc_va) {
@@ -210,8 +221,7 @@ static void w_load_assembly_and_get_fp(CPU64 *c, void *ud) {
     fprintf(stderr, "[hostfxr] load_assembly_and_get_fp(%s, %s, %s) -> rc=0x%x fn=%p\n",
             asm_path, type_u8, method_u8, (unsigned)rc, native_fn);
     if (rc == 0 && native_fn && out_va) {
-        g_native_godot_init = (PFN_godot_init_game)native_fn;
-        uint64_t thunk = rt_alloc_dynamic_thunk("GodotPlugins::InitializeFromGameProject", w_godot_dotnet_init, NULL);
+        uint64_t thunk = rt_alloc_dynamic_thunk("GodotPlugins::InitializeFromGameProject", w_godot_dotnet_init, native_fn);
         W64(out_va, thunk);
     } else if (out_va) {
         W64(out_va, 0);
@@ -234,8 +244,9 @@ static void w_get_fp(CPU64 *c, void *ud) {
     void *native_fn = NULL;
     int32_t rc = g_native_get_fp(type_u8, method_u8, del_ptr, load_ctx, reserved, &native_fn);
     if (rc == 0 && native_fn && out_va) {
-        g_native_godot_init = (PFN_godot_init_game)native_fn;
-        W64(out_va, rt_alloc_dynamic_thunk("GodotPlugins::Init", w_godot_dotnet_init, NULL));
+        W64(out_va, rt_alloc_dynamic_thunk("GodotPlugins::Init", w_godot_dotnet_init, native_fn));
+    } else if (out_va) {
+        W64(out_va, 0);
     }
     c->rax = (uint64_t)(int64_t)rc;
 }
@@ -266,19 +277,34 @@ static void w_hostfxr_init_rc(CPU64 *c, void *ud) {
     c->rax = (uint64_t)(int64_t)rc;
 }
 
+static int looks_like_path_arg(const char *s) {
+    if (!s || !s[0] || s[0] == '-') return 0;
+    if (strchr(s, '/') || strchr(s, '\\')) return 1;
+    if (((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':') return 1;
+    size_t n = strlen(s);
+    if (n > 4 && (strcasecmp(s + n - 4, ".dll") == 0 || strcasecmp(s + n - 4, ".exe") == 0)) return 1;
+    if (n > 19 && strcasecmp(s + n - 19, ".runtimeconfig.json") == 0) return 1;
+    return 0;
+}
+
 static void w_hostfxr_init_cli(CPU64 *c, void *ud) {
     (void)ud;
     if (!ensure_hostfxr_loaded() || !g_hfxr_init_cli) { c->rax = (uint64_t)(int64_t)-1; return; }
-    int argc = (int)c->rcx;
+    int argc = c->rdx ? (int)c->rcx : 0;
     if (argc < 0) argc = 0;
     if (argc > 32) argc = 32;
     char *argv_u8[32] = {0};
     for (int i = 0; i < argc; i++) {
         uint64_t wp = R64(c->rdx + (uint64_t)i * 8ULL);
         char raw[1024], mapped[1024];
-        win32_w16_to_u8((const uint16_t *)(uintptr_t)wp, raw, sizeof(raw));
-        remap_dotnet_path(raw, mapped, sizeof(mapped));
-        argv_u8[i] = strdup(mapped);
+        raw[0] = '\0';
+        if (wp) win32_w16_to_u8((const uint16_t *)(uintptr_t)wp, raw, sizeof(raw));
+        if (looks_like_path_arg(raw)) {
+            remap_dotnet_path(raw, mapped, sizeof(mapped));
+            argv_u8[i] = strdup(mapped);
+        } else {
+            argv_u8[i] = strdup(raw);
+        }
     }
     NativeHostfxrInitParams np = { sizeof(NativeHostfxrInitParams), NULL, g_dotnet_root };
     void *handle = NULL;
@@ -311,6 +337,7 @@ static void w_hostfxr_get_delegate(CPU64 *c, void *ud) {
             W64(out_va, rt_alloc_dynamic_thunk("hostfxr::load_assembly", w_load_asm, NULL));
         } else {
             W64(out_va, 0);
+            rc = (int32_t)0x80008098U;
         }
     }
     c->rax = (uint64_t)(int64_t)rc;

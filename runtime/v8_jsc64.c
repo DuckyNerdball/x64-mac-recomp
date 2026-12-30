@@ -27,7 +27,8 @@
 /* ---- Pointer-compressed V8 heap cage ---- */
 #define V8_CAGE_SIZE     (32u * 1024u * 1024u)
 #define V8_MAX_OBJS      400000u
-#define V8_MAX_HANDLES   262144u
+#define V8_MAX_HANDLES       262144u
+#define V8_MAX_HANDLE_CHUNKS 64u
 #define V8_MAX_GLOBALS   65536u
 #define V8_MAX_FIELDS    16
 #define V8_MAX_TMPL_PROPS 256
@@ -88,7 +89,7 @@ struct V8Isolate {
     V8Context *default_ctx;
     V8Context *ctx_stack[64];
     int        ctx_depth;
-    uint64_t  *handles;
+    uint64_t  *handle_chunks[V8_MAX_HANDLE_CHUNKS];
     uint32_t   handle_top;
     uint64_t  *globals;
     uint8_t   *global_used;
@@ -96,6 +97,7 @@ struct V8Isolate {
     V8TryCatchNode *tc_top;
     uint64_t   fatal_cb;
     uint64_t   pending_exc;     /* tagged V8Addr set by ThrowException */
+    int        in_js_cb;        /* >0 while executing inside a JSC->guest callback */
 };
 
 struct V8Context {
@@ -151,6 +153,7 @@ typedef struct V8InstData {
     int        internal_field_count;
     uint64_t   internal_fields[V8_MAX_FIELDS];
     JSObjectRef js_obj;
+    bool       is_ext;
 } V8InstData;
 
 typedef struct V8ScriptData {
@@ -188,6 +191,10 @@ static V8FakeMap *g_map_str = NULL, *g_map_odd = NULL, *g_map_num = NULL, *g_map
 static V8Obj    *g_objs = NULL;
 static uint32_t  g_obj_next = 8; /* 0..4 reserved for oddballs */
 static V8Isolate *g_cur_iso = NULL;
+static _Thread_local V8Isolate *g_iso_stack[16];
+static _Thread_local int g_iso_depth = 0;
+static V8Isolate *g_all_isos[64];
+static int g_all_iso_n = 0;
 static JSClassRef g_v8_obj_class = NULL;
 static JSClassRef g_v8_fn_class = NULL;
 static __thread CPU64 *tls_v8_cpu = NULL;
@@ -210,16 +217,6 @@ static inline V8Obj *v8_from_local(uint64_t handle_ptr) {
     return v8_untag(addr);
 }
 
-static uint64_t v8_alloc_handle(V8Isolate *iso, uint64_t addr) {
-    if (!iso) iso = g_cur_iso;
-    if (!iso || !addr) return 0;
-    uint32_t idx = iso->handle_top;
-    if (idx >= V8_MAX_HANDLES) idx = iso->handle_top = 0;
-    iso->handles[idx] = addr;
-    iso->handle_top = idx + 1;
-    return (uint64_t)(uintptr_t)&iso->handles[idx];
-}
-
 static void v8_pin_addr(uint64_t addr) {
     V8Obj *o = v8_untag(addr);
     if (!o) return;
@@ -234,6 +231,40 @@ static void v8_unpin_addr(uint64_t addr) {
     pthread_mutex_lock(&g_v8_mu);
     if (o->pin_count > 0) o->pin_count--;
     pthread_mutex_unlock(&g_v8_mu);
+}
+
+static uint64_t *v8_handle_slot(V8Isolate *iso, uint32_t idx) {
+    uint32_t chunk = idx / V8_MAX_HANDLES;
+    uint32_t off = idx % V8_MAX_HANDLES;
+    if (chunk >= V8_MAX_HANDLE_CHUNKS) return NULL;
+    if (!iso->handle_chunks[chunk]) {
+        iso->handle_chunks[chunk] = (uint64_t *)calloc(V8_MAX_HANDLES, sizeof(uint64_t));
+        if (!iso->handle_chunks[chunk]) return NULL;
+    }
+    return &iso->handle_chunks[chunk][off];
+}
+
+static uint64_t v8_alloc_handle(V8Isolate *iso, uint64_t addr) {
+    if (!iso) iso = g_cur_iso;
+    if (!iso || !addr) return 0;
+    uint64_t *slot = v8_handle_slot(iso, iso->handle_top);
+    if (!slot) {
+        fprintf(stderr, "v8_jsc64: handle table exhausted\n");
+        abort();
+    }
+    *slot = addr;
+    v8_pin_addr(addr);
+    iso->handle_top++;
+    return (uint64_t)(uintptr_t)slot;
+}
+
+static void v8_restore_handles(V8Isolate *iso, uint32_t prev) {
+    if (!iso) return;
+    while (iso->handle_top > prev) {
+        iso->handle_top--;
+        uint64_t *slot = v8_handle_slot(iso, iso->handle_top);
+        if (slot && *slot) { v8_unpin_addr(*slot); *slot = 0; }
+    }
 }
 
 static inline void v8_obj_set_jsv(V8Obj *o, JSContextRef ctx, JSValueRef v) {
@@ -496,6 +527,10 @@ static uint64_t v8_wrap_jsv(V8Isolate *iso, JSContextRef ctx, JSValueRef v) {
         }
         case kJSTypeObject: {
             JSObjectRef jo = JSValueToObject(ctx, v, NULL);
+            if (jo && g_v8_obj_class && JSValueIsObjectOfClass(ctx, v, g_v8_obj_class)) {
+                V8InstData *d = (V8InstData *)JSObjectGetPrivate(jo);
+                if (d && d->is_ext && d->fn_data) return d->fn_data;
+            }
             uint32_t kind = V8K_OBJ;
             if (jo && JSObjectIsFunction(ctx, jo)) kind = V8K_FUNC;
             else if (JSValueIsArray(ctx, v)) kind = V8K_ARR;
@@ -534,17 +569,17 @@ static JSValueRef v8_unwrap_jsv(JSContextRef ctx, uint64_t addr) {
         case V8K_FTMPL:
         case V8K_OTMPL: {
             JSObjectRef jo = v8_instantiate_tmpl(g_cur_iso, ctx, (V8Tmpl *)o->aux);
-            v8_obj_set_jsv(o, ctx, jo);
             return jo ? (JSValueRef)jo : JSValueMakeUndefined(ctx);
         }
         case V8K_EXT: {
-            /* Wrap External in an opaque JSObject holding its pointer in aux */
+            /* Wrap External in an opaque JSObject holding its pointer in fn_data */
             V8InstData *d = (V8InstData *)calloc(1, sizeof(V8InstData));
             d->iso = g_cur_iso;
             d->fn_data = addr;
+            d->is_ext = true;
+            v8_pin_addr(addr);
             JSObjectRef jo = JSObjectMake(ctx, g_v8_obj_class, d);
             d->js_obj = jo;
-            v8_obj_set_jsv(o, ctx, jo);
             return jo;
         }
         default: return JSValueMakeUndefined(ctx);
@@ -558,6 +593,8 @@ static JSValueRef v8_invoke_fn_cb(JSContextRef ctx, V8Isolate *iso, uint64_t fn_
     if (!iso) iso = g_cur_iso;
     if (!fn_cb || !tls_v8_cpu) return JSValueMakeUndefined(ctx);
 
+    uint32_t saved_ht = iso->handle_top;
+    uint64_t saved_exc = iso->pending_exc;
     uint64_t holder_addr = holder_obj ? v8_wrap_jsv(iso, ctx, holder_obj) : iso->root_undef;
     uint64_t this_addr   = this_obj   ? v8_wrap_jsv(iso, ctx, this_obj)   : holder_addr;
 
@@ -587,15 +624,22 @@ static JSValueRef v8_invoke_fn_cb(JSContextRef ctx, V8Isolate *iso, uint64_t fn_
     info.pad           = 0;
 
     iso->pending_exc = 0;
+    iso->in_js_cb++;
     v8_call_win64(tls_v8_cpu, fn_cb, (uint64_t)(uintptr_t)&info, 0, 0, 0);
+    iso->in_js_cb--;
 
+    JSValueRef out;
     if (iso->pending_exc) {
         JSValueRef ex = v8_unwrap_jsv(ctx, iso->pending_exc);
-        iso->pending_exc = 0;
+        v8_unpin_addr(iso->pending_exc);
         if (exception) *exception = ex;
-        return JSValueMakeUndefined(ctx);
+        out = JSValueMakeUndefined(ctx);
+    } else {
+        out = v8_unwrap_jsv(ctx, implicit_args[3]);
     }
-    return v8_unwrap_jsv(ctx, implicit_args[3]);
+    iso->pending_exc = saved_exc;
+    v8_restore_handles(iso, saved_ht);
+    return out;
 }
 
 /* ---- Invoke guest PropertyCallback (getter/setter) from JSC ---- */
@@ -620,13 +664,16 @@ static JSValueRef v8_invoke_prop_getter(JSContextRef ctx, V8Isolate *iso, uint64
     args[6] = obj_addr;                                 /* kThisIndex */
 
     uint64_t info_ptr = (uint64_t)(uintptr_t)args;      /* PropertyCallbackInfo has { Address* args_; } */
+    uint64_t saved_exc = iso->pending_exc;
     iso->pending_exc = 0;
+    iso->in_js_cb++;
     v8_call_win64(tls_v8_cpu, cb, prop_h, (uint64_t)(uintptr_t)&info_ptr, 0, 0);
+    iso->in_js_cb--;
 
     JSValueRef out = NULL;
     if (iso->pending_exc) {
         JSValueRef ex = v8_unwrap_jsv(ctx, iso->pending_exc);
-        iso->pending_exc = 0;
+        v8_unpin_addr(iso->pending_exc);
         if (exception) *exception = ex;
         if (was_set) *was_set = true;
         out = JSValueMakeUndefined(ctx);
@@ -634,7 +681,8 @@ static JSValueRef v8_invoke_prop_getter(JSContextRef ctx, V8Isolate *iso, uint64
         if (was_set) *was_set = true;
         out = v8_unwrap_jsv(ctx, args[4]);
     }
-    iso->handle_top = saved_ht;
+    iso->pending_exc = saved_exc;
+    v8_restore_handles(iso, saved_ht);
     return out;
 }
 
@@ -660,15 +708,19 @@ static bool v8_invoke_prop_setter(JSContextRef ctx, V8Isolate *iso, uint64_t cb,
     args[6] = obj_addr;
 
     uint64_t info_ptr = (uint64_t)(uintptr_t)args;
+    uint64_t saved_exc = iso->pending_exc;
     iso->pending_exc = 0;
+    iso->in_js_cb++;
     v8_call_win64(tls_v8_cpu, cb, prop_h, val_h, (uint64_t)(uintptr_t)&info_ptr, 0);
+    iso->in_js_cb--;
 
     if (iso->pending_exc) {
         JSValueRef ex = v8_unwrap_jsv(ctx, iso->pending_exc);
-        iso->pending_exc = 0;
+        v8_unpin_addr(iso->pending_exc);
         if (exception) *exception = ex;
     }
-    iso->handle_top = saved_ht;
+    iso->pending_exc = saved_exc;
+    v8_restore_handles(iso, saved_ht);
     return true;
 }
 
@@ -770,6 +822,7 @@ static JSObjectRef jsc_cb_call_ctor(JSContextRef ctx, JSObjectRef ctor,
 static void jsc_cb_finalize(JSObjectRef obj) {
     V8InstData *d = (V8InstData *)JSObjectGetPrivate(obj);
     if (d) {
+        if (d->is_ext) v8_unpin_addr(d->fn_data);
         for (int i = 0; i < V8_MAX_FIELDS; i++) v8_unpin_addr(d->internal_fields[i]);
         free(d);
     }
@@ -795,13 +848,18 @@ static void v8_init_jsc_classes(void) {
 }
 
 static void v8_apply_tmpl_props(V8Isolate *iso, JSContextRef ctx, JSObjectRef target, V8Tmpl *tmpl) {
+    (void)iso;
     if (!tmpl || !target) return;
+    V8InstData *d = (V8InstData *)JSObjectGetPrivate(target);
+    V8Tmpl *saved_tmpl = d ? d->tmpl : NULL;
+    if (d) d->tmpl = NULL;
     for (int i = 0; i < tmpl->nprops; i++) {
         JSStringRef k = JSStringCreateWithUTF8CString(tmpl->props[i].name);
         JSValueRef v = v8_unwrap_jsv(ctx, tmpl->props[i].val_addr);
         JSObjectSetProperty(ctx, target, k, v ? v : JSValueMakeUndefined(ctx), kJSPropertyAttributeNone, NULL);
         JSStringRelease(k);
     }
+    if (d) d->tmpl = saved_tmpl;
 }
 
 static void v8_set_function_proto(JSContextRef ctx, JSObjectRef jo) {
@@ -901,9 +959,12 @@ static void v8_Isolate_New(CPU64 *c, void *ud) {
     iso->root_true  = v8_tag(&g_objs[3]);
     iso->root_false = v8_tag(&g_objs[4]);
     iso->group      = JSContextGroupCreate();
-    iso->handles    = (uint64_t *)calloc(V8_MAX_HANDLES, sizeof(uint64_t));
+    iso->handle_chunks[0] = (uint64_t *)calloc(V8_MAX_HANDLES, sizeof(uint64_t));
     iso->globals    = (uint64_t *)calloc(V8_MAX_GLOBALS, sizeof(uint64_t));
     iso->global_used = (uint8_t *)calloc(V8_MAX_GLOBALS, 1);
+    pthread_mutex_lock(&g_v8_mu);
+    if (g_all_iso_n < 64) g_all_isos[g_all_iso_n++] = iso;
+    pthread_mutex_unlock(&g_v8_mu);
 
     /* Create a default JSC context so String/Object/Array work even before Context::New */
     V8Context *dctx = (V8Context *)calloc(1, sizeof(V8Context));
@@ -919,8 +980,16 @@ static void v8_Isolate_Dispose(CPU64 *c, void *ud) {
     if (iso && iso == g_cur_iso) g_cur_iso = NULL;
     /* Keep allocations intact to avoid dangling pointers during shutdown */
 }
-static void v8_Isolate_Enter(CPU64 *c, void *ud) { (void)ud; if (c->rcx) g_cur_iso = (V8Isolate *)(uintptr_t)c->rcx; }
-static void v8_Isolate_Exit(CPU64 *c, void *ud)  { (void)ud; (void)c; }
+static void v8_Isolate_Enter(CPU64 *c, void *ud) {
+    (void)ud;
+    if (!c->rcx) return;
+    if (g_iso_depth < 16) g_iso_stack[g_iso_depth++] = g_cur_iso;
+    g_cur_iso = (V8Isolate *)(uintptr_t)c->rcx;
+}
+static void v8_Isolate_Exit(CPU64 *c, void *ud) {
+    (void)ud; (void)c;
+    if (g_iso_depth > 0) g_cur_iso = g_iso_stack[--g_iso_depth];
+}
 static void v8_Isolate_GetCurrent(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)g_cur_iso; }
 static void v8_IsolateFromObj(CPU64 *c, void *ud)     { (void)ud; c->rax = (uint64_t)(uintptr_t)g_cur_iso; }
 static void v8_Isolate_SetFatal(CPU64 *c, void *ud) {
@@ -949,9 +1018,11 @@ static void v8_Isolate_ThrowException(CPU64 *c, void *ud) {
     if (!iso) iso = g_cur_iso;
     uint64_t addr = exc_h ? R64(exc_h) : (iso ? iso->root_undef : 0);
     if (iso) {
+        if (iso->pending_exc) v8_unpin_addr(iso->pending_exc);
         iso->pending_exc = addr;
+        v8_pin_addr(addr);
         JSContextRef jsc = v8_active_jsc(iso, 0);
-        if (iso->tc_top && jsc) v8_record_exception(iso, jsc, v8_unwrap_jsv(jsc, addr));
+        if (!iso->in_js_cb && iso->tc_top && jsc) v8_record_exception(iso, jsc, v8_unwrap_jsv(jsc, addr));
     }
     ret_sret64(c, sret, v8_alloc_handle(iso, iso ? iso->root_undef : 0));
 }
@@ -987,7 +1058,7 @@ static void v8_HandleScope_dtor(CPU64 *c, void *ud) {
     if (!c->rcx) return;
     V8Isolate *iso = (V8Isolate *)(uintptr_t)R64(c->rcx + 0);
     uint32_t prev = (uint32_t)R64(c->rcx + 8);
-    if (iso && prev <= iso->handle_top) iso->handle_top = prev;
+    if (iso && prev <= iso->handle_top) v8_restore_handles(iso, prev);
 }
 static void v8_HandleScope_CreateHandle(CPU64 *c, void *ud) {
     (void)ud;
@@ -999,7 +1070,12 @@ static void v8_Escapable_Escape(CPU64 *c, void *ud) {
     uint64_t val_slot = c->rdx;
     uint64_t esc_slot = c->rcx ? R64(c->rcx + 16) : 0;
     if (esc_slot && val_slot) {
-        W64(esc_slot, R64(val_slot));
+        uint64_t oldv = R64(esc_slot), newv = R64(val_slot);
+        if (newv != oldv) {
+            v8_pin_addr(newv);
+            v8_unpin_addr(oldv);
+            W64(esc_slot, newv);
+        }
         c->rax = esc_slot;
     } else {
         c->rax = val_slot;
@@ -1031,19 +1107,26 @@ static void v8_GlobalizeReference(CPU64 *c, void *ud) {
 }
 static void v8_DisposeGlobal(CPU64 *c, void *ud) {
     (void)ud;
-    V8Isolate *iso = g_cur_iso;
     uint64_t gptr = c->rcx;
-    if (!iso || !gptr) return;
-    uintptr_t base = (uintptr_t)iso->globals;
-    if (gptr >= base && gptr < base + V8_MAX_GLOBALS * sizeof(uint64_t)) {
-        pthread_mutex_lock(&g_v8_mu);
+    if (!gptr) return;
+    pthread_mutex_lock(&g_v8_mu);
+    V8Isolate *iso = NULL;
+    for (int i = 0; i < g_all_iso_n; i++) {
+        uintptr_t base = (uintptr_t)g_all_isos[i]->globals;
+        if (gptr >= base && gptr < base + V8_MAX_GLOBALS * sizeof(uint64_t)) {
+            iso = g_all_isos[i];
+            break;
+        }
+    }
+    if (iso) {
+        uintptr_t base = (uintptr_t)iso->globals;
         uint32_t idx = (uint32_t)((gptr - base) / sizeof(uint64_t));
         V8Obj *po = v8_untag(iso->globals[idx]);
         if (po && po->pin_count > 0) po->pin_count--;
         iso->global_used[idx] = 0;
         iso->globals[idx] = 0;
-        pthread_mutex_unlock(&g_v8_mu);
     }
+    pthread_mutex_unlock(&g_v8_mu);
 }
 
 /* TryCatch */
@@ -1070,6 +1153,7 @@ static void v8_TryCatch_dtor(CPU64 *c, void *ud) {
         while (*pp && *pp != n) pp = &(*pp)->prev;
         if (*pp == n) *pp = n->prev;
     }
+    if (n->exc_addr) { v8_unpin_addr(n->exc_addr); n->exc_addr = 0; }
     free(n->msg_str); free(n->src_name); free(n);
 }
 static void v8_TryCatch_HasCaught(CPU64 *c, void *ud) {
@@ -1080,18 +1164,25 @@ static void v8_TryCatch_HasCaught(CPU64 *c, void *ud) {
 static void v8_TryCatch_Reset(CPU64 *c, void *ud) {
     (void)ud;
     V8TryCatchNode *n = c->rcx ? (V8TryCatchNode *)(uintptr_t)R64(c->rcx) : NULL;
-    if (n) { n->exc_addr = 0; free(n->msg_str); n->msg_str = NULL; }
+    if (n) {
+        if (n->exc_addr) v8_unpin_addr(n->exc_addr);
+        n->exc_addr = 0;
+        free(n->msg_str);
+        n->msg_str = NULL;
+    }
 }
 static void v8_TryCatch_Exception(CPU64 *c, void *ud) {
     (void)ud;
     V8TryCatchNode *n = c->rcx ? (V8TryCatchNode *)(uintptr_t)R64(c->rcx) : NULL;
-    uint64_t h = (n && n->exc_addr) ? v8_alloc_handle(g_cur_iso, n->exc_addr) : 0;
+    V8Isolate *iso = (n && n->iso) ? n->iso : g_cur_iso;
+    uint64_t h = (n && n->exc_addr) ? v8_alloc_handle(iso, n->exc_addr) : 0;
     ret_sret64(c, c->rdx, h);
 }
 static void v8_TryCatch_Message(CPU64 *c, void *ud) {
     (void)ud;
     V8TryCatchNode *n = c->rcx ? (V8TryCatchNode *)(uintptr_t)R64(c->rcx) : NULL;
     if (!n || !n->exc_addr) { ret_sret64(c, c->rdx, 0); return; }
+    V8Isolate *iso = n->iso ? n->iso : g_cur_iso;
     V8MsgData *m = (V8MsgData *)calloc(1, sizeof(V8MsgData));
     m->message = strdup(n->msg_str ? n->msg_str : "JS Error");
     m->resource_name = strdup(n->src_name ? n->src_name : "<panorama>");
@@ -1100,17 +1191,18 @@ static void v8_TryCatch_Message(CPU64 *c, void *ud) {
     m->col = n->col;
     V8Obj *mo = v8_alloc_obj(g_map_obj, V8K_MSG);
     mo->aux = m;
-    ret_sret64(c, c->rdx, v8_alloc_handle(g_cur_iso, v8_tag(mo)));
+    ret_sret64(c, c->rdx, v8_alloc_handle(iso, v8_tag(mo)));
 }
 static void v8_TryCatch_StackTrace(CPU64 *c, void *ud) {
     (void)ud;
     V8TryCatchNode *n = c->rcx ? (V8TryCatchNode *)(uintptr_t)R64(c->rcx) : NULL;
-    JSContextRef jsc = v8_active_jsc(g_cur_iso, c->r8);
+    V8Isolate *iso = (n && n->iso) ? n->iso : g_cur_iso;
+    JSContextRef jsc = v8_active_jsc(iso, c->r8);
     if (!n || !n->exc_addr || !jsc) { ret_sret64(c, c->rdx, 0); return; }
     JSStringRef s = JSStringCreateWithUTF8CString(n->msg_str ? n->msg_str : "");
     JSValueRef sv = JSValueMakeString(jsc, s);
     JSStringRelease(s);
-    ret_sret64(c, c->rdx, v8_alloc_handle(g_cur_iso, v8_wrap_jsv(g_cur_iso, jsc, sv)));
+    ret_sret64(c, c->rdx, v8_alloc_handle(iso, v8_wrap_jsv(iso, jsc, sv)));
 }
 
 /* ============================================================================
@@ -1411,7 +1503,7 @@ static void v8_Value_Int32Value(CPU64 *c, void *ud) {
     if (!o || !jsc) { ret_maybe_i32(c, c->rdx, false, 0); tls_v8_cpu = prev; return; }
     JSValueRef exc = NULL;
     double d = JSValueToNumber(jsc, v8_unwrap_jsv(jsc, v8_tag(o)), &exc);
-    if (exc) { ret_maybe_i32(c, c->rdx, false, 0); tls_v8_cpu = prev; return; }
+    if (exc) { v8_record_exception(g_cur_iso, jsc, exc); ret_maybe_i32(c, c->rdx, false, 0); tls_v8_cpu = prev; return; }
     int32_t v = !isfinite(d) ? 0 : (int32_t)(uint32_t)(int64_t)fmod(trunc(d), 4294967296.0);
     ret_maybe_i32(c, c->rdx, true, (uint32_t)v);
     tls_v8_cpu = prev;
@@ -1424,7 +1516,7 @@ static void v8_Value_Uint32Value(CPU64 *c, void *ud) {
     if (!o || !jsc) { ret_maybe_i32(c, c->rdx, false, 0); tls_v8_cpu = prev; return; }
     JSValueRef exc = NULL;
     double d = JSValueToNumber(jsc, v8_unwrap_jsv(jsc, v8_tag(o)), &exc);
-    if (exc) { ret_maybe_i32(c, c->rdx, false, 0); tls_v8_cpu = prev; return; }
+    if (exc) { v8_record_exception(g_cur_iso, jsc, exc); ret_maybe_i32(c, c->rdx, false, 0); tls_v8_cpu = prev; return; }
     uint32_t v = !isfinite(d) ? 0u : (uint32_t)(int64_t)fmod(trunc(d), 4294967296.0);
     ret_maybe_i32(c, c->rdx, true, v);
     tls_v8_cpu = prev;
@@ -1437,7 +1529,7 @@ static void v8_Value_NumberValue(CPU64 *c, void *ud) {
     if (!o || !jsc) { ret_maybe_f64(c, c->rdx, false, 0.0); tls_v8_cpu = prev; return; }
     JSValueRef exc = NULL;
     double d = JSValueToNumber(jsc, v8_unwrap_jsv(jsc, v8_tag(o)), &exc);
-    if (exc) { ret_maybe_f64(c, c->rdx, false, 0.0); tls_v8_cpu = prev; return; }
+    if (exc) { v8_record_exception(g_cur_iso, jsc, exc); ret_maybe_f64(c, c->rdx, false, 0.0); tls_v8_cpu = prev; return; }
     ret_maybe_f64(c, c->rdx, true, d);
     tls_v8_cpu = prev;
 }
@@ -1449,7 +1541,7 @@ static void v8_Value_ToNumber(CPU64 *c, void *ud) {
     if (!o || !jsc) { ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
     JSValueRef exc = NULL;
     double d = JSValueToNumber(jsc, v8_unwrap_jsv(jsc, v8_tag(o)), &exc);
-    if (exc) { ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
+    if (exc) { v8_record_exception(g_cur_iso, jsc, exc); ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
     ret_sret64(c, c->rdx, v8_alloc_handle(g_cur_iso, v8_wrap_jsv(g_cur_iso, jsc, JSValueMakeNumber(jsc, d))));
     tls_v8_cpu = prev;
 }
@@ -1461,7 +1553,7 @@ static void v8_Value_ToUint32(CPU64 *c, void *ud) {
     if (!o || !jsc) { ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
     JSValueRef exc = NULL;
     double d = JSValueToNumber(jsc, v8_unwrap_jsv(jsc, v8_tag(o)), &exc);
-    if (exc) { ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
+    if (exc) { v8_record_exception(g_cur_iso, jsc, exc); ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
     uint32_t u = !isfinite(d) ? 0u : (uint32_t)(int64_t)fmod(trunc(d), 4294967296.0);
     ret_sret64(c, c->rdx, v8_alloc_handle(g_cur_iso, v8_wrap_jsv(g_cur_iso, jsc, JSValueMakeNumber(jsc, (double)u))));
     tls_v8_cpu = prev;
@@ -1474,7 +1566,7 @@ static void v8_Value_ToString(CPU64 *c, void *ud) {
     if (!o || !jsc) { ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
     JSValueRef exc = NULL;
     JSStringRef s = JSValueToStringCopy(jsc, v8_unwrap_jsv(jsc, v8_tag(o)), &exc);
-    if (exc || !s) { if (s) JSStringRelease(s); ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
+    if (exc || !s) { if (exc) v8_record_exception(g_cur_iso, jsc, exc); if (s) JSStringRelease(s); ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
     JSValueRef sv = JSValueMakeString(jsc, s);
     JSStringRelease(s);
     ret_sret64(c, c->rdx, v8_alloc_handle(g_cur_iso, v8_wrap_jsv(g_cur_iso, jsc, sv)));
@@ -1488,7 +1580,7 @@ static void v8_Value_ToObject(CPU64 *c, void *ud) {
     if (!o || !jsc) { ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
     JSValueRef exc = NULL;
     JSObjectRef jo = JSValueToObject(jsc, v8_unwrap_jsv(jsc, v8_tag(o)), &exc);
-    if (exc || !jo) { ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
+    if (exc || !jo) { if (exc) v8_record_exception(g_cur_iso, jsc, exc); ret_sret64(c, c->rdx, 0); tls_v8_cpu = prev; return; }
     ret_sret64(c, c->rdx, v8_alloc_handle(g_cur_iso, v8_wrap_jsv(g_cur_iso, jsc, jo)));
     tls_v8_cpu = prev;
 }
@@ -1612,6 +1704,7 @@ static void v8_Object_Delete(CPU64 *c, void *ud) {
     JSStringRef ks = JSValueToStringCopy(jsc, v8_unwrap_jsv(jsc, v8_tag(k)), &exc);
     bool ok = (jo && ks && !exc) ? JSObjectDeleteProperty(jsc, jo, ks, &exc) : false;
     if (ks) JSStringRelease(ks);
+    if (exc) v8_record_exception(g_cur_iso, jsc, exc);
     ret_maybe_bool(c, sret, !exc, ok);
     tls_v8_cpu = prev;
 }
@@ -1753,6 +1846,14 @@ static void v8_ArrayBuffer_NewBackingStore(CPU64 *c, void *ud) {
     bs->deleter_data = win64_arg_i(c, 4);
     ret_sret64(c, c->rcx, (uint64_t)(uintptr_t)bs);
 }
+static void v8_bs_dealloc(void *bytes, void *deallocator_ctx) {
+    V8BackingStore *bs = (V8BackingStore *)deallocator_ctx;
+    if (!bs) return;
+    if (bs->deleter_cb && tls_v8_cpu) {
+        v8_call_win64(tls_v8_cpu, bs->deleter_cb, (uint64_t)(uintptr_t)bytes, (uint64_t)bs->byte_length, bs->deleter_data, 0);
+    }
+    free(bs);
+}
 static void v8_BackingStore_dtor(CPU64 *c, void *ud) { (void)ud; (void)c; }
 static void v8_ArrayBuffer_New(CPU64 *c, void *ud) {
     (void)ud;
@@ -1763,10 +1864,12 @@ static void v8_ArrayBuffer_New(CPU64 *c, void *ud) {
     JSContextRef jsc = v8_active_jsc(iso, 0);
     JSObjectRef ab = NULL;
     if (jsc && bs && bs->data) {
-        ab = JSObjectMakeArrayBufferWithBytesNoCopy(jsc, bs->data, bs->byte_length, NULL, NULL, NULL);
+        ab = JSObjectMakeArrayBufferWithBytesNoCopy(jsc, bs->data, bs->byte_length, v8_bs_dealloc, bs, NULL);
+        if (!ab) v8_bs_dealloc(bs->data, bs);
     } else if (jsc) {
         static uint8_t s_empty_ab[1];
         ab = JSObjectMakeArrayBufferWithBytesNoCopy(jsc, s_empty_ab, 0, NULL, NULL, NULL);
+        free(bs);
     }
     V8Obj *o = v8_alloc_obj(g_map_obj, V8K_AB);
     if (jsc) v8_obj_set_jsv(o, jsc, ab);

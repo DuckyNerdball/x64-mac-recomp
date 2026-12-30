@@ -594,10 +594,11 @@ static void w_eos_generic(CPU64 *c, void *ud) {
     uint64_t a1 = eos_marshal_arg(c->rdx);
     uint64_t a2 = eos_marshal_arg(c->r8);
     uint64_t a3 = eos_marshal_arg(c->r9);
-    uint64_t a4 = c->rsp ? win64_arg_i(c, 4) : 0;
-    uint64_t a5 = c->rsp ? win64_arg_i(c, 5) : 0;
-    uint64_t a6 = c->rsp ? win64_arg_i(c, 6) : 0;
-    uint64_t a7 = c->rsp ? win64_arg_i(c, 7) : 0;
+    /* shortcut: FP args (xmm0..3) need per-function typed shims; generic bridge only forwards integer/callback args. */
+    uint64_t a4 = eos_marshal_arg(c->rsp ? win64_arg_i(c, 4) : 0);
+    uint64_t a5 = eos_marshal_arg(c->rsp ? win64_arg_i(c, 5) : 0);
+    uint64_t a6 = eos_marshal_arg(c->rsp ? win64_arg_i(c, 6) : 0);
+    uint64_t a7 = eos_marshal_arg(c->rsp ? win64_arg_i(c, 7) : 0);
 
     CPU64 *prev = g_tls_cpu;
     g_tls_cpu = c;

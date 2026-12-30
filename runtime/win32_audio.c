@@ -281,6 +281,11 @@ static uint32_t wasapi_cap_read(WasapiClient *wc, uint8_t *dst, uint32_t bytes) 
     return bytes;
 }
 static void wasapi_log(const WasapiClient *wc, const char *what);
+/* KSDATAFORMAT_SUBTYPE_IEEE_FLOAT */
+static const uint8_t k_ieee_float_guid[16] = {
+    0x03,0x00,0x00,0x00, 0x00,0x00, 0x10,0x00, 0x80,0x00, 0x00,0xAA,0x00,0x38,0x9B,0x71
+};
+
 /* Sets the stream up for the WAVEFORMATEX at fmt_va and opens the device, or the test microphone. */
 static void stream_open(WasapiClient *wc, uint64_t fmt_va) {
     wc->channels = 2; wc->sample_rate = 48000; wc->bits = 32;
@@ -293,7 +298,9 @@ static void stream_open(WasapiClient *wc, uint64_t fmt_va) {
         if (ch >= 1 && ch <= 8) wc->channels = ch;
         if (hz >= 8000 && hz <= 192000) wc->sample_rate = hz;
         if (bits == 8 || bits == 16 || bits == 32) wc->bits = bits;
-        is_float = (tag == 3) || (tag == 0xFFFE && wc->bits == 32);
+        is_float = (tag == 3) || (tag == 0xFFFE && wc->bits == 32 &&
+                   R16(fmt_va + 16) >= 22 &&
+                   memcmp((const void *)(uintptr_t)(fmt_va + 24), k_ieee_float_guid, 16) == 0);
     }
     wc->frame_bytes = wc->channels * (wc->bits / 8);
     wc->buffer_frames = 2048;
@@ -550,8 +557,12 @@ static void wasapi_clock_GetPosition(CPU64 *c, void *ud) {
     WasapiClock *clk = (WasapiClock *)(uintptr_t)c->rcx;
     uint64_t played = 0;
     if (clk && clk->client) {
-        uint32_t pending = wasapi_render_pending(clk->client);
-        played = clk->client->frames_written > pending ? clk->client->frames_written - pending : 0;
+        if (clk->client->is_capture) {
+            played = clk->client->frames_written;
+        } else {
+            uint32_t pending = wasapi_render_pending(clk->client);
+            played = clk->client->frames_written > pending ? clk->client->frames_written - pending : 0;
+        }
     }
     if (c->rdx) W64(c->rdx, played);
     if (c->r8)  W64(c->r8, 0ULL);
@@ -1080,7 +1091,7 @@ static void xa2_fire_buf_end(CPU64 *c, XA2SourceVoice *v, uint64_t ctx_va) {
 }
 
 static _Thread_local XA2SourceVoice *g_tls_draining_voice = NULL;
-static void xa2_drain_voice_claimed(CPU64 *c, XA2SourceVoice *v, int force_all) {
+static int xa2_drain_voice_claimed(CPU64 *c, XA2SourceVoice *v, int force_all) {
     g_tls_draining_voice = v;
     int target_count = -1;
     if (force_all) {
@@ -1125,12 +1136,13 @@ static void xa2_drain_voice_claimed(CPU64 *c, XA2SourceVoice *v, int force_all) 
     int destroyed = __atomic_load_n(&v->destroyed, __ATOMIC_ACQUIRE);
     __atomic_store_n(&v->draining, 0, __ATOMIC_RELEASE);
     if (destroyed) { free(v->pend); free(v); }
+    return destroyed;
 }
 
-static void xa2_drain_voice(CPU64 *c, XA2SourceVoice *v, int force_all) {
-    if (!v) return;
-    if (__atomic_exchange_n(&v->draining, 1, __ATOMIC_ACQ_REL)) return;
-    xa2_drain_voice_claimed(c, v, force_all);
+static int xa2_drain_voice(CPU64 *c, XA2SourceVoice *v, int force_all) {
+    if (!v) return 0;
+    if (__atomic_exchange_n(&v->draining, 1, __ATOMIC_ACQ_REL)) return 0;
+    return xa2_drain_voice_claimed(c, v, force_all);
 }
 
 void win32_poll_audio_callbacks(CPU64 *c) {
@@ -1214,7 +1226,8 @@ static void xa2_CreateSourceVoice(CPU64 *c, void *ud) {
     uint16_t ch  = wfx ? R16(wfx + 2) : 2;
     uint32_t hz  = wfx ? R32(wfx + 4) : 44100;
     uint16_t bits = wfx ? R16(wfx + 14) : 16;
-    int is_flt = (tag == 3) || (tag == 0xFFFE && bits == 32 && wfx && R32(wfx + 24) == 3);
+    int is_flt = (tag == 3) || (tag == 0xFFFE && bits == 32 && wfx && R16(wfx + 16) >= 22 &&
+                 memcmp((const void *)(uintptr_t)(wfx + 24), k_ieee_float_guid, 16) == 0);
     sv->channels = (ch >= 1 && ch <= 8) ? ch : 2;
     sv->sample_rate = (hz >= 8000 && hz <= 192000) ? hz : 44100;
     sv->bits = (bits == 8 || bits == 16 || bits == 32) ? bits : 16;
@@ -1400,7 +1413,7 @@ static void xa2s_SubmitSourceBuffer(CPU64 *c, void *ud) {
         }
         pthread_mutex_lock(&g_xa2_mu);
         if (queued_audio) sv->total_submitted += queued_bytes;
-        if (bpf) sv->samples_played += queued_bytes / bpf;
+        else if (bpf) sv->samples_played += queued_bytes / bpf;
         if (sv->pend_count == sv->pend_cap && sv->pend_cap < 4096) {
             int ncap = sv->pend_cap ? sv->pend_cap * 2 : 32;
             if (ncap > 4096) ncap = 4096;
@@ -1437,10 +1450,17 @@ static void xa2s_FlushSourceBuffers(CPU64 *c, void *ud) {
 static void xa2s_GetState(CPU64 *c, void *ud) {
     (void)ud;
     XA2SourceVoice *sv = (XA2SourceVoice *)(uintptr_t)c->rcx;
-    if (sv) xa2_drain_voice(c, sv, 0);
+    if (sv && xa2_drain_voice(c, sv, 0)) return;
     if (c->rdx && sv) {
         pthread_mutex_lock(&g_xa2_mu);
         uint32_t pend = (uint32_t)sv->pend_count;
+        uint32_t bpf = (sv->channels ? sv->channels : 2) * ((sv->bits ? sv->bits : 16) / 8);
+        if (sv->dev && bpf) {
+            uint32_t queued = SDL_GetQueuedAudioSize(sv->dev);
+            uint64_t played_bytes = (sv->total_submitted > queued) ? (sv->total_submitted - queued) : 0;
+            uint64_t cur = played_bytes / bpf;
+            if (cur > sv->samples_played) sv->samples_played = cur;
+        }
         uint64_t played = sv->samples_played;
         pthread_mutex_unlock(&g_xa2_mu);
         /* xaudio2.h uses #pragma pack(push, 1), so SamplesPlayed sits at +12. */

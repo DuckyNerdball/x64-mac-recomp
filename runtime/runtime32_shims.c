@@ -105,7 +105,7 @@ static int x86_vformat(char *out, size_t cap, const char *fmt, const CPU64 *c, i
         if (conv == 'c') {
             uint32_t ch = x86_arg(c, arg_idx++);
             n = snprintf(tmp, sizeof(tmp), "%c", (int)(ch & 0xFF));
-        } else if (conv == 'f' || conv == 'g' || conv == 'e' || conv == 'F' || conv == 'G') {
+        } else if (conv == 'f' || conv == 'g' || conv == 'e' || conv == 'E' || conv == 'F' || conv == 'G' || conv == 'a' || conv == 'A') {
             uint32_t lo = x86_arg(c, arg_idx++);
             uint32_t hi = x86_arg(c, arg_idx++);
             uint64_t bits = (uint64_t)lo | ((uint64_t)hi << 32);
@@ -123,7 +123,7 @@ static int x86_vformat(char *out, size_t cap, const char *fmt, const CPU64 *c, i
                 spec[si++] = 'd'; spec[si] = '\0';
                 n = snprintf(tmp, sizeof(tmp), spec, v);
             }
-        } else if (conv == 'u' || conv == 'x' || conv == 'X' || conv == 'p') {
+        } else if (conv == 'u' || conv == 'o' || conv == 'x' || conv == 'X' || conv == 'p') {
             if (is_ll >= 2) {
                 uint64_t v = (uint64_t)x86_arg(c, arg_idx) | ((uint64_t)x86_arg(c, arg_idx + 1) << 32);
                 arg_idx += 2;
@@ -337,6 +337,7 @@ static Sync32Slot g_sync32[SYNC32_MAX];
 static Reg32Key   g_reg32_keys[REG32_MAX_KEYS];
 static Reg32Val   g_reg32_vals[REG32_MAX_VALS];
 static pthread_mutex_t g_f32_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_reg32_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_sync32_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_sync32_cv = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t g_slist32_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -344,7 +345,6 @@ typedef struct { pthread_mutex_t mu; uint8_t inited; } Cs32Entry;
 static Cs32Entry      *g_cs32_pages[CS32_PAGES];
 static uint32_t       *g_cs32_free = NULL;
 static uint32_t        g_cs32_free_top = 0;
-static uint32_t        g_cs32_free_cap = 0;
 static uint32_t        g_cs32_next = 0;
 static pthread_mutex_t g_cs32_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -479,18 +479,41 @@ static void w32_WriteFile(CPU64 *c, void *ud) {
         c->rax = 0U;
         return;
     }
-    ssize_t w = 0;
+    ssize_t total = 0;
     if (buf && n) {
+        const uint8_t *src = (const uint8_t *)RT_PTR(buf);
+        off_t off = ov ? (off_t)(((uint64_t)R32(ov + 12U) << 32) | (uint64_t)R32(ov + 8U)) : 0;
+        while ((uint32_t)total < n) {
+            ssize_t w = ov ? pwrite(fd, src + total, (size_t)(n - (uint32_t)total), off + total)
+                           : write(fd, src + total, (size_t)(n - (uint32_t)total));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                g_last_err32 = (uint32_t)errno;
+                total = -1;
+                break;
+            }
+            if (w == 0) break;
+            total += w;
+        }
         if (ov) {
-            off_t off = (off_t)(((uint64_t)R32(ov + 12U) << 32) | (uint64_t)R32(ov + 8U));
-            w = pwrite(fd, RT_PTR(buf), n, off);
-            if (w >= 0) W32(ov + 4U, (uint32_t)w);
-        } else {
-            w = write(fd, RT_PTR(buf), n);
+            if (total >= 0) {
+                W32(ov + 0U, 0U);
+                W32(ov + 4U, (uint32_t)total);
+            }
+            uint32_t hev = R32(ov + 16U);
+            if (hev >= SYNC32_BASE && hev < SYNC32_BASE + SYNC32_MAX) {
+                pthread_mutex_lock(&g_sync32_mu);
+                Sync32Slot *s = &g_sync32[hev - SYNC32_BASE];
+                if (s->used && s->kind == SYNC32_EVENT) {
+                    s->signaled = 1;
+                    pthread_cond_broadcast(&g_sync32_cv);
+                }
+                pthread_mutex_unlock(&g_sync32_mu);
+            }
         }
     }
-    if (p_wr) W32(p_wr, (uint32_t)(w > 0 ? w : 0));
-    c->rax = (w >= 0) ? 1U : 0U;
+    if (p_wr) W32(p_wr, (uint32_t)(total > 0 ? total : 0));
+    c->rax = (total >= 0) ? 1U : 0U;
 }
 static void w32_SetFilePointer(CPU64 *c, void *ud) {
     (void)ud;
@@ -531,7 +554,11 @@ static void w32_CloseHandle(CPU64 *c, void *ud) {
         File32Slot *s = &g_f32[h - F32_HANDLE_BASE];
         if (s->used) { if (s->fd >= 3) close(s->fd); s->used = 0; s->fd = -1; }
     } else if (h >= MAP32_BASE && h < MAP32_BASE + MAP32_MAX) {
-        g_map32[h - MAP32_BASE].used = 0;
+        Map32Slot *m = &g_map32[h - MAP32_BASE];
+        if (m->used) {
+            if (m->fd >= 0) { close(m->fd); m->fd = -1; }
+            m->used = 0;
+        }
     } else if (h >= THR32_BASE && h < THR32_BASE + THR32_MAX) {
         pthread_mutex_lock(&g_sync32_mu);
         Thr32Slot *t = &g_thr32[h - THR32_BASE];
@@ -796,19 +823,28 @@ static void w32_CreateFileMappingA(CPU64 *c, void *ud) {
     uint32_t hfile = x86_arg(c, 0), sz_lo = x86_arg(c, 4);
     stdcall_clean(c, 6);
     int fd = (hfile == 0xFFFFFFFFU) ? -1 : f32_to_fd(hfile);
-    if (fd >= 0 && sz_lo == 0) {
-        struct stat st;
-        if (fstat(fd, &st) == 0) sz_lo = (uint32_t)st.st_size;
+    int mfd = -1;
+    if (fd >= 0) {
+        if (sz_lo == 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0) sz_lo = (uint32_t)st.st_size;
+        }
+        mfd = dup(fd);
+        if (mfd < 0) { g_last_err32 = (uint32_t)errno; c->rax = 0; return; }
     }
+    pthread_mutex_lock(&g_f32_mu);
     for (int i = 0; i < MAP32_MAX; i++) {
         if (!g_map32[i].used) {
             g_map32[i].used = 1;
-            g_map32[i].fd = fd;
+            g_map32[i].fd = mfd;
             g_map32[i].size = sz_lo ? sz_lo : 4096U;
+            pthread_mutex_unlock(&g_f32_mu);
             c->rax = MAP32_BASE + (uint32_t)i;
             return;
         }
     }
+    pthread_mutex_unlock(&g_f32_mu);
+    if (mfd >= 0) close(mfd);
     c->rax = 0;
 }
 static void w32_MapViewOfFile(CPU64 *c, void *ud) {
@@ -1142,7 +1178,7 @@ static void w32_ReleaseSemaphore(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t h = x86_arg(c, 0), pprev = x86_arg(c, 2);
     int32_t rel = (int32_t)x86_arg(c, 1); stdcall_clean(c, 3);
-    int ok = 1;
+    int ok = 0;
     if (h >= SYNC32_BASE && h < SYNC32_BASE + SYNC32_MAX) {
         pthread_mutex_lock(&g_sync32_mu);
         Sync32Slot *s = &g_sync32[h - SYNC32_BASE];
@@ -1151,10 +1187,12 @@ static void w32_ReleaseSemaphore(CPU64 *c, void *ud) {
             if (rel > 0 && s->count <= s->max_count && rel <= s->max_count - s->count) {
                 s->count += rel;
                 pthread_cond_broadcast(&g_sync32_cv);
-            } else ok = 0;
+                ok = 1;
+            }
         }
         pthread_mutex_unlock(&g_sync32_mu);
     }
+    if (!ok) g_last_err32 = 6U;
     c->rax = (uint32_t)ok;
 }
 static void w32_CreateMutexCommon(CPU64 *c, uint32_t init_own, const char *name) {
@@ -1186,19 +1224,19 @@ static void w32_CreateMutexW(CPU64 *c, void *ud) {
 static void w32_ReleaseMutex(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t h = x86_arg(c, 0); stdcall_clean(c, 1);
-    int ok = 1;
+    int ok = 0;
     if (h >= SYNC32_BASE && h < SYNC32_BASE + SYNC32_MAX) {
         pthread_mutex_lock(&g_sync32_mu);
         Sync32Slot *s = &g_sync32[h - SYNC32_BASE];
         if (s->used && s->kind == SYNC32_MUTEX) {
             if (s->lock_count > 0 && s->owner_tid == w32_cur_tid()) {
                 if (--s->lock_count == 0) { s->owner_tid = 0; pthread_cond_broadcast(&g_sync32_cv); }
-            } else {
-                ok = 0;
+                ok = 1;
             }
         }
         pthread_mutex_unlock(&g_sync32_mu);
     }
+    if (!ok) g_last_err32 = 6U;
     c->rax = (uint32_t)ok;
 }
 static void w32_GetExitCodeThread(CPU64 *c, void *ud) {
@@ -1418,6 +1456,7 @@ static void w32_ret0_10(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 10); c-
 /* ---- 32-bit Advapi32 Registry ---- */
 static uint32_t reg32_open_key(uint32_t parent_hk, const char *sub) {
     char full[256];
+    pthread_mutex_lock(&g_reg32_mu);
     if (parent_hk >= REG32_BASE && parent_hk < REG32_BASE + REG32_MAX_KEYS &&
         g_reg32_keys[parent_hk - REG32_BASE].used) {
         if (sub && sub[0]) snprintf(full, sizeof(full), "%s\\%s", g_reg32_keys[parent_hk - REG32_BASE].path, sub);
@@ -1426,15 +1465,20 @@ static uint32_t reg32_open_key(uint32_t parent_hk, const char *sub) {
         snprintf(full, sizeof(full), "%08x\\%s", parent_hk, sub ? sub : "");
     }
     for (int i = 0; i < REG32_MAX_KEYS; i++) {
-        if (g_reg32_keys[i].used && strcasecmp(g_reg32_keys[i].path, full) == 0) return REG32_BASE + (uint32_t)i;
+        if (g_reg32_keys[i].used && strcasecmp(g_reg32_keys[i].path, full) == 0) {
+            pthread_mutex_unlock(&g_reg32_mu);
+            return REG32_BASE + (uint32_t)i;
+        }
     }
     for (int i = 0; i < REG32_MAX_KEYS; i++) {
         if (!g_reg32_keys[i].used) {
             g_reg32_keys[i].used = 1;
             snprintf(g_reg32_keys[i].path, sizeof(g_reg32_keys[i].path), "%s", full);
+            pthread_mutex_unlock(&g_reg32_mu);
             return REG32_BASE + (uint32_t)i;
         }
     }
+    pthread_mutex_unlock(&g_reg32_mu);
     return 0;
 }
 static void w32_RegOpenKeyExA(CPU64 *c, void *ud) {
@@ -1478,7 +1522,11 @@ static void w32_RegCreateKeyExW(CPU64 *c, void *ud) {
     c->rax = hk ? 0U : 5U;
 }
 static uint32_t reg32_set_val(uint32_t hk, const char *vn, uint32_t type, uint32_t data, uint32_t cb, int wide) {
-    if (hk < REG32_BASE || hk >= REG32_BASE + REG32_MAX_KEYS || !g_reg32_keys[hk - REG32_BASE].used) return 6U;
+    pthread_mutex_lock(&g_reg32_mu);
+    if (hk < REG32_BASE || hk >= REG32_BASE + REG32_MAX_KEYS || !g_reg32_keys[hk - REG32_BASE].used) {
+        pthread_mutex_unlock(&g_reg32_mu);
+        return 6U;
+    }
     const char *kp = g_reg32_keys[hk - REG32_BASE].path;
     if (!vn) vn = "";
     int idx = -1;
@@ -1486,7 +1534,7 @@ static uint32_t reg32_set_val(uint32_t hk, const char *vn, uint32_t type, uint32
         if (g_reg32_vals[i].used && strcasecmp(g_reg32_vals[i].key, kp) == 0 && strcasecmp(g_reg32_vals[i].name, vn) == 0) { idx = i; break; }
         if (!g_reg32_vals[i].used && idx < 0) idx = i;
     }
-    if (idx < 0) return 14U;
+    if (idx < 0) { pthread_mutex_unlock(&g_reg32_mu); return 14U; }
     g_reg32_vals[idx].used = 1;
     snprintf(g_reg32_vals[idx].key, sizeof(g_reg32_vals[idx].key), "%s", kp);
     snprintf(g_reg32_vals[idx].name, sizeof(g_reg32_vals[idx].name), "%s", vn);
@@ -1503,10 +1551,15 @@ static uint32_t reg32_set_val(uint32_t hk, const char *vn, uint32_t type, uint32
         g_reg32_vals[idx].size = cp;
         if (data && cp) memcpy(g_reg32_vals[idx].data, RT_PTR(data), cp);
     }
+    pthread_mutex_unlock(&g_reg32_mu);
     return 0U;
 }
 static uint32_t reg32_query_val(uint32_t hk, const char *vn, uint32_t ptype, uint32_t pdata, uint32_t pcb, int wide) {
-    if (hk < REG32_BASE || hk >= REG32_BASE + REG32_MAX_KEYS || !g_reg32_keys[hk - REG32_BASE].used) return 2U;
+    pthread_mutex_lock(&g_reg32_mu);
+    if (hk < REG32_BASE || hk >= REG32_BASE + REG32_MAX_KEYS || !g_reg32_keys[hk - REG32_BASE].used) {
+        pthread_mutex_unlock(&g_reg32_mu);
+        return 2U;
+    }
     const char *kp = g_reg32_keys[hk - REG32_BASE].path;
     if (!vn) vn = "";
     for (int i = 0; i < REG32_MAX_VALS; i++) {
@@ -1519,36 +1572,29 @@ static uint32_t reg32_query_val(uint32_t hk, const char *vn, uint32_t ptype, uin
                 size_t csz = g_reg32_vals[i].size < sizeof(u8) ? g_reg32_vals[i].size : sizeof(u8) - 1;
                 memcpy(u8, g_reg32_vals[i].data, csz);
                 u8[csz] = '\0';
-                uint16_t tmpw[512];
-                size_t nw = 0;
-                const uint8_t *s = (const uint8_t *)u8;
-                while (*s && nw + 1 < 512) {
-                    uint8_t b0 = *s++;
-                    uint32_t cp = b0;
-                    if (b0 >= 0x80U) {
-                        if ((b0 & 0xE0U) == 0xC0U && (s[0] & 0xC0U) == 0x80U) { cp = ((uint32_t)(b0 & 0x1FU) << 6) | (s[0] & 0x3FU); s += 1; }
-                        else if ((b0 & 0xF0U) == 0xE0U && (s[0] & 0xC0U) == 0x80U && (s[1] & 0xC0U) == 0x80U) { cp = ((uint32_t)(b0 & 0x0FU) << 12) | ((uint32_t)(s[0] & 0x3FU) << 6) | (s[1] & 0x3FU); s += 2; }
-                    }
-                    tmpw[nw++] = (uint16_t)(cp <= 0xFFFFU ? cp : '?');
-                }
-                tmpw[nw++] = 0;
+                pthread_mutex_unlock(&g_reg32_mu);
+                uint32_t tmp_va = rt_alloc32(512 * 2);
+                if (!tmp_va) return 14U;
+                size_t nw = x86_u8_to_w16(u8, tmp_va, 512) + 1U;
                 uint32_t need = (uint32_t)(nw * 2U);
                 if (pcb) W32(pcb, need);
                 if (pdata) {
                     if (cap < need) return 234U /* ERROR_MORE_DATA */;
-                    memcpy(RT_PTR(pdata), tmpw, need);
+                    memcpy(RT_PTR(pdata), RT_PTR(tmp_va), need);
                 }
                 return 0U;
             }
             uint32_t need = g_reg32_vals[i].size;
             if (pcb) W32(pcb, need);
             if (pdata) {
-                if (cap < need) return 234U /* ERROR_MORE_DATA */;
+                if (cap < need) { pthread_mutex_unlock(&g_reg32_mu); return 234U /* ERROR_MORE_DATA */; }
                 if (need) memcpy(RT_PTR(pdata), g_reg32_vals[i].data, need);
             }
+            pthread_mutex_unlock(&g_reg32_mu);
             return 0U;
         }
     }
+    pthread_mutex_unlock(&g_reg32_mu);
     return 2U;
 }
 static void w32_RegSetValueExA(CPU64 *c, void *ud) {
@@ -2347,6 +2393,7 @@ static void w32_cdecl_ret1(CPU64 *c, void *ud) { (void)ud; c->rax = 1; }
 #define DS32_MAX_BUFS 64
 typedef struct {
     int used;
+    int closing;
     int is_primary;
     uint32_t flags;
     uint32_t guest_va;
@@ -2373,22 +2420,33 @@ static void ds32_audio_cb(void *ud, Uint8 *stream, int len) {
     memset(stream, 0, (size_t)len);
     if (!b || len <= 0) return;
     pthread_mutex_lock(&g_ds32_mu);
-    if (!b->used || !b->playing || !b->guest_va || !b->size) {
+    if (!b->used || b->closing || !b->playing || !b->guest_va || !b->size) {
         pthread_mutex_unlock(&g_ds32_mu);
         return;
     }
     const uint8_t *ring = (const uint8_t *)RT_PTR(b->guest_va);
+    uint32_t frame = b->block_align ? (uint32_t)b->block_align : 1U;
     int rem = len, out_off = 0;
     while (rem > 0) {
         uint32_t avail = b->size - b->play_pos;
-        if (avail == 0) {
+        if (avail < frame) {
             if (!b->looping) { b->playing = 0; break; }
             b->play_pos = 0;
             avail = b->size;
+            if (avail < frame) break;
         }
         uint32_t take = ((uint32_t)rem < avail) ? (uint32_t)rem : avail;
+        if (take >= frame) take = (take / frame) * frame;
+        else break;
         if (b->vol_lin >= 0.999f) {
             memcpy(stream + out_off, ring + b->play_pos, take);
+        } else if (b->bits == 8 && b->fmt_tag == 1) {
+            const uint8_t *sp = ring + b->play_pos;
+            uint8_t *dp = stream + out_off;
+            for (uint32_t i = 0; i < take; i++) {
+                int v = (int)(((float)((int)sp[i] - 128)) * b->vol_lin) + 128;
+                dp[i] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
+            }
         } else if (b->bits == 16 && b->fmt_tag == 1) {
             const int16_t *sp = (const int16_t *)(ring + b->play_pos);
             int16_t *dp = (int16_t *)(stream + out_off);
@@ -2432,7 +2490,7 @@ static void ds32_open_dev_locked(DS32Buf *b) {
     if (!(SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO)) (void)SDL_InitSubSystem(SDL_INIT_AUDIO);
     SDL_AudioDeviceID d = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
     pthread_mutex_lock(&g_ds32_mu);
-    if (!b->used) {
+    if (!b->used || b->closing) {
         if (d) { pthread_mutex_unlock(&g_ds32_mu); SDL_CloseAudioDevice(d); pthread_mutex_lock(&g_ds32_mu); }
         return;
     }
@@ -2464,24 +2522,34 @@ static void ds32_unk_QI(CPU64 *c, void *ud) {
 static void ds32_unk_AddRef(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t self = x86_arg(c, 0); stdcall_clean(c, 1);
-    uint32_t rc = self ? (R32(self + 12U) + 1U) : 1U;
-    if (self) W32(self + 12U, rc);
+    uint32_t rc = self ? __atomic_add_fetch((uint32_t *)RT_PTR(self + 12U), 1U, __ATOMIC_RELAXED) : 1U;
     c->rax = rc;
 }
 static void ds32_buf_Release(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t self = x86_arg(c, 0); stdcall_clean(c, 1);
     if (!self) { c->rax = 0; return; }
-    uint32_t prev = R32(self + 12U);
-    uint32_t rc = prev ? (prev - 1U) : 0U;
-    W32(self + 12U, rc);
+    uint32_t *rc_p = (uint32_t *)RT_PTR(self + 12U);
+    uint32_t prev = __atomic_load_n(rc_p, __ATOMIC_ACQUIRE);
+    uint32_t rc = 0U;
+    for (;;) {
+        rc = prev ? (prev - 1U) : 0U;
+        if (__atomic_compare_exchange_n(rc_p, &prev, rc, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
     if (prev == 1U) {
         uint32_t id = R32(self + 4U);
         if (id >= 1U && id < DS32_MAX_BUFS) {
             pthread_mutex_lock(&g_ds32_mu);
-            g_ds32_bufs[id].playing = 0;
-            ds32_close_dev_locked(&g_ds32_bufs[id]);
-            g_ds32_bufs[id].used = 0;
+            DS32Buf *b = &g_ds32_bufs[id];
+            b->playing = 0;
+            b->closing = 1;
+            SDL_AudioDeviceID d = b->dev;
+            b->dev = 0;
+            pthread_mutex_unlock(&g_ds32_mu);
+            if (d) SDL_CloseAudioDevice(d);
+            pthread_mutex_lock(&g_ds32_mu);
+            b->used = 0;
+            b->closing = 0;
             pthread_mutex_unlock(&g_ds32_mu);
         }
     }
@@ -2569,25 +2637,30 @@ static void ds32_buf_Lock(CPU64 *c, void *ud) {
     uint32_t flags = x86_arg(c, 7);
     stdcall_clean(c, 8);
     uint32_t id = self ? R32(self + 4U) : 0U;
-    if (id < 1U || id >= DS32_MAX_BUFS || !g_ds32_bufs[id].guest_va || !g_ds32_bufs[id].size) {
+    if (id < 1U || id >= DS32_MAX_BUFS) {
         c->rax = 0x80070057U; return;
     }
+    pthread_mutex_lock(&g_ds32_mu);
     DS32Buf *b = &g_ds32_bufs[id];
+    if (!b->used || b->closing || !b->guest_va || !b->size) {
+        pthread_mutex_unlock(&g_ds32_mu);
+        c->rax = 0x80070057U; return;
+    }
     if (flags & 2U /* DSBLOCK_ENTIREBUFFER */) { off = 0; bytes = b->size; }
     else if (flags & 1U /* DSBLOCK_FROMWRITECURSOR */) {
-        pthread_mutex_lock(&g_ds32_mu);
         uint32_t lead = (uint32_t)b->block_align * 512U;
         if (lead >= b->size) lead = b->size / 4U;
         off = (b->play_pos + lead) % b->size;
-        pthread_mutex_unlock(&g_ds32_mu);
     }
     off %= b->size;
     if (bytes > b->size) bytes = b->size;
     uint32_t n1 = bytes, n2 = 0;
     if (off + bytes > b->size) { n1 = b->size - off; n2 = bytes - n1; }
-    if (pp1) W32(pp1, b->guest_va + off);
+    uint32_t gva = b->guest_va;
+    pthread_mutex_unlock(&g_ds32_mu);
+    if (pp1) W32(pp1, gva + off);
     if (pb1) W32(pb1, n1);
-    if (pp2) W32(pp2, n2 ? b->guest_va : 0U);
+    if (pp2) W32(pp2, n2 ? gva : 0U);
     if (pb2) W32(pb2, n2);
     c->rax = 0;
 }
@@ -2642,8 +2715,12 @@ static void ds32_buf_SetVolume(CPU64 *c, void *ud) {
     if (id >= 1U && id < DS32_MAX_BUFS) {
         if (v < -10000) v = -10000;
         if (v > 0) v = 0;
-        g_ds32_bufs[id].vol_db = v;
-        g_ds32_bufs[id].vol_lin = (v <= -9999) ? 0.0f : powf(10.0f, (float)v / 2000.0f);
+        pthread_mutex_lock(&g_ds32_mu);
+        if (g_ds32_bufs[id].used && !g_ds32_bufs[id].closing) {
+            g_ds32_bufs[id].vol_db = v;
+            g_ds32_bufs[id].vol_lin = (v <= -9999) ? 0.0f : powf(10.0f, (float)v / 2000.0f);
+        }
+        pthread_mutex_unlock(&g_ds32_mu);
     }
     c->rax = 0;
 }
@@ -2651,7 +2728,25 @@ static void ds32_buf_SetFrequency(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t self = x86_arg(c, 0), f = x86_arg(c, 1); stdcall_clean(c, 2);
     uint32_t id = self ? R32(self + 4U) : 0U;
-    if (id >= 1U && id < DS32_MAX_BUFS && f >= 100U && f <= 200000U) g_ds32_bufs[id].freq = f;
+    if (id >= 1U && id < DS32_MAX_BUFS && f >= 100U && f <= 200000U) {
+        pthread_mutex_lock(&g_ds32_mu);
+        DS32Buf *b = &g_ds32_bufs[id];
+        if (b->used && !b->closing) {
+            int was_playing = b->playing;
+            int had_dev = (b->dev != 0);
+            b->freq = f;
+            if (had_dev || was_playing) {
+                ds32_close_dev_locked(b);
+                if (b->used && !b->closing) ds32_open_dev_locked(b);
+            }
+            SDL_AudioDeviceID d = b->dev;
+            pthread_mutex_unlock(&g_ds32_mu);
+            if (d && was_playing) SDL_PauseAudioDevice(d, 0);
+            c->rax = 0;
+            return;
+        }
+        pthread_mutex_unlock(&g_ds32_mu);
+    }
     c->rax = 0;
 }
 static void ds32_buf_Stop(CPU64 *c, void *ud) {
@@ -2721,9 +2816,16 @@ static void ds32_ds_VerifyCert(CPU64 *c, void *ud) {
 static void ds32_ds_Release(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t self = x86_arg(c, 0); stdcall_clean(c, 1);
-    uint32_t rc = self ? R32(self + 12U) : 0U;
-    if (rc > 1U) { rc--; W32(self + 12U, rc); }
-    c->rax = rc;
+    if (!self) { c->rax = 0; return; }
+    uint32_t *rc_p = (uint32_t *)RT_PTR(self + 12U);
+    uint32_t prev = __atomic_load_n(rc_p, __ATOMIC_ACQUIRE);
+    while (prev > 1U) {
+        if (__atomic_compare_exchange_n(rc_p, &prev, prev - 1U, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            c->rax = prev - 1U;
+            return;
+        }
+    }
+    c->rax = prev;
 }
 static void ds32_init_vtables(void) {
     if (g_ds32_vt_ds) return;
@@ -3043,20 +3145,8 @@ static void w32_DeleteCs(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t p = x86_arg(c, 0); stdcall_clean(c, 1);
     if (!p) return;
+    /* shortcut: avoid recycling CRITICAL_SECTION slots so concurrent Enter/Leave waiters never hit a reused mutex. */
     pthread_mutex_lock(&g_cs32_alloc_mu);
-    uint32_t tag = R32(p + 16U);
-    if ((tag & 0xFFFF0000U) == CS32_TAG) {
-        uint32_t idx = tag & 0xFFFFU;
-        Cs32Entry *e = w32_cs_entry_locked(idx, 0);
-        if (e && e->inited) {
-            if (g_cs32_free_top == g_cs32_free_cap) {
-                uint32_t ncap = g_cs32_free_cap ? g_cs32_free_cap * 2U : 256U;
-                uint32_t *nf = (uint32_t *)realloc(g_cs32_free, (size_t)ncap * sizeof(uint32_t));
-                if (nf) { g_cs32_free = nf; g_cs32_free_cap = ncap; }
-            }
-            if (g_cs32_free_top < g_cs32_free_cap) g_cs32_free[g_cs32_free_top++] = idx;
-        }
-    }
     W32(p + 16U, 0U);
     pthread_mutex_unlock(&g_cs32_alloc_mu);
 }

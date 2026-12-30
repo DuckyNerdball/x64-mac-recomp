@@ -28,6 +28,9 @@ static void w_gd_ret1(CPU64 *c, void *ud)     { (void)ud; c->rax = 1; }
 static void w_gd_ret_err2(CPU64 *c, void *ud) { (void)ud; c->rax = 2; }
 static void w_gd_ret_enoif(CPU64 *c, void *ud){ (void)ud; c->rax = 0x80004002ULL; /* E_NOINTERFACE */ }
 static void w_gd_ret_efail(CPU64 *c, void *ud){ (void)ud; c->rax = 0x80004005ULL; /* E_FAIL */ }
+static void w_gd_ret_not_impl(CPU64 *c, void *ud){ (void)ud; c->rax = 0xC0000002ULL; /* STATUS_NOT_IMPLEMENTED */ }
+static void w_gd_ret_hid_err(CPU64 *c, void *ud){ (void)ud; c->rax = 0xC0110001ULL; /* HIDP_STATUS_INVALID_PREPARSED_DATA */ }
+static void w_gd_ret_neg1(CPU64 *c, void *ud){ (void)ud; c->rax = (uint64_t)(int64_t)-1; /* GEOID_NOT_AVAILABLE */ }
 
 /* ---- Patch MinGW-w64 PE64 IAT data imports (__initenv, _commode, _fmode, _timezone, _tzname) ---- */
 static uint64_t g_mingw_initenv = 0;
@@ -289,9 +292,18 @@ int win32_vfmt_ex(char *dst, size_t cap, const char *fmt, uint64_t va_ptr, int i
             n = VFMT_CALL(spec, dv);
         } else if (conv == 'p') {
             n = VFMT_CALL(spec, (void *)(uintptr_t)v);
-        } else if (conv == 'c') {
-            char cspec[64]; snprintf(cspec, sizeof(cspec), "%sc", pfx);
-            n = VFMT_CALL(cspec, (int)v);
+        } else if (conv == 'c' || conv == 'C') {
+            int want_wide = is_wide_fmt ? ((conv == 'c' && !is_h) || is_l) : (conv == 'C' || is_l);
+            if (want_wide && (v & 0xFFFFU) != 0) {
+                uint16_t ws[2] = { (uint16_t)(v & 0xFFFFU), 0 };
+                char u8[8] = {0};
+                win32_w16_to_u8(ws, u8, sizeof(u8));
+                char sspec[64]; snprintf(sspec, sizeof(sspec), "%ss", pfx);
+                n = VFMT_CALL(sspec, u8);
+            } else {
+                char cspec[64]; snprintf(cspec, sizeof(cspec), "%sc", pfx);
+                n = VFMT_CALL(cspec, (int)v);
+            }
         } else if (conv == 'x' || conv == 'X' || conv == 'u' || conv == 'o') {
             char uspec[64]; snprintf(uspec, sizeof(uspec), "%sll%c", pfx, conv);
             unsigned long long uv = (unsigned long long)(is_ll ? v : (uint32_t)v);
@@ -1001,7 +1013,7 @@ static void di8_EnumDevices(CPU64 *c, void *ud) {
         /* DIDEVICEINSTANCEA (580B) / DIDEVICEINSTANCEW (1100B) */
         uint8_t inst[1120];
         memset(inst, 0, sizeof(inst));
-        uint32_t sz = (di && di->is_wide) ? 1096U : 580U;
+        uint32_t sz = (di && di->is_wide) ? 1100U : 580U;
         memcpy(inst + 0, &sz, 4);
         uint32_t guid0 = 0xD1000000U + (uint32_t)pad_i;
         memcpy(inst + 4,  &guid0, 4); /* guidInstance */
@@ -1168,12 +1180,17 @@ static char *g_clip_text = NULL;
 static void *g_clip_ret_buf = NULL;
 
 static const char *clip_get_utf8(void) {
-    if (!getenv("ELF64_HEADLESS") && SDL_WasInit(SDL_INIT_VIDEO) && SDL_HasClipboardText()) {
-        char *t = SDL_GetClipboardText();
-        if (t) {
+    if (!getenv("ELF64_HEADLESS") && SDL_WasInit(SDL_INIT_VIDEO)) {
+        if (SDL_HasClipboardText()) {
+            char *t = SDL_GetClipboardText();
+            if (t) {
+                free(g_clip_text);
+                g_clip_text = strdup(t);
+                SDL_free(t);
+            }
+        } else {
             free(g_clip_text);
-            g_clip_text = strdup(t);
-            SDL_free(t);
+            g_clip_text = NULL;
         }
     }
     return g_clip_text;
@@ -1287,13 +1304,13 @@ void rt_register_win32_godot(void) {
     REG("K32GetPerformanceInfo", w_K32GetPerformanceInfo);
     REG("AddDllDirectory", w_gd_ret1); REG("RemoveDllDirectory", w_gd_ret1);
     REG("CreateSymbolicLinkW", w_gd_ret0); REG("GetConsoleProcessList", w_gd_ret0);
-    REG("GetConsoleWindow", w_gd_ret0); REG("GetGeoInfoW", w_gd_ret0); REG("GetUserGeoID", w_gd_ret0);
+    REG("GetConsoleWindow", w_gd_ret0); REG("GetGeoInfoW", w_gd_ret0); REG("GetUserGeoID", w_gd_ret_neg1);
     REG("GetThreadTimes", w_gd_ret1); REG("GetVolumeInformationW", w_gd_ret0);
     REG("InitializeProcThreadAttributeList", w_gd_ret1); REG("UpdateProcThreadAttribute", w_gd_ret1);
     REG("DeleteProcThreadAttributeList", w_gd_ret0); REG("OpenMutexW", w_gd_ret0);
     REG("PowerCreateRequest", w_gd_ret1); REG("PowerSetRequest", w_gd_ret1); REG("PowerClearRequest", w_gd_ret1);
     REG("SetConsoleCP", w_gd_ret1); REG("SetConsoleOutputCP", w_gd_ret1); REG("VerifyVersionInfoW", w_gd_ret1);
-    REG("NtQueryInformationFile", w_gd_ret_efail); REG("NtWriteFile", w_gd_ret_efail);
+    REG("NtQueryInformationFile", w_gd_ret_not_impl); REG("NtWriteFile", w_gd_ret_not_impl);
 
     /* User32 / GDI32 / Shell32 / SHCore / DWM / IMM32 */
     REG("CommandLineToArgvW", w_CommandLineToArgvW);
@@ -1346,7 +1363,7 @@ void rt_register_win32_godot(void) {
     REG("UiaRaiseAutomationEvent", w_gd_ret0); REG("UiaRaiseAutomationPropertyChangedEvent", w_gd_ret0);
     REG("UiaReturnRawElementProvider", w_gd_ret0);
     REG("HidD_FreePreparsedData", w_gd_ret1); REG("HidD_GetPreparsedData", w_gd_ret0);
-    REG("HidD_GetProductString", w_gd_ret0); REG("HidP_GetCaps", w_gd_ret0);
+    REG("HidD_GetProductString", w_gd_ret0); REG("HidP_GetCaps", w_gd_ret_hid_err);
     REG("CertEnumCertificatesInStore", w_gd_ret0);
     REG("CertGetCertificateContextProperty", w_gd_ret0);
     REG("CryptBinaryToStringA", w_gd_ret0);

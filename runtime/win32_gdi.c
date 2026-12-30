@@ -100,6 +100,11 @@ static void w_AddFontResourceA(CPU64 *c, void *ud) {
     c->rax = 1;
 }
 
+static void gdi_release_data(void *info, const void *data, size_t size) {
+    (void)info; (void)size;
+    free((void *)data);
+}
+
 static void w_AddFontMemResourceEx(CPU64 *c, void *ud) {
     (void)ud;
     const void *data = (const void *)(uintptr_t)c->rcx;
@@ -109,9 +114,10 @@ static void w_AddFontMemResourceEx(CPU64 *c, void *ud) {
     void *copy = malloc(len);
     if (!copy) { c->rax = 0; return; }
     memcpy(copy, data, len);
-    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, copy, len, NULL);
+    CGDataProviderRef prov = CGDataProviderCreateWithData(NULL, copy, len, gdi_release_data);
     CGFontRef cg = prov ? CGFontCreateWithDataProvider(prov) : NULL;
     if (prov) CGDataProviderRelease(prov);
+    else free(copy);
     if (cg) {
         gdi_register_cgfont(cg, "MemFont");
         CGFontRelease(cg);
@@ -119,7 +125,6 @@ static void w_AddFontMemResourceEx(CPU64 *c, void *ud) {
         c->rax = 0x53001ULL;
         return;
     }
-    free(copy);
     c->rax = 0;
 }
 
@@ -748,13 +753,24 @@ static void w_GetGlyphOutlineA(CPU64 *c, void *ud) {
     }
 
     uint32_t fmt = fuFormat & 0x7FU;
+    if (fmt == 2 /* GGO_NATIVE */ || fmt == 3 /* GGO_BEZIER */) {
+        CFRelease(ct);
+        c->rax = 0xFFFFFFFFULL; /* GDI_ERROR */
+        return;
+    }
     if (fmt == 0 /* GGO_METRICS */ || bw == 0 || bh == 0) {
         CFRelease(ct);
         c->rax = 0;
         return;
     }
     uint32_t pitch = (fmt == 1 /* GGO_BITMAP */) ? (uint32_t)(((bw + 31) / 32) * 4) : (uint32_t)((bw + 3) & ~3);
-    uint32_t need = pitch * (uint32_t)bh;
+    uint64_t need64 = (uint64_t)pitch * (uint64_t)bh;
+    if (need64 > 0xFFFFFFFFULL) {
+        CFRelease(ct);
+        c->rax = 0xFFFFFFFFULL; /* GDI_ERROR */
+        return;
+    }
+    uint32_t need = (uint32_t)need64;
     if (!buf || cb == 0) {
         CFRelease(ct);
         c->rax = need;

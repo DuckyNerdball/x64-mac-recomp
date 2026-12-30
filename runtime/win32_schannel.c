@@ -40,7 +40,7 @@ enum { SECBUFFER_EMPTY, SECBUFFER_DATA, SECBUFFER_TOKEN, SECBUFFER_MISSING = 4, 
 #define SCH_CRED_MANUAL_CRED_VALIDATION 0x00000008U
 
 #define TLS_HEADER  5U     /* record header: the part every cipher suite has in front of the data */
-#define TLS_TRAILER 128U   /* room for explicit IV, MAC/tag and padding of any TLS 1.2 suite */
+#define TLS_TRAILER 384U   /* room for explicit IV, MAC/tag and padding of any TLS 1.2 suite (incl. CBC) */
 #define TLS_MAX     16384U
 
 typedef struct { uint8_t *p; size_t len, cap; } Bytes;
@@ -231,6 +231,10 @@ static void w_InitializeSecurityContext(CPU64 *c, void *ud) {
     if (x->closing) {
         SSLClose(x->ssl);
         res = SEC_E_OK;
+    } else if (!fresh && x->out.len > 0) {
+        /* Drain pending handshake output from a previous SEC_E_BUFFER_TOO_SMALL before re-ingesting input. */
+        res = x->done ? SEC_E_OK : SEC_I_CONTINUE_NEEDED;
+        if (extra && left) buf_set(extra, SECBUFFER_EXTRA, (uint32_t)left, (uint64_t)(uintptr_t)p);
     } else if (!fresh && left && !record_len(p, left)) {
         pthread_mutex_unlock(&x->mu);
         buf_set(extra, SECBUFFER_MISSING, left < TLS_HEADER ? (uint32_t)(TLS_HEADER - left)
@@ -330,9 +334,11 @@ static void w_EncryptMessage(CPU64 *c, void *ud) {
     uint64_t t = desc_find(c->r8, SECBUFFER_STREAM_TRAILER);
     if (!x || !x->done) { c->rax = SEC_E_INVALID_HANDLE; return; }
     if (!h || !d || !t || R32(h) < TLS_HEADER || R32(d) > TLS_MAX) { c->rax = SEC_E_INVALID_TOKEN; return; }
+    if (R32(t) < TLS_TRAILER) { c->rax = SEC_E_BUFFER_TOO_SMALL; return; }
     uint32_t n = R32(d);
     size_t done = 0;
     pthread_mutex_lock(&x->mu);
+    x->out.len = 0;
     OSStatus s = SSLWrite(x->ssl, (const void *)(uintptr_t)R64(d + 8), n, &done);
     size_t len = x->out.len;
     uint32_t res = s == noErr && done == n ? SEC_E_OK : s == noErr ? SEC_E_ILLEGAL_MESSAGE : map_status(s);
@@ -364,9 +370,13 @@ static void w_DecryptMessage(CPU64 *c, void *ud) {
         return;
     }
     size_t got = 0;
+    uint8_t dummy = 0;
+    void *rbuf = (n > TLS_HEADER) ? (void *)(p + TLS_HEADER) : (void *)&dummy;
+    size_t rlen = (n > TLS_HEADER) ? (n - TLS_HEADER) : 1;
     pthread_mutex_lock(&x->mu);
-    OSStatus s = bytes_add(&x->in, p, n) ? SSLRead(x->ssl, p + TLS_HEADER, n - TLS_HEADER, &got) : errSSLInternal;
+    OSStatus s = bytes_add(&x->in, p, n) ? SSLRead(x->ssl, rbuf, rlen, &got) : errSSLInternal;
     pthread_mutex_unlock(&x->mu);
+    if (n == TLS_HEADER) got = 0;
     if (s == errSSLWouldBlock) s = noErr; /* the record held no more data than this */
     uint32_t res = map_status(s);
     if (res != SEC_E_OK && res != SEC_I_CONTEXT_EXPIRED) { c->rax = res; return; }

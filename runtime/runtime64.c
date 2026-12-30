@@ -1,6 +1,7 @@
 #include <stdatomic.h>
 #include "runtime64.h"
 
+#include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <execinfo.h>
@@ -199,7 +200,11 @@ void rt_register_shim(const char *name, RTShimFn fn, void *userdata) {
 RTShimFn rt_find_shim(const char *name, void **out_userdata) {
     /* Strip optional glibc version suffix (e.g., sym@GLIBC_2.2.5) on ELF and stdcall @N on PE32;
      * MSVC C++ mangled Win64 symbols legitimately contain '@'. */
+#ifdef ELF64_ARCH32
+    const char *at = strchr(name, '@');
+#else
     const char *at = g_rt_is_win64 ? NULL : strchr(name, '@');
+#endif
     size_t nlen = at ? (size_t)(at - name) : strlen(name);
     for (size_t i = 0; i < g_shim_count; i++) {
         if (strlen(g_shims[i].name) == nlen && memcmp(g_shims[i].name, name, nlen) == 0) {
@@ -319,8 +324,10 @@ int rt_longjmp_unwind(CPU64 *c, uint64_t jmpbuf_va, uint64_t val) {
             c->r12 = s.r12; c->r13 = s.r13; c->r14 = s.r14; c->r15 = s.r15;
             c->mxcsr = s.mxcsr;
             if (s.seh_cnt < tls_seh_cnt) tls_seh_cnt = s.seh_cnt; /* the frames jumped over are gone */
+            tls_jmp_cnt = i + 1;
             for (int k = 0; k < 10; k++) c->xmm[6 + k] = s.xmm[k];
-            siglongjmp(*s.jb, val ? (int)val : 1);
+            int rv = (int)val;
+            siglongjmp(*s.jb, rv ? rv : 1);
         }
     }
     return 0;
@@ -504,6 +511,10 @@ static void init_data_imports(char **argv, char **envp) {
                  strcmp(name, "_environ") == 0) val = (uint64_t)(uintptr_t)envp;
         else if (strcmp(name, "__progname") == 0 || strcmp(name, "__progname_full") == 0)
             val = (uint64_t)(uintptr_t)(argv && argv[0] ? argv[0] : "guest");
+#ifdef __APPLE__
+        else if (strcmp(name, "_DefaultRuneLocale") == 0)
+            val = (uint64_t)(uintptr_t)&_DefaultRuneLocale;
+#endif
         W64(addr, val);
     }
 }
@@ -512,33 +523,62 @@ static void init_data_imports(char **argv, char **envp) {
 /* Guest stacks, so VirtualQuery can describe them. Lock-free: a garbage collector looks them up
  * while every other thread is suspended. */
 #define GUEST_STACK_MAX 4096
-static struct { _Atomic uint64_t lo; _Atomic uint64_t size; } g_guest_stacks[GUEST_STACK_MAX];
+static struct { _Atomic uint32_t seq; _Atomic uint64_t lo; _Atomic uint64_t size; } g_guest_stacks[GUEST_STACK_MAX];
 static void guest_stack_add(uint64_t lo, uint64_t size) {
     for (size_t i = 0; i < GUEST_STACK_MAX; i++) {
-        uint64_t none = 0;
-        if (atomic_compare_exchange_strong(&g_guest_stacks[i].lo, &none, lo)) {
-            atomic_store(&g_guest_stacks[i].size, size);
-            return;
+        uint32_t seq = atomic_load_explicit(&g_guest_stacks[i].seq, memory_order_acquire);
+        if ((seq & 1U) || atomic_load_explicit(&g_guest_stacks[i].lo, memory_order_relaxed) != 0) continue;
+        if (atomic_compare_exchange_strong(&g_guest_stacks[i].seq, &seq, seq + 1U)) {
+            if (atomic_load_explicit(&g_guest_stacks[i].lo, memory_order_relaxed) == 0) {
+                atomic_store_explicit(&g_guest_stacks[i].lo, lo, memory_order_relaxed);
+                atomic_store_explicit(&g_guest_stacks[i].size, size, memory_order_relaxed);
+                atomic_store_explicit(&g_guest_stacks[i].seq, seq + 2U, memory_order_release);
+                return;
+            }
+            atomic_store_explicit(&g_guest_stacks[i].seq, seq + 2U, memory_order_release);
         }
     }
 }
 /* Stacks that recently went away, to name them when something still reads one. */
-static struct { uint64_t lo, size; } g_dead_stacks[64];
+static struct { _Atomic uint64_t lo, size; } g_dead_stacks[64];
 static _Atomic uint32_t g_dead_stack_n;
 static void guest_stack_remove(uint64_t lo) {
-    uint32_t dead = atomic_fetch_add(&g_dead_stack_n, 1) % 64U;
-    uint64_t dead_size = 0;
-    if (rt_find_guest_stack(lo, &g_dead_stacks[dead].lo, &dead_size)) g_dead_stacks[dead].size = dead_size - lo;
+    uint64_t dead_lo = 0, dead_hi = 0;
+    if (rt_find_guest_stack(lo, &dead_lo, &dead_hi)) {
+        uint32_t dead = atomic_fetch_add(&g_dead_stack_n, 1) % 64U;
+        atomic_store_explicit(&g_dead_stacks[dead].size, 0, memory_order_release);
+        atomic_store_explicit(&g_dead_stacks[dead].lo, dead_lo, memory_order_relaxed);
+        atomic_store_explicit(&g_dead_stacks[dead].size, dead_hi - dead_lo, memory_order_release);
+    }
     for (size_t i = 0; lo && i < GUEST_STACK_MAX; i++) {
-        if (atomic_load(&g_guest_stacks[i].lo) != lo) continue;
-        atomic_store(&g_guest_stacks[i].size, 0);
-        atomic_store(&g_guest_stacks[i].lo, 0);
-        return;
+        uint32_t seq = atomic_load_explicit(&g_guest_stacks[i].seq, memory_order_acquire);
+        while (seq & 1U) seq = atomic_load_explicit(&g_guest_stacks[i].seq, memory_order_acquire);
+        if (atomic_load_explicit(&g_guest_stacks[i].lo, memory_order_relaxed) != lo) continue;
+        if (atomic_compare_exchange_strong(&g_guest_stacks[i].seq, &seq, seq + 1U)) {
+            int found = (atomic_load_explicit(&g_guest_stacks[i].lo, memory_order_relaxed) == lo);
+            if (found) {
+                atomic_store_explicit(&g_guest_stacks[i].size, 0, memory_order_relaxed);
+                atomic_store_explicit(&g_guest_stacks[i].lo, 0, memory_order_relaxed);
+            }
+            atomic_store_explicit(&g_guest_stacks[i].seq, seq + 2U, memory_order_release);
+            if (found) return;
+        } else {
+            i--;
+        }
     }
 }
 int rt_find_guest_stack(uint64_t addr, uint64_t *lo, uint64_t *hi) {
     for (size_t i = 0; i < GUEST_STACK_MAX; i++) {
-        uint64_t b = atomic_load(&g_guest_stacks[i].lo), n = atomic_load(&g_guest_stacks[i].size);
+        uint32_t s1, s2;
+        uint64_t b, n;
+        do {
+            s1 = atomic_load_explicit(&g_guest_stacks[i].seq, memory_order_acquire);
+            if (s1 & 1U) { s2 = s1 + 1U; continue; }
+            b = atomic_load_explicit(&g_guest_stacks[i].lo, memory_order_relaxed);
+            n = atomic_load_explicit(&g_guest_stacks[i].size, memory_order_relaxed);
+            atomic_thread_fence(memory_order_acquire);
+            s2 = atomic_load_explicit(&g_guest_stacks[i].seq, memory_order_relaxed);
+        } while (s1 != s2);
         if (b && addr >= b && addr - b < n) { *lo = b; *hi = b + n; return 1; }
     }
     return 0;
@@ -713,6 +753,19 @@ static uint64_t lifted_fn_at_host_pc(uint64_t pc) {
     return 0;
 }
 
+static size_t sig_append_str(char *buf, size_t pos, size_t cap, const char *s) {
+    while (*s && pos < cap) buf[pos++] = *s++;
+    return pos;
+}
+static size_t sig_append_hex(char *buf, size_t pos, size_t cap, uint64_t v) {
+    static const char k_hex[] = "0123456789abcdef";
+    char tmp[16];
+    int n = 0;
+    do { tmp[n++] = k_hex[v & 0xFU]; v >>= 4; } while (v && n < 16);
+    while (n > 0 && pos < cap) buf[pos++] = tmp[--n];
+    return pos;
+}
+
 static int fault_to_guest_exception(int sig, const siginfo_t *info, const ucontext_t *uc) {
 #if defined(__aarch64__) && defined(__APPLE__)
     CPU64 *c = g_tls_cpu;
@@ -722,7 +775,7 @@ static int fault_to_guest_exception(int sig, const siginfo_t *info, const uconte
     /* Probe guest stack before touching R64(c->rsp) with SIGSEGV/SIGBUS unblocked. */
     uint8_t probe[8];
     vm_size_t got = 0;
-    if (!c->rsp || vm_read_overwrite(mach_task_self(), (vm_address_t)c->rsp, sizeof(probe), (vm_address_t)probe, &got) != KERN_SUCCESS || got < 8)
+    if (!c->rsp || vm_read_overwrite(mach_task_self(), (vm_address_t)RT_ADDR(c->rsp), sizeof(probe), (vm_address_t)probe, &got) != KERN_SUCCESS || got < 8)
         return 0;
     /* A handler that takes the exception leaves by siglongjmp: the signal must not stay blocked. */
     sigset_t set;
@@ -734,10 +787,22 @@ static int fault_to_guest_exception(int sig, const siginfo_t *info, const uconte
     if (atomic_fetch_add(&reported, 1) < 4) {
         uint64_t va = (uint64_t)(uintptr_t)info->si_addr;
         const char *what = "";
-        for (int i = 0; i < 64; i++)
-            if (va - g_dead_stacks[i].lo < g_dead_stacks[i].size) what = " (stack of a finished thread)";
-        fprintf(stderr, "x64-mac-recomp: memory fault at 0x%llx in guest function 0x%llx%s, offered to its handlers\n",
-                (unsigned long long)va, (unsigned long long)fn_va, what);
+        for (int i = 0; i < 64; i++) {
+            uint64_t dsz = atomic_load_explicit(&g_dead_stacks[i].size, memory_order_acquire);
+            uint64_t dlo = atomic_load_explicit(&g_dead_stacks[i].lo, memory_order_relaxed);
+            atomic_thread_fence(memory_order_acquire);
+            uint64_t dsz2 = atomic_load_explicit(&g_dead_stacks[i].size, memory_order_relaxed);
+            if (dsz && dsz == dsz2 && va - dlo < dsz) what = " (stack of a finished thread)";
+        }
+        char msg[256];
+        size_t p = 0;
+        p = sig_append_str(msg, p, sizeof(msg), "x64-mac-recomp: memory fault at 0x");
+        p = sig_append_hex(msg, p, sizeof(msg), va);
+        p = sig_append_str(msg, p, sizeof(msg), " in guest function 0x");
+        p = sig_append_hex(msg, p, sizeof(msg), fn_va);
+        p = sig_append_str(msg, p, sizeof(msg), what);
+        p = sig_append_str(msg, p, sizeof(msg), ", offered to its handlers\n");
+        (void)write(STDERR_FILENO, msg, p);
     }
     return rt_seh_memory_fault(c, fn_va, (uint64_t)(uintptr_t)info->si_addr, (uc->uc_mcontext->__es.__esr & 0x40U) != 0);
 #else

@@ -363,11 +363,12 @@ static void sh_gettimeofday(CPU64 *c, void *ud) {
 static void sh_usleep(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(int64_t)usleep((useconds_t)c->rdi); }
 static void sh_nanosleep(CPU64 *c, void *ud) {
     (void)ud;
-    struct timespec req, rem;
+    if (!c->rdi) { errno = EFAULT; c->rax = (uint64_t)-1LL; return; }
+    struct timespec req, rem = {0, 0};
     req.tv_sec = (time_t)R64(c->rdi);
     req.tv_nsec = (long)R64(c->rdi + 8);
     int r = nanosleep(&req, &rem);
-    if (r != 0 && c->rsi) {
+    if (r != 0 && errno == EINTR && c->rsi) {
         W64(c->rsi, (uint64_t)rem.tv_sec);
         W64(c->rsi + 8, (uint64_t)rem.tv_nsec);
     }
@@ -421,10 +422,14 @@ static pthread_mutex_t *lookup_mutex(uint64_t addr, int create) {
     }
     if (!create) { pthread_mutex_unlock(&g_sync_map_mu); return NULL; }
     if (g_mup_n == g_mup_cap) {
-        g_mup_cap = g_mup_cap ? g_mup_cap * 2 : 64;
-        g_mup = (MutexPtrEntry *)realloc(g_mup, g_mup_cap * sizeof(MutexPtrEntry));
+        size_t ncap = g_mup_cap ? g_mup_cap * 2 : 64;
+        MutexPtrEntry *np = (MutexPtrEntry *)realloc(g_mup, ncap * sizeof(MutexPtrEntry));
+        if (!np) { pthread_mutex_unlock(&g_sync_map_mu); return NULL; }
+        g_mup = np;
+        g_mup_cap = ncap;
     }
     pthread_mutex_t *m = (pthread_mutex_t *)calloc(1, sizeof(pthread_mutex_t));
+    if (!m) { pthread_mutex_unlock(&g_sync_map_mu); return NULL; }
     pthread_mutexattr_t attr;
     pthread_mutexattr_init(&attr);
     pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
@@ -435,6 +440,22 @@ static pthread_mutex_t *lookup_mutex(uint64_t addr, int create) {
     g_mup_n++;
     pthread_mutex_unlock(&g_sync_map_mu);
     return m;
+}
+
+static int destroy_mutex(uint64_t addr) {
+    pthread_mutex_lock(&g_sync_map_mu);
+    for (size_t i = 0; i < g_mup_n; i++) {
+        if (g_mup[i].guest_addr != addr) continue;
+        int rc = pthread_mutex_destroy(g_mup[i].mu);
+        if (rc == 0) {
+            free(g_mup[i].mu);
+            g_mup[i] = g_mup[--g_mup_n];
+        }
+        pthread_mutex_unlock(&g_sync_map_mu);
+        return rc;
+    }
+    pthread_mutex_unlock(&g_sync_map_mu);
+    return 0;
 }
 
 static pthread_cond_t *lookup_cond(uint64_t addr, int create) {
@@ -448,16 +469,36 @@ static pthread_cond_t *lookup_cond(uint64_t addr, int create) {
     }
     if (!create) { pthread_mutex_unlock(&g_sync_map_mu); return NULL; }
     if (g_cvp_n == g_cvp_cap) {
-        g_cvp_cap = g_cvp_cap ? g_cvp_cap * 2 : 64;
-        g_cvp = (CondPtrEntry *)realloc(g_cvp, g_cvp_cap * sizeof(CondPtrEntry));
+        size_t ncap = g_cvp_cap ? g_cvp_cap * 2 : 64;
+        CondPtrEntry *np = (CondPtrEntry *)realloc(g_cvp, ncap * sizeof(CondPtrEntry));
+        if (!np) { pthread_mutex_unlock(&g_sync_map_mu); return NULL; }
+        g_cvp = np;
+        g_cvp_cap = ncap;
     }
     pthread_cond_t *cv = (pthread_cond_t *)calloc(1, sizeof(pthread_cond_t));
+    if (!cv) { pthread_mutex_unlock(&g_sync_map_mu); return NULL; }
     pthread_cond_init(cv, NULL);
     g_cvp[g_cvp_n].guest_addr = addr;
     g_cvp[g_cvp_n].cv = cv;
     g_cvp_n++;
     pthread_mutex_unlock(&g_sync_map_mu);
     return cv;
+}
+
+static int destroy_cond(uint64_t addr) {
+    pthread_mutex_lock(&g_sync_map_mu);
+    for (size_t i = 0; i < g_cvp_n; i++) {
+        if (g_cvp[i].guest_addr != addr) continue;
+        int rc = pthread_cond_destroy(g_cvp[i].cv);
+        if (rc == 0) {
+            free(g_cvp[i].cv);
+            g_cvp[i] = g_cvp[--g_cvp_n];
+        }
+        pthread_mutex_unlock(&g_sync_map_mu);
+        return rc;
+    }
+    pthread_mutex_unlock(&g_sync_map_mu);
+    return 0;
 }
 
 typedef struct {
@@ -494,16 +535,16 @@ static void sh_pthread_join(CPU64 *c, void *ud) {
     c->rax = (uint64_t)(int64_t)r;
 }
 static void sh_pthread_self(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)pthread_self(); }
-static void sh_pthread_mutex_init(CPU64 *c, void *ud)   { (void)ud; lookup_mutex(c->rdi, 1); c->rax = 0; }
-static void sh_pthread_mutex_destroy(CPU64 *c, void *ud){ (void)ud; c->rax = 0; }
-static void sh_pthread_mutex_lock(CPU64 *c, void *ud)   { (void)ud; c->rax = (uint64_t)pthread_mutex_lock(lookup_mutex(c->rdi, 1)); }
-static void sh_pthread_mutex_trylock(CPU64 *c, void *ud){ (void)ud; c->rax = (uint64_t)pthread_mutex_trylock(lookup_mutex(c->rdi, 1)); }
-static void sh_pthread_mutex_unlock(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)pthread_mutex_unlock(lookup_mutex(c->rdi, 1)); }
-static void sh_pthread_cond_init(CPU64 *c, void *ud)    { (void)ud; lookup_cond(c->rdi, 1); c->rax = 0; }
-static void sh_pthread_cond_destroy(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
-static void sh_pthread_cond_wait(CPU64 *c, void *ud)    { (void)ud; c->rax = (uint64_t)pthread_cond_wait(lookup_cond(c->rdi, 1), lookup_mutex(c->rsi, 1)); }
-static void sh_pthread_cond_signal(CPU64 *c, void *ud)  { (void)ud; c->rax = (uint64_t)pthread_cond_signal(lookup_cond(c->rdi, 1)); }
-static void sh_pthread_cond_broadcast(CPU64 *c, void *ud){ (void)ud; c->rax = (uint64_t)pthread_cond_broadcast(lookup_cond(c->rdi, 1)); }
+static void sh_pthread_mutex_init(CPU64 *c, void *ud)   { (void)ud; c->rax = lookup_mutex(c->rdi, 1) ? 0ULL : (uint64_t)ENOMEM; }
+static void sh_pthread_mutex_destroy(CPU64 *c, void *ud){ (void)ud; c->rax = (uint64_t)destroy_mutex(c->rdi); }
+static void sh_pthread_mutex_lock(CPU64 *c, void *ud)   { (void)ud; pthread_mutex_t *m = lookup_mutex(c->rdi, 1); c->rax = m ? (uint64_t)pthread_mutex_lock(m) : (uint64_t)ENOMEM; }
+static void sh_pthread_mutex_trylock(CPU64 *c, void *ud){ (void)ud; pthread_mutex_t *m = lookup_mutex(c->rdi, 1); c->rax = m ? (uint64_t)pthread_mutex_trylock(m) : (uint64_t)ENOMEM; }
+static void sh_pthread_mutex_unlock(CPU64 *c, void *ud) { (void)ud; pthread_mutex_t *m = lookup_mutex(c->rdi, 1); c->rax = m ? (uint64_t)pthread_mutex_unlock(m) : (uint64_t)ENOMEM; }
+static void sh_pthread_cond_init(CPU64 *c, void *ud)    { (void)ud; c->rax = lookup_cond(c->rdi, 1) ? 0ULL : (uint64_t)ENOMEM; }
+static void sh_pthread_cond_destroy(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)destroy_cond(c->rdi); }
+static void sh_pthread_cond_wait(CPU64 *c, void *ud)    { (void)ud; pthread_cond_t *cv = lookup_cond(c->rdi, 1); pthread_mutex_t *m = lookup_mutex(c->rsi, 1); c->rax = (cv && m) ? (uint64_t)pthread_cond_wait(cv, m) : (uint64_t)ENOMEM; }
+static void sh_pthread_cond_signal(CPU64 *c, void *ud)  { (void)ud; pthread_cond_t *cv = lookup_cond(c->rdi, 1); c->rax = cv ? (uint64_t)pthread_cond_signal(cv) : (uint64_t)ENOMEM; }
+static void sh_pthread_cond_broadcast(CPU64 *c, void *ud){ (void)ud; pthread_cond_t *cv = lookup_cond(c->rdi, 1); c->rax = cv ? (uint64_t)pthread_cond_broadcast(cv) : (uint64_t)ENOMEM; }
 
 /* ---- dlopen / dlsym / errno / lifecycle ---- */
 static void sh_dlopen(CPU64 *c, void *ud) {
@@ -536,7 +577,51 @@ static void sh_dlsym(CPU64 *c, void *ud) {
 static void sh_dlclose(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
 static void sh_dlerror(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
 
-static void sh_errno_location(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)&errno; }
+static int darwin_to_linux_errno(int e) {
+    switch (e) {
+    case EDEADLK:         return 35;
+    case EAGAIN:          return 11;
+    case EINPROGRESS:     return 115;
+    case EALREADY:        return 114;
+    case ENOTSOCK:        return 88;
+    case EDESTADDRREQ:    return 89;
+    case EMSGSIZE:        return 90;
+    case EPROTOTYPE:      return 91;
+    case ENOPROTOOPT:     return 92;
+    case EPROTONOSUPPORT: return 93;
+    case ENOTSUP:         return 95;
+    case EOPNOTSUPP:      return 95;
+    case EAFNOSUPPORT:    return 97;
+    case EADDRINUSE:      return 98;
+    case EADDRNOTAVAIL:   return 99;
+    case ENETDOWN:        return 100;
+    case ENETUNREACH:     return 101;
+    case ENETRESET:       return 102;
+    case ECONNABORTED:    return 103;
+    case ECONNRESET:      return 104;
+    case ENOBUFS:         return 105;
+    case EISCONN:         return 106;
+    case ENOTCONN:        return 107;
+    case ETIMEDOUT:       return 110;
+    case ECONNREFUSED:    return 111;
+    case ELOOP:           return 40;
+    case ENAMETOOLONG:    return 36;
+    case EHOSTUNREACH:    return 113;
+    case ENOTEMPTY:       return 39;
+    case ENOSYS:          return 38;
+    case ECANCELED:       return 125;
+    case EILSEQ:          return 84;
+    default:              return e;
+    }
+}
+static _Thread_local int tls_linux_errno = 0;
+/* shortcut: translates Darwin errno on each __errno_location() call; a guest caching the returned pointer won't see later writes. */
+static void sh_errno_location(CPU64 *c, void *ud) {
+    (void)ud;
+    tls_linux_errno = darwin_to_linux_errno(errno);
+    c->rax = (uint64_t)(uintptr_t)&tls_linux_errno;
+}
+static void sh_error(CPU64 *c, void *ud) { (void)ud; c->rax = (uint64_t)(uintptr_t)&errno; }
 static void sh_stack_chk_fail(CPU64 *c, void *ud) {
     (void)ud;
     fprintf(stderr, "x64-mac-recomp: *** stack smashing detected *** (rip=0x%llx)\n", (unsigned long long)c->rip);
@@ -711,7 +796,7 @@ void rt_register_libc64(void) {
     REG("__memcpy_chk", sh_memcpy_chk); REG("__memmove_chk", sh_memmove_chk); REG("__memset_chk", sh_memset_chk);
     REG("__strcpy_chk", sh_strcpy_chk); REG("__strncpy_chk", sh_strncpy_chk); REG("__strcat_chk", sh_strcat_chk);
     REG("__bzero", sh_bzero); REG("bzero", sh_bzero); REG("strlcpy", sh_strlcpy); REG("strlcat", sh_strlcat);
-    REG("__error", sh_errno_location);
+    REG("__error", sh_error);
 #ifdef __APPLE__
     REG("arc4random", sh_arc4random); REG("arc4random_uniform", sh_arc4random_uniform);
     REG("mach_absolute_time", sh_mach_absolute_time); REG("mach_timebase_info", sh_mach_timebase_info);

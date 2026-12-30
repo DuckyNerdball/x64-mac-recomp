@@ -63,6 +63,8 @@ static int posix_to_wsa_err(int e) {
     if (e == EINTR) return 10004;
     if (e == EPIPE) return 10053; /* WSAECONNABORTED */
     if (e == ENOBUFS || e == ENOMEM) return 10055;
+    if (e == EOPNOTSUPP) return 10045;
+    if (e == EBADF) return 10038;
     /* Winsock numbers its socket errors after 4.4BSD, so the rest map 1:1. */
     return 10000 + e;
 }
@@ -102,7 +104,9 @@ static void sock_signal_event(uint64_t hev, const char *shim) {
 /* WSAEventSelect associations: socket -> (event handle, FD_* mask). */
 typedef struct { int fd; uint64_t hev; uint32_t mask; } SockEvent;
 #define SOCK_EVENT_MAX 512
-static SockEvent       g_sock_ev[SOCK_EVENT_MAX];
+#define SOCK_GEN_MAX   65536
+static uint32_t g_sock_gen[SOCK_GEN_MAX];
+static SockEvent        g_sock_ev[SOCK_EVENT_MAX];
 static int             g_sock_ev_n = 0;
 static pthread_mutex_t g_sock_ev_mu = PTHREAD_MUTEX_INITIALIZER;
 static int sock_event_set(int fd, uint64_t hev, uint32_t mask) {
@@ -135,8 +139,10 @@ static void w_wsa_socket(CPU64 *c, void *ud) {
 }
 static void w_wsa_closesocket(CPU64 *c, void *ud) {
     (void)ud;
-    sock_event_set((int)c->rcx, 0, 0);
-    if (close((int)c->rcx) == 0) { c->rax = 0; return; }
+    int fd = (int)c->rcx;
+    if (fd >= 0 && fd < SOCK_GEN_MAX) __atomic_fetch_add(&g_sock_gen[fd], 1U, __ATOMIC_RELEASE);
+    sock_event_set(fd, 0, 0);
+    if (close(fd) == 0) { c->rax = 0; return; }
     g_wsa_err = 10038; /* WSAENOTSOCK */
     c->rax = (uint64_t)-1LL;
 }
@@ -278,9 +284,10 @@ static void w_wsa_setsockopt(CPU64 *c, void *ud) {
         val = &ival; len = sizeof(ival);
     }
     int r = setsockopt(fd, lvl, opt, val, len);
-    if (r < 0 && lvl == SOL_SOCKET && (opt == SO_SNDBUF || opt == SO_RCVBUF) && errno == ENOBUFS) {
+    if (r < 0 && lvl == SOL_SOCKET && (opt == SO_SNDBUF || opt == SO_RCVBUF) && errno == ENOBUFS && val && len >= 4) {
         /* Above kern.ipc.maxsockbuf: Windows would accept it, so take the largest that fits. */
-        for (ival = *(const int *)val; r < 0 && ival > 65536; ival /= 2) r = setsockopt(fd, lvl, opt, &ival, sizeof(ival));
+        memcpy(&ival, val, 4);
+        for (; r < 0 && ival > 65536; ival /= 2) r = setsockopt(fd, lvl, opt, &ival, sizeof(ival));
     }
     if (r < 0) g_wsa_err = posix_to_wsa_err(errno);
     c->rax = (uint64_t)(int64_t)r;
@@ -503,6 +510,7 @@ static void w_wsa_connect(CPU64 *c, void *ud) {
     int r = connect((int)c->rcx, (struct sockaddr *)&ss, sa_exact_len(&ss, len));
     /* Winsock reports a pending non-blocking connect as WSAEWOULDBLOCK. */
     if (r < 0) g_wsa_err = (errno == EINPROGRESS) ? 10035 : posix_to_wsa_err(errno);
+    else g_wsa_err = 0;
     c->rax = (uint64_t)(int64_t)r;
 }
 static void w_wsa_ioctlsocket(CPU64 *c, void *ud) {
@@ -640,33 +648,38 @@ static void w_wsa_poll(CPU64 *c, void *ud) {
     uint32_t nfds = (uint32_t)c->rdx;
     int timeout = (int)(int32_t)c->r8;
     if (!fds_va || nfds == 0) { c->rax = 0; return; }
-    if (nfds > 256) nfds = 256;
+    if (nfds > (UINT32_MAX / (uint32_t)sizeof(struct pollfd))) { g_wsa_err = 10055; c->rax = (uint64_t)-1LL; return; }
     /* Win32 WSAPOLLFD (16 bytes): SOCKET fd (8B), SHORT events (2B), SHORT revents (2B), pad (4B) */
-    struct pollfd pfds[256];
+    struct pollfd *pfds = (struct pollfd *)malloc((size_t)nfds * sizeof(*pfds));
+    if (!pfds) { g_wsa_err = 10055; c->rax = (uint64_t)-1LL; return; }
     for (uint32_t i = 0; i < nfds; i++) {
         uint64_t b = fds_va + (uint64_t)i * 16ULL;
         pfds[i].fd = (int)R64(b);
         uint16_t we = R16(b + 8);
         short ev = 0;
-        if (we & 0x0300) ev |= POLLIN;
-        if (we & 0x0010) ev |= POLLOUT;
-        if (we & 0x0200) ev |= POLLPRI;
+        if (we & 0x0100U) ev |= POLLIN;     /* POLLRDNORM */
+        if (we & 0x0200U) ev |= POLLRDBAND; /* POLLRDBAND */
+        if (we & 0x0400U) ev |= POLLPRI;    /* POLLPRI */
+        if (we & 0x0010U) ev |= POLLOUT;    /* POLLWRNORM */
         pfds[i].events = ev;
         pfds[i].revents = 0;
     }
     int r = poll(pfds, (nfds_t)nfds, timeout);
-    if (r < 0) { g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
+    if (r < 0) { free(pfds); g_wsa_err = posix_to_wsa_err(errno); c->rax = (uint64_t)-1LL; return; }
     for (uint32_t i = 0; i < nfds; i++) {
         uint64_t b = fds_va + (uint64_t)i * 16ULL;
         short rv = pfds[i].revents;
         uint16_t wr = 0;
-        if (rv & POLLIN)  wr |= 0x0100;
-        if (rv & POLLOUT) wr |= 0x0010;
-        if (rv & POLLERR) wr |= 0x0001;
-        if (rv & POLLHUP) wr |= 0x0002;
-        if (rv & POLLNVAL) wr |= 0x0004;
+        if (rv & POLLIN)     wr |= 0x0100U;
+        if (rv & POLLRDBAND) wr |= 0x0200U;
+        if (rv & POLLPRI)    wr |= 0x0400U;
+        if (rv & POLLOUT)    wr |= 0x0010U;
+        if (rv & POLLERR)    wr |= 0x0001U;
+        if (rv & POLLHUP)    wr |= 0x0002U;
+        if (rv & POLLNVAL)   wr |= 0x0004U;
         W16(b + 10, wr);
     }
+    free(pfds);
     c->rax = (uint64_t)(int64_t)r;
 }
 static void w_wsa_ioctl(CPU64 *c, void *ud) {
@@ -911,9 +924,9 @@ static void w_wsa_getnameinfo_w(CPU64 *c, void *ud) {
 }
 /* WSASend / WSASendTo / WSARecv / WSARecvFrom over WSABUF arrays (ULONG len, pad, CHAR *buf). */
 typedef struct {
-    int      fd, is_send, flags;
-    uint32_t niov;
-    struct iovec iov[64];
+    int      fd, orig_fd, is_send, flags;
+    uint32_t gen, niov;
+    struct iovec *iov;
     uint64_t peer_va, peerlen_va, ov_va, flags_va;
     struct sockaddr_storage peer;
     socklen_t peerlen;
@@ -954,14 +967,23 @@ static void sock_ov_complete(uint64_t ov, int err, ssize_t n) {
 }
 static void *sock_io_thread(void *arg) {
     SockIo *io = (SockIo *)arg;
-    ssize_t n;
+    ssize_t n = -1;
+    int err = 0;
     for (;;) {
+        if (io->orig_fd >= 0 && io->orig_fd < SOCK_GEN_MAX &&
+            __atomic_load_n(&g_sock_gen[io->orig_fd], __ATOMIC_ACQUIRE) != io->gen) {
+            err = 10038; /* WSAENOTSOCK: socket closed */
+            break;
+        }
         n = sock_io_once(io, NULL);
-        if (n >= 0 || (errno != EAGAIN && errno != EINTR)) break;
+        if (n >= 0) break;
+        if (errno != EAGAIN && errno != EINTR) { err = posix_to_wsa_err(errno); break; }
         struct pollfd pf = { io->fd, (short)(io->is_send ? POLLOUT : POLLIN), 0 };
-        poll(&pf, 1, 1000);
+        poll(&pf, 1, 100);
     }
-    sock_ov_complete(io->ov_va, n < 0 ? posix_to_wsa_err(errno) : 0, n);
+    sock_ov_complete(io->ov_va, err, n);
+    close(io->fd);
+    free(io->iov);
     free(io);
     return NULL;
 }
@@ -969,22 +991,28 @@ static void sock_io_run(CPU64 *c, SockIo *io, uint64_t count_va) {
     uint64_t bufs = c->rdx;
     uint32_t cnt = (uint32_t)c->r8;
     if (!bufs || cnt == 0) { g_wsa_err = 10022; c->rax = (uint64_t)-1LL; return; }
-    if (cnt > 64) cnt = 64;
+    if (cnt > (UINT32_MAX / (uint32_t)sizeof(struct iovec))) { g_wsa_err = 10055; c->rax = (uint64_t)-1LL; return; }
+    io->iov = (struct iovec *)malloc((size_t)cnt * sizeof(struct iovec));
+    if (!io->iov) { g_wsa_err = 10055; c->rax = (uint64_t)-1LL; return; }
     for (uint32_t i = 0; i < cnt; i++) {
         io->iov[i].iov_len = R32(bufs + i * 16ULL);
         io->iov[i].iov_base = (void *)(uintptr_t)R64(bufs + i * 16ULL + 8);
     }
     io->niov = cnt;
+    io->orig_fd = io->fd;
+    io->gen = (io->fd >= 0 && io->fd < SOCK_GEN_MAX) ? __atomic_load_n(&g_sock_gen[io->fd], __ATOMIC_ACQUIRE) : 0;
     if (io->ov_va) {
         uint64_t hev = R64(io->ov_va + 24) & ~1ULL;
         __atomic_store_n((uint64_t *)(uintptr_t)io->ov_va, 0x103ULL /* STATUS_PENDING */, __ATOMIC_RELEASE);
         sock_signal_event(hev, "ResetEvent");
         struct pollfd pf = { io->fd, (short)(io->is_send ? POLLOUT : POLLIN), 0 };
         if (poll(&pf, 1, 0) == 0) {
-            SockIo *job = (SockIo *)malloc(sizeof(*job));
+            int dup_fd = dup(io->fd);
+            SockIo *job = dup_fd >= 0 ? (SockIo *)malloc(sizeof(*job)) : NULL;
             pthread_t t;
             if (job) {
                 *job = *io;
+                job->fd = dup_fd;
                 if (pthread_create(&t, NULL, sock_io_thread, job) == 0) {
                     pthread_detach(t);
                     g_wsa_err = 997; /* WSA_IO_PENDING */
@@ -993,6 +1021,9 @@ static void sock_io_run(CPU64 *c, SockIo *io, uint64_t count_va) {
                 }
                 free(job);
             }
+            if (dup_fd >= 0) close(dup_fd);
+            free(io->iov);
+            io->iov = NULL;
             sock_ov_complete(io->ov_va, 10055, -1);
             g_wsa_err = 10055;
             c->rax = (uint64_t)-1LL;
@@ -1001,6 +1032,8 @@ static void sock_io_run(CPU64 *c, SockIo *io, uint64_t count_va) {
     }
     int mf = 0;
     ssize_t n = sock_io_once(io, &mf);
+    free(io->iov);
+    io->iov = NULL;
     if (n < 0) {
         int err = posix_to_wsa_err(errno);
         if (io->ov_va) sock_ov_complete(io->ov_va, err, n);
@@ -1115,20 +1148,28 @@ static void w_wsa_enum_network_events(CPU64 *c, void *ud) {
     if (hev) sock_signal_event(hev, "ResetEvent");
     struct pollfd pf = { fd, fd_mask_to_poll(mask), 0 };
     if (mask && poll(&pf, 1, 0) > 0) {
-        int listening = 0;
-        socklen_t sl = sizeof(listening);
+        int listening = 0, serr = 0, stype = 0;
+        socklen_t sl = sizeof(listening), esl = sizeof(serr), tsl = sizeof(stype);
         getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &sl);
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &serr, &esl);
+        getsockopt(fd, SOL_SOCKET, SO_TYPE, &stype, &tsl);
+        int werr = serr ? posix_to_wsa_err(serr) : 0;
         int hup = (pf.revents & (POLLHUP | POLLERR)) != 0;
         if (pf.revents & POLLIN) {
             char b;
             if (listening) got |= 0x08U;
-            else if (recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT) == 0) hup = 1;
+            else if (stype == SOCK_STREAM && recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT) == 0) hup = 1;
             else got |= 0x01U;
         }
-        if (pf.revents & POLLOUT) got |= 0x02U | 0x10U;
+        if ((pf.revents & POLLOUT) && !werr) got |= 0x02U | 0x10U;
         if (pf.revents & POLLPRI) got |= 0x04U;
         if (hup) got |= 0x20U;
+        if (werr && (mask & 0x10U)) got |= 0x10U;
         got &= mask;
+        if (werr) {
+            if (got & 0x10U) W32(out + 4 + 4 * 4, (uint32_t)werr); /* FD_CONNECT_BIT */
+            if (got & 0x20U) W32(out + 4 + 5 * 4, (uint32_t)werr); /* FD_CLOSE_BIT */
+        }
     }
     W32(out, got);
     c->rax = 0;
@@ -1735,8 +1776,8 @@ static void w_wsa_startup(CPU64 *c, void *ud) {
         memset((void *)(uintptr_t)dst, 0, 408);
         W16(dst + 0, req ? req : 0x0202U); /* wVersion */
         W16(dst + 2, 0x0202U);             /* wHighVersion */
-        memcpy((void *)(uintptr_t)(dst + 4), "WinSock 2.0", 12);
-        memcpy((void *)(uintptr_t)(dst + 261), "Running", 8);
+        memcpy((void *)(uintptr_t)(dst + 16), "WinSock 2.0", 12);
+        memcpy((void *)(uintptr_t)(dst + 273), "Running", 8);
     }
     c->rax = 0;
 }
