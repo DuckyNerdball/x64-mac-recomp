@@ -68,6 +68,7 @@ typedef struct {
 } D12DescSlot; /* 64 bytes */
 
 static void d12_slot_clear(D12DescSlot *s) {
+    if (s->mtl_sampler) D12_RELEASE(s->mtl_sampler);
     s->type = 0; s->res = NULL; s->gpu_va = 0; s->size_bytes = 0; s->dxgi_fmt = 0; s->mtl_sampler = nil;
 }
 
@@ -163,8 +164,9 @@ typedef struct {
     D12DeviceObj               *dev;
     uint32_t                    type; /* 3=RAYTRACING_PIPELINE */
     uint64_t                    stack_size;
-    D12ShaderIdEntry            exports[32];
+    D12ShaderIdEntry           *exports;
     uint32_t                    num_exports;
+    uint32_t                    exports_cap;
     id<MTLComputePipelineState> raygen_cpso;
     D12IrStageLayout            rg_ir;
 } D12StateObj;
@@ -175,15 +177,24 @@ typedef struct {
 } D12RtasEntry;
 
 typedef struct {
+    uint64_t val;
+    uint64_t hevent;
+} D12FenceWaiter;
+
+typedef struct {
     D12ComBase       base;
     pthread_mutex_t  mu;
     pthread_cond_t   cv;
     uint64_t         completed;
+    D12FenceWaiter  *waiters;
+    size_t           nwaiters;
+    size_t           waiters_cap;
 } D12FenceObj;
 
 typedef struct {
     D12ComBase           base;
     D12DeviceObj        *dev;
+    pthread_mutex_t      mu;
     id<MTLCommandQueue>  mtl_queue;
     id<MTLCommandBuffer> last_cmdbuf;
     uint32_t             type;
@@ -229,6 +240,8 @@ typedef enum {
     CMD_SET_CS_ROOT_CBV,
     CMD_SET_CS_ROOT_SRV,
     CMD_SET_CS_ROOT_UAV,
+    CMD_SET_GFX_ROOT_SRV,
+    CMD_SET_GFX_ROOT_UAV,
     CMD_SET_CS_ROOT_CONST,
     CMD_SET_CS_ROOT_TABLE,
     CMD_COPY_BUFFER,
@@ -268,6 +281,8 @@ typedef struct {
             uint32_t dst_w, dst_h, dst_pitch;
             uint32_t src_w, src_h, src_pitch;
             uint32_t dst_x, dst_y, dst_z;
+            int      has_src_box;
+            uint32_t src_x, src_y, src_z, src_r, src_b, src_back;
         } copy_tex;
         struct { D12ResourceObj *dst, *src; } copy_res;
         struct { D12StateObj *so; } set_pso1;
@@ -299,6 +314,9 @@ struct D12DeviceObj {
     id<MTLCommandQueue>      default_queue;
     id<MTLSamplerState>      default_sampler;
     id<MTLDepthStencilState> default_dss;
+    id<MTLRenderPipelineState> blit_pso;
+    id<MTLSamplerState>      blit_smp;
+    MTLPixelFormat           blit_fmt;
     pthread_mutex_t          buf_mu;
     D12ResourceObj         **bufs;
     size_t                   nbufs;
@@ -348,11 +366,23 @@ static MTLPixelFormat d12_dxgi_to_mtl_fmt(uint32_t fmt) {
     }
 }
 
+static int d12_dxgi_is_bc(uint32_t fmt) {
+    return (fmt >= 70 && fmt <= 84) || (fmt >= 94 && fmt <= 99);
+}
+
+static uint32_t d12_dxgi_block_bytes(uint32_t fmt) {
+    if ((fmt >= 70 && fmt <= 72) || (fmt >= 79 && fmt <= 81)) return 8;  /* BC1 / BC4 */
+    if ((fmt >= 73 && fmt <= 78) || (fmt >= 82 && fmt <= 84) || (fmt >= 94 && fmt <= 99)) return 16; /* BC2/3/5/6H/7 */
+    return 0;
+}
+
 static uint32_t d12_dxgi_bpp(uint32_t fmt) {
     switch (fmt) {
         case 61: return 1;
-        case 10: return 8;
-        case 2:  return 16;
+        case 49: case 51: case 54: case 56: case 57: return 2;
+        case 10: case 11: case 12: case 13: case 16: case 17: case 18: return 8;
+        case 6:  case 7:  case 8:  return 12;
+        case 2:  case 3:  case 4:  return 16;
         case 45: case 20: return 8;
         default: return 4;
     }
@@ -361,14 +391,28 @@ static uint32_t d12_dxgi_bpp(uint32_t fmt) {
 static MTLVertexFormat d12_dxgi_to_vtx_fmt(uint32_t fmt, uint32_t *out_sz) {
     switch (fmt) {
         case 2:  if (out_sz) *out_sz = 16; return MTLVertexFormatFloat4;
-        case 6:  if (out_sz) *out_sz = 12; return MTLVertexFormatFloat3;
-        case 16: if (out_sz) *out_sz = 8;  return MTLVertexFormatFloat2;
-        case 41: if (out_sz) *out_sz = 4;  return MTLVertexFormatFloat;
-        case 28: if (out_sz) *out_sz = 4;  return MTLVertexFormatUChar4Normalized;
-        case 87: if (out_sz) *out_sz = 4;  return MTLVertexFormatUChar4Normalized_BGRA;
-        case 30: if (out_sz) *out_sz = 4;  return MTLVertexFormatUChar4;
         case 3:  if (out_sz) *out_sz = 16; return MTLVertexFormatUInt4;
         case 4:  if (out_sz) *out_sz = 16; return MTLVertexFormatInt4;
+        case 6:  if (out_sz) *out_sz = 12; return MTLVertexFormatFloat3;
+        case 7:  if (out_sz) *out_sz = 12; return MTLVertexFormatUInt3;
+        case 8:  if (out_sz) *out_sz = 12; return MTLVertexFormatInt3;
+        case 10: if (out_sz) *out_sz = 8;  return MTLVertexFormatHalf4;
+        case 11: if (out_sz) *out_sz = 8;  return MTLVertexFormatUShort4Normalized;
+        case 13: if (out_sz) *out_sz = 8;  return MTLVertexFormatShort4Normalized;
+        case 16: if (out_sz) *out_sz = 8;  return MTLVertexFormatFloat2;
+        case 17: if (out_sz) *out_sz = 8;  return MTLVertexFormatUInt2;
+        case 18: if (out_sz) *out_sz = 8;  return MTLVertexFormatInt2;
+        case 28: if (out_sz) *out_sz = 4;  return MTLVertexFormatUChar4Normalized;
+        case 30: if (out_sz) *out_sz = 4;  return MTLVertexFormatUChar4;
+        case 34: if (out_sz) *out_sz = 4;  return MTLVertexFormatHalf2;
+        case 35: if (out_sz) *out_sz = 4;  return MTLVertexFormatUShort2Normalized;
+        case 37: if (out_sz) *out_sz = 4;  return MTLVertexFormatShort2Normalized;
+        case 41: if (out_sz) *out_sz = 4;  return MTLVertexFormatFloat;
+        case 42: if (out_sz) *out_sz = 4;  return MTLVertexFormatUInt;
+        case 43: if (out_sz) *out_sz = 4;  return MTLVertexFormatInt;
+        case 49: if (out_sz) *out_sz = 2;  return MTLVertexFormatUChar2Normalized;
+        case 61: if (out_sz) *out_sz = 1;  return MTLVertexFormatUCharNormalized;
+        case 87: if (out_sz) *out_sz = 4;  return MTLVertexFormatUChar4Normalized_BGRA;
         default: if (out_sz) *out_sz = 16; return MTLVertexFormatFloat4;
     }
 }
@@ -444,33 +488,138 @@ static void d12_QueryInterface(CPU64 *c, void *ud) {
     D12ComBase *obj = (D12ComBase *)(uintptr_t)c->rcx;
     uint64_t ppv = c->r8;
     if (!obj || !ppv) { c->rax = D12_E_INVALIDARG; return; }
-    obj->refcount++;
+    __atomic_fetch_add(&obj->refcount, 1, __ATOMIC_RELAXED);
     W64(ppv, (uint64_t)(uintptr_t)obj);
     c->rax = D12_S_OK;
 }
 static void d12_AddRef(CPU64 *c, void *ud) {
     (void)ud;
     D12ComBase *obj = (D12ComBase *)(uintptr_t)c->rcx;
-    c->rax = obj ? (uint64_t)(++obj->refcount) : 1;
+    c->rax = obj ? (uint64_t)__atomic_add_fetch(&obj->refcount, 1, __ATOMIC_RELAXED) : 1;
+}
+static uint32_t d12_release_obj(D12ComBase *obj) {
+    if (!obj) return 0;
+    int32_t prev = __atomic_load_n(&obj->refcount, __ATOMIC_RELAXED);
+    if (prev <= 0) return 0;
+    int32_t rc = __atomic_sub_fetch(&obj->refcount, 1, __ATOMIC_ACQ_REL);
+    if (rc > 0) return (uint32_t)rc;
+    switch (obj->kind) {
+        case D12_COM_RESOURCE: {
+            D12ResourceObj *r = (D12ResourceObj *)obj;
+            if (r->dev) {
+                pthread_mutex_lock(&r->dev->buf_mu);
+                for (size_t i = 0; i < r->dev->nbufs; i++) {
+                    if (r->dev->bufs[i] == r) {
+                        r->dev->bufs[i] = r->dev->bufs[--r->dev->nbufs];
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&r->dev->buf_mu);
+            }
+            if (r->mtl_buf) { D12_RELEASE(r->mtl_buf); r->mtl_buf = nil; }
+            if (r->mtl_tex) { D12_RELEASE(r->mtl_tex); r->mtl_tex = nil; }
+            free(r);
+            break;
+        }
+        case D12_COM_DEVICE: {
+            D12DeviceObj *d = (D12DeviceObj *)obj;
+            for (size_t i = 0; i < d->nrtas; i++) {
+                if (d->rtas[i].mtl_as) { D12_RELEASE(d->rtas[i].mtl_as); d->rtas[i].mtl_as = nil; }
+            }
+            free(d->bufs);
+            if (d->blit_pso) { D12_RELEASE(d->blit_pso); d->blit_pso = nil; }
+            if (d->blit_smp) { D12_RELEASE(d->blit_smp); d->blit_smp = nil; }
+            if (d->default_dss) { D12_RELEASE(d->default_dss); d->default_dss = nil; }
+            if (d->default_sampler) { D12_RELEASE(d->default_sampler); d->default_sampler = nil; }
+            if (d->default_queue) { D12_RELEASE(d->default_queue); d->default_queue = nil; }
+            if (d->mtl_dev) { D12_RELEASE(d->mtl_dev); d->mtl_dev = nil; }
+            pthread_mutex_destroy(&d->buf_mu);
+            free(d);
+            break;
+        }
+        case D12_COM_QUEUE: {
+            D12CommandQueueObj *q = (D12CommandQueueObj *)obj;
+            pthread_mutex_lock(&q->mu);
+            id<MTLCommandBuffer> cb = q->last_cmdbuf;
+            q->last_cmdbuf = nil;
+            pthread_mutex_unlock(&q->mu);
+            if (cb) D12_RELEASE(cb);
+            pthread_mutex_destroy(&q->mu);
+            if (q->mtl_queue) { D12_RELEASE(q->mtl_queue); q->mtl_queue = nil; }
+            free(q);
+            break;
+        }
+        case D12_COM_CMDLIST: {
+            D12CommandListObj *cl = (D12CommandListObj *)obj;
+            free(cl->cmds);
+            free(cl);
+            break;
+        }
+        case D12_COM_PSO: {
+            D12PsoObj *p = (D12PsoObj *)obj;
+            if (p->mtl_pso) { D12_RELEASE(p->mtl_pso); p->mtl_pso = nil; }
+            if (p->mtl_cpso) { D12_RELEASE(p->mtl_cpso); p->mtl_cpso = nil; }
+            if (p->mtl_dss) { D12_RELEASE(p->mtl_dss); p->mtl_dss = nil; }
+            free(p);
+            break;
+        }
+        case D12_COM_DESCHEAP: {
+            D12DescHeapObj *h = (D12DescHeapObj *)obj;
+            if (h->slots) {
+                for (uint32_t i = 0; i < h->num_descs; i++) {
+                    if (h->slots[i].mtl_sampler) {
+                        D12_RELEASE(h->slots[i].mtl_sampler);
+                        h->slots[i].mtl_sampler = nil;
+                    }
+                }
+                free(h->slots);
+            }
+            free(h);
+            break;
+        }
+        case D12_COM_FENCE: {
+            D12FenceObj *f = (D12FenceObj *)obj;
+            free(f->waiters);
+            pthread_cond_destroy(&f->cv);
+            pthread_mutex_destroy(&f->mu);
+            free(f);
+            break;
+        }
+        case D12_COM_BLOB: {
+            D12BlobObj *b = (D12BlobObj *)obj;
+            free(b->data);
+            free(b);
+            break;
+        }
+        case D12_COM_SWAPCHAIN3: {
+            D12SwapChainObj *sc = (D12SwapChainObj *)obj;
+            for (uint32_t i = 0; i < 4; i++) {
+                if (sc->buffers[i]) {
+                    d12_release_obj(&sc->buffers[i]->base);
+                    sc->buffers[i] = NULL;
+                }
+            }
+            if (sc->metal_view) SDL_Metal_DestroyView(sc->metal_view);
+            sc->metal_layer = nil;
+            free(sc);
+            break;
+        }
+        case D12_COM_STATEOBJ: {
+            D12StateObj *so = (D12StateObj *)obj;
+            if (so->raygen_cpso) { D12_RELEASE(so->raygen_cpso); so->raygen_cpso = nil; }
+            free(so->exports);
+            free(so);
+            break;
+        }
+        default:
+            free(obj);
+            break;
+    }
+    return 0;
 }
 static void d12_Release(CPU64 *c, void *ud) {
     (void)ud;
-    D12ComBase *obj = (D12ComBase *)(uintptr_t)c->rcx;
-    if (!obj) { c->rax = 0; return; }
-    if (obj->refcount > 0 && --obj->refcount == 0 && obj->kind == D12_COM_RESOURCE) {
-        D12ResourceObj *r = (D12ResourceObj *)obj;
-        if (r->dev) {
-            pthread_mutex_lock(&r->dev->buf_mu);
-            for (size_t i = 0; i < r->dev->nbufs; i++) {
-                if (r->dev->bufs[i] == r) {
-                    r->dev->bufs[i] = r->dev->bufs[--r->dev->nbufs];
-                    break;
-                }
-            }
-            pthread_mutex_unlock(&r->dev->buf_mu);
-        }
-    }
-    c->rax = (uint64_t)obj->refcount;
+    c->rax = (uint64_t)d12_release_obj((D12ComBase *)(uintptr_t)c->rcx);
 }
 static void d12_stub_ok(CPU64 *c, void *ud)   { (void)ud; c->rax = D12_S_OK; }
 static void d12_stub_void(CPU64 *c, void *ud) { (void)ud; (void)c; }
@@ -497,24 +646,76 @@ static void fence_GetCompletedValue(CPU64 *c, void *ud) {
     pthread_mutex_unlock(&f->mu);
     c->rax = v;
 }
+static void d12_signal_event(CPU64 *c, uint64_t hevent) {
+    if (!hevent) return;
+    void *ev_ud = NULL;
+    RTShimFn set_ev = rt_find_shim("SetEvent", &ev_ud);
+    if (set_ev) {
+        CPU64 sub = {0};
+        if (c) sub = *c;
+        sub.rcx = hevent;
+        set_ev(&sub, ev_ud);
+    }
+}
+static void d12_fence_signal_val(D12FenceObj *f, uint64_t val, CPU64 *c) {
+    uint64_t ready_stack[16];
+    uint64_t *ready = ready_stack;
+    size_t nready = 0, rcap = 16;
+    pthread_mutex_lock(&f->mu);
+    if (val > f->completed) f->completed = val;
+    for (size_t i = 0; i < f->nwaiters; ) {
+        if (f->waiters[i].val <= f->completed) {
+            if (nready == rcap) {
+                size_t nc = rcap * 2;
+                uint64_t *na = (ready == ready_stack)
+                    ? (uint64_t *)malloc(nc * sizeof(uint64_t))
+                    : (uint64_t *)realloc(ready, nc * sizeof(uint64_t));
+                if (na) {
+                    if (ready == ready_stack) memcpy(na, ready_stack, nready * sizeof(uint64_t));
+                    ready = na; rcap = nc;
+                } else {
+                    break;
+                }
+            }
+            ready[nready++] = f->waiters[i].hevent;
+            f->waiters[i] = f->waiters[--f->nwaiters];
+        } else {
+            i++;
+        }
+    }
+    pthread_cond_broadcast(&f->cv);
+    pthread_mutex_unlock(&f->mu);
+    for (size_t i = 0; i < nready; i++) d12_signal_event(c, ready[i]);
+    if (ready != ready_stack) free(ready);
+}
 static void fence_SetEventOnCompletion(CPU64 *c, void *ud) {
     (void)ud;
     D12FenceObj *f = (D12FenceObj *)(uintptr_t)c->rcx;
     uint64_t val = c->rdx;
     uint64_t hevent = c->r8;
     if (!f) { c->rax = D12_E_INVALIDARG; return; }
-    pthread_mutex_lock(&f->mu);
-    while (f->completed < val) pthread_cond_wait(&f->cv, &f->mu);
-    pthread_mutex_unlock(&f->mu);
-    if (hevent) {
-        void *ev_ud = NULL;
-        RTShimFn set_ev = rt_find_shim("SetEvent", &ev_ud);
-        if (set_ev) {
-            CPU64 sub = *c;
-            sub.rcx = hevent;
-            set_ev(&sub, ev_ud);
-        }
+    if (!hevent) {
+        pthread_mutex_lock(&f->mu);
+        while (f->completed < val) pthread_cond_wait(&f->cv, &f->mu);
+        pthread_mutex_unlock(&f->mu);
+        c->rax = D12_S_OK;
+        return;
     }
+    pthread_mutex_lock(&f->mu);
+    if (f->completed >= val) {
+        pthread_mutex_unlock(&f->mu);
+        d12_signal_event(c, hevent);
+        c->rax = D12_S_OK;
+        return;
+    }
+    if (f->nwaiters == f->waiters_cap) {
+        size_t nc = f->waiters_cap ? f->waiters_cap * 2 : 16;
+        D12FenceWaiter *nw = (D12FenceWaiter *)realloc(f->waiters, nc * sizeof(*nw));
+        if (!nw) { pthread_mutex_unlock(&f->mu); c->rax = 0x8007000EU; return; }
+        f->waiters = nw; f->waiters_cap = nc;
+    }
+    f->waiters[f->nwaiters++] = (D12FenceWaiter){ val, hevent };
+    pthread_mutex_unlock(&f->mu);
     c->rax = D12_S_OK;
 }
 static void fence_Signal(CPU64 *c, void *ud) {
@@ -522,10 +723,7 @@ static void fence_Signal(CPU64 *c, void *ud) {
     D12FenceObj *f = (D12FenceObj *)(uintptr_t)c->rcx;
     uint64_t val = c->rdx;
     if (!f) { c->rax = D12_E_INVALIDARG; return; }
-    pthread_mutex_lock(&f->mu);
-    if (val > f->completed) f->completed = val;
-    pthread_cond_broadcast(&f->cv);
-    pthread_mutex_unlock(&f->mu);
+    d12_fence_signal_val(f, val, c);
     c->rax = D12_S_OK;
 }
 
@@ -766,6 +964,16 @@ static void cl_CopyTextureRegion(CPU64 *c, void *ud) {
         cmd.u.copy_tex.src_pitch = R32(src_va + 40);
     }
     cmd.u.copy_tex.dst_x = dst_x; cmd.u.copy_tex.dst_y = dst_y; cmd.u.copy_tex.dst_z = dst_z;
+    uint64_t box_va = win64_arg_i(c, 6);
+    if (box_va) {
+        cmd.u.copy_tex.has_src_box = 1;
+        cmd.u.copy_tex.src_x = R32(box_va + 0);
+        cmd.u.copy_tex.src_y = R32(box_va + 4);
+        cmd.u.copy_tex.src_z = R32(box_va + 8);
+        cmd.u.copy_tex.src_r = R32(box_va + 12);
+        cmd.u.copy_tex.src_b = R32(box_va + 16);
+        cmd.u.copy_tex.src_back = R32(box_va + 20);
+    }
     d12_cmd_push(cl, &cmd);
 }
 static void cl_CopyResource(CPU64 *c, void *ud) {
@@ -870,6 +1078,22 @@ static void cl_SetGraphicsRootConstantBufferView(CPU64 *c, void *ud) {
     cmd.type = CMD_SET_ROOT_CBV;
     cmd.u.root_cbv.param_idx = (uint32_t)c->rdx;
     cmd.u.root_cbv.va = c->r8;
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_SetGraphicsRootSRV(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_GFX_ROOT_SRV; cmd.u.root_cbv.param_idx = (uint32_t)c->rdx; cmd.u.root_cbv.va = c->r8;
+    d12_cmd_push(cl, &cmd);
+}
+static void cl_SetGraphicsRootUAV(CPU64 *c, void *ud) {
+    (void)ud;
+    D12CommandListObj *cl = (D12CommandListObj *)(uintptr_t)c->rcx;
+    if (!cl) return;
+    D12Cmd cmd; memset(&cmd, 0, sizeof(cmd));
+    cmd.type = CMD_SET_GFX_ROOT_UAV; cmd.u.root_cbv.param_idx = (uint32_t)c->rdx; cmd.u.root_cbv.va = c->r8;
     d12_cmd_push(cl, &cmd);
 }
 static void cl_IASetIndexBuffer(CPU64 *c, void *ud) {
@@ -1034,6 +1258,9 @@ typedef struct {
     uint32_t       root_consts[14][16];
     uint32_t       root_const_len[14];
     D12ResourceObj *srvs[16];
+    uint64_t       gfx_srv_va[16];
+    uint64_t       gfx_uav_va[16];
+    D12ResourceObj *gfx_uav_tex[16];
     id<MTLSamplerState> samplers[16];
     D12DescSlot    *gfx_tables[32];
     /* Compute binding state */
@@ -1131,8 +1358,12 @@ static size_t d12_build_ir_argbuf(D12DeviceObj *dev, const D12IrStageLayout *lay
                     const uint32_t *vals = is_compute ? (s < 14 ? st->cs_consts[s] : NULL) : (s < 14 ? st->root_consts[s] : NULL);
                     uint32_t cnt = is_compute ? (s < 14 ? st->cs_const_len[s] : 0) : (s < 14 ? st->root_const_len[s] : 0);
                     if (vals && cnt) {
-                        id<MTLBuffer> tmp = [dev->mtl_dev newBufferWithBytes:vals length:(NSUInteger)((cnt * 4 + 255) & ~255U) options:MTLResourceStorageModeShared];
+                        size_t cbytes = (size_t)cnt * 4;
+                        NSUInteger len = (NSUInteger)((cbytes + 255) & ~255U);
+                        id<MTLBuffer> tmp = [dev->mtl_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
                         if (tmp) {
+                            if (cbytes > len) cbytes = len;
+                            memcpy([tmp contents], vals, cbytes);
                             if (keep_bufs) [keep_bufs addObject:tmp];
                             D12_RELEASE(tmp);
                             uint64_t gva = tmp.gpuAddress;
@@ -1151,12 +1382,13 @@ static size_t d12_build_ir_argbuf(D12DeviceObj *dev, const D12IrStageLayout *lay
             }
             case 3: { /* IRResourceTypeSRV */
                 D12ResourceObj *texr = is_compute ? (s < 8 ? st->cs_srv_tex[s] : NULL) : (s < 16 ? st->srvs[s] : NULL);
-                uint64_t va = is_compute ? (s < 8 ? st->cs_srv_va[s] : 0) : 0;
+                uint64_t va = is_compute ? (s < 8 ? st->cs_srv_va[s] : 0) : (s < 16 ? st->gfx_srv_va[s] : 0);
                 id<MTLAccelerationStructure> as = d12_lookup_rtas(dev, va);
                 if (as && loc->size_bytes >= 8) {
                     uint64_t aid = as.gpuResourceID._impl;
                     memcpy(dst, &aid, 8);
                     if (ce) [ce useResource:as usage:MTLResourceUsageRead];
+                    if (re) [re useResource:as usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
                 } else if (texr && texr->mtl_tex && loc->size_bytes >= sizeof(D12IrDescEntry)) {
                     D12IrDescEntry e = { 0, texr->mtl_tex.gpuResourceID._impl, 0 };
                     memcpy(dst, &e, sizeof(e));
@@ -1180,12 +1412,13 @@ static size_t d12_build_ir_argbuf(D12DeviceObj *dev, const D12IrStageLayout *lay
                 break;
             }
             case 4: { /* IRResourceTypeUAV */
-                D12ResourceObj *texr = is_compute ? (s < 8 ? st->cs_uav_tex[s] : NULL) : NULL;
-                uint64_t va = is_compute ? (s < 8 ? st->cs_uav_va[s] : 0) : 0;
+                D12ResourceObj *texr = is_compute ? (s < 8 ? st->cs_uav_tex[s] : NULL) : (s < 16 ? st->gfx_uav_tex[s] : NULL);
+                uint64_t va = is_compute ? (s < 8 ? st->cs_uav_va[s] : 0) : (s < 16 ? st->gfx_uav_va[s] : 0);
                 if (texr && texr->mtl_tex && loc->size_bytes >= sizeof(D12IrDescEntry)) {
                     D12IrDescEntry e = { 0, texr->mtl_tex.gpuResourceID._impl, 0 };
                     memcpy(dst, &e, sizeof(e));
                     if (ce) [ce useResource:texr->mtl_tex usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                    if (re) [re useResource:texr->mtl_tex usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageVertex | MTLRenderStageFragment];
                 } else if (va) {
                     NSUInteger off = 0;
                     id<MTLBuffer> mb = d12_lookup_buf(dev, va, &off);
@@ -1198,6 +1431,7 @@ static size_t d12_build_ir_argbuf(D12DeviceObj *dev, const D12IrStageLayout *lay
                             memcpy(dst, &gva, 8);
                         }
                         if (ce) [ce useResource:mb usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                        if (re) [re useResource:mb usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:MTLRenderStageVertex | MTLRenderStageFragment];
                     }
                 }
                 break;
@@ -1356,6 +1590,18 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
                 if (reg < 14) st.cb_va[reg] = c->u.root_cbv.va;
                 break;
             }
+            case CMD_SET_GFX_ROOT_SRV: {
+                uint32_t reg = c->u.root_cbv.param_idx;
+                if (st.rs && reg < st.rs->num_params) reg = st.rs->params[reg].shader_reg;
+                if (reg < 16) { st.gfx_srv_va[reg] = c->u.root_cbv.va; st.srvs[reg] = NULL; }
+                break;
+            }
+            case CMD_SET_GFX_ROOT_UAV: {
+                uint32_t reg = c->u.root_cbv.param_idx;
+                if (st.rs && reg < st.rs->num_params) reg = st.rs->params[reg].shader_reg;
+                if (reg < 16) { st.gfx_uav_va[reg] = c->u.root_cbv.va; st.gfx_uav_tex[reg] = NULL; }
+                break;
+            }
             case CMD_SET_ROOT_CONST: {
                 uint32_t reg = c->u.root_const.param_idx;
                 if (st.rs && reg < st.rs->num_params) reg = st.rs->params[reg].shader_reg;
@@ -1377,8 +1623,13 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
                 if (st.rs && reg < st.rs->num_params) reg = st.rs->params[reg].shader_reg;
                 if (slot) {
                     if (slot->type == 3 && reg < 14) st.cb_va[reg] = slot->gpu_va;
-                    else if (slot->type == 4 && reg < 16) st.srvs[reg] = slot->res;
-                    else if (slot->type == 6 && reg < 16) st.samplers[reg] = slot->mtl_sampler;
+                    else if (slot->type == 4 && reg < 16) {
+                        st.srvs[reg] = slot->res;
+                        st.gfx_srv_va[reg] = slot->res ? slot->res->gpu_va : slot->gpu_va;
+                    } else if (slot->type == 5 && reg < 16) {
+                        st.gfx_uav_tex[reg] = (slot->res && slot->res->mtl_tex) ? slot->res : NULL;
+                        st.gfx_uav_va[reg] = slot->res ? slot->res->gpu_va : slot->gpu_va;
+                    } else if (slot->type == 6 && reg < 16) st.samplers[reg] = slot->mtl_sampler;
                 }
                 break;
             }
@@ -1399,14 +1650,28 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
             }
             case CMD_CLEAR_DSV: {
                 D12DescSlot *slot = (D12DescSlot *)(uintptr_t)c->u.clear_dsv.dsv_handle;
-                if (slot && slot->res && slot->res->mtl_tex) {
+                if (slot && slot->res && slot->res->mtl_tex && (c->u.clear_dsv.flags & 3U)) {
                     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-                    rpd.depthAttachment.texture = slot->res->mtl_tex;
-                    rpd.depthAttachment.loadAction = MTLLoadActionClear;
-                    rpd.depthAttachment.storeAction = MTLStoreActionStore;
-                    rpd.depthAttachment.clearDepth = c->u.clear_dsv.depth;
-                    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
-                    [enc endEncoding];
+                    int do_any = 0;
+                    if (c->u.clear_dsv.flags & 1U /* D3D12_CLEAR_FLAG_DEPTH */) {
+                        rpd.depthAttachment.texture = slot->res->mtl_tex;
+                        rpd.depthAttachment.loadAction = MTLLoadActionClear;
+                        rpd.depthAttachment.storeAction = MTLStoreActionStore;
+                        rpd.depthAttachment.clearDepth = c->u.clear_dsv.depth;
+                        do_any = 1;
+                    }
+                    if ((c->u.clear_dsv.flags & 2U /* D3D12_CLEAR_FLAG_STENCIL */) &&
+                        slot->res->mtl_tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8) {
+                        rpd.stencilAttachment.texture = slot->res->mtl_tex;
+                        rpd.stencilAttachment.loadAction = MTLLoadActionClear;
+                        rpd.stencilAttachment.storeAction = MTLStoreActionStore;
+                        rpd.stencilAttachment.clearStencil = c->u.clear_dsv.stencil;
+                        do_any = 1;
+                    }
+                    if (do_any) {
+                        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
+                        [enc endEncoding];
+                    }
                 }
                 break;
             }
@@ -1423,7 +1688,7 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
                         has_target = 1;
                     }
                 }
-                if (st.dsv) {
+                if (st.pso && st.pso->dsv_fmt != MTLPixelFormatInvalid && st.dsv) {
                     D12DescSlot *dslot = (D12DescSlot *)(uintptr_t)st.dsv;
                     if (dslot && dslot->res && dslot->res->mtl_tex) {
                         rpd.depthAttachment.texture = dslot->res->mtl_tex;
@@ -1680,38 +1945,80 @@ static void d12_execute_cmdlist(D12DeviceObj *dev, id<MTLCommandBuffer> cb, D12C
                 if (!dst || !src) break;
                 id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
                 if (src->mtl_tex && dst->mtl_buf) {
-                    uint32_t w = c->u.copy_tex.dst_w ? c->u.copy_tex.dst_w : (uint32_t)src->width;
-                    uint32_t h = c->u.copy_tex.dst_h ? c->u.copy_tex.dst_h : src->height;
-                    uint32_t pitch = c->u.copy_tex.dst_pitch ? c->u.copy_tex.dst_pitch : (w * d12_dxgi_bpp(src->dxgi_fmt));
-                    [blit copyFromTexture:src->mtl_tex
-                              sourceSlice:0
-                              sourceLevel:c->u.copy_tex.src_sub
-                             sourceOrigin:MTLOriginMake(0, 0, 0)
-                               sourceSize:MTLSizeMake(w, h, 1)
-                                 toBuffer:dst->mtl_buf
-                        destinationOffset:(NSUInteger)c->u.copy_tex.dst_off
-                   destinationBytesPerRow:pitch
-                 destinationBytesPerImage:(NSUInteger)pitch * h];
+                    NSUInteger smw = src->mtl_tex.width >> c->u.copy_tex.src_sub; if (!smw) smw = 1;
+                    NSUInteger smh = src->mtl_tex.height >> c->u.copy_tex.src_sub; if (!smh) smh = 1;
+                    NSUInteger sx = c->u.copy_tex.has_src_box ? c->u.copy_tex.src_x : 0;
+                    NSUInteger sy = c->u.copy_tex.has_src_box ? c->u.copy_tex.src_y : 0;
+                    NSUInteger sz = c->u.copy_tex.has_src_box ? c->u.copy_tex.src_z : 0;
+                    if (sx < smw && sy < smh) {
+                        NSUInteger w = c->u.copy_tex.has_src_box
+                            ? (c->u.copy_tex.src_r > sx ? c->u.copy_tex.src_r - sx : 0)
+                            : (c->u.copy_tex.dst_w ? c->u.copy_tex.dst_w : smw);
+                        NSUInteger h = c->u.copy_tex.has_src_box
+                            ? (c->u.copy_tex.src_b > sy ? c->u.copy_tex.src_b - sy : 0)
+                            : (c->u.copy_tex.dst_h ? c->u.copy_tex.dst_h : smh);
+                        if (w > smw - sx) w = smw - sx;
+                        if (h > smh - sy) h = smh - sy;
+                        uint32_t pitch = c->u.copy_tex.dst_pitch ? c->u.copy_tex.dst_pitch : ((uint32_t)w * d12_dxgi_bpp(src->dxgi_fmt));
+                        if (w && h) {
+                            [blit copyFromTexture:src->mtl_tex
+                                      sourceSlice:0
+                                      sourceLevel:c->u.copy_tex.src_sub
+                                     sourceOrigin:MTLOriginMake(sx, sy, sz)
+                                       sourceSize:MTLSizeMake(w, h, 1)
+                                         toBuffer:dst->mtl_buf
+                                destinationOffset:(NSUInteger)c->u.copy_tex.dst_off
+                           destinationBytesPerRow:pitch
+                         destinationBytesPerImage:(NSUInteger)pitch * h];
+                        }
+                    }
                 } else if (src->mtl_buf && dst->mtl_tex) {
-                    uint32_t w = c->u.copy_tex.src_w ? c->u.copy_tex.src_w : (uint32_t)dst->width;
-                    uint32_t h = c->u.copy_tex.src_h ? c->u.copy_tex.src_h : dst->height;
-                    uint32_t pitch = c->u.copy_tex.src_pitch ? c->u.copy_tex.src_pitch : (w * d12_dxgi_bpp(dst->dxgi_fmt));
-                    [blit copyFromBuffer:src->mtl_buf
-                            sourceOffset:(NSUInteger)c->u.copy_tex.src_off
-                       sourceBytesPerRow:pitch
-                     sourceBytesPerImage:(NSUInteger)pitch * h
-                              sourceSize:MTLSizeMake(w, h, 1)
-                               toTexture:dst->mtl_tex
-                        destinationSlice:0
-                        destinationLevel:c->u.copy_tex.dst_sub
-                       destinationOrigin:MTLOriginMake(c->u.copy_tex.dst_x, c->u.copy_tex.dst_y, c->u.copy_tex.dst_z)];
+                    NSUInteger dmw = dst->mtl_tex.width >> c->u.copy_tex.dst_sub; if (!dmw) dmw = 1;
+                    NSUInteger dmh = dst->mtl_tex.height >> c->u.copy_tex.dst_sub; if (!dmh) dmh = 1;
+                    NSUInteger dx = c->u.copy_tex.dst_x, dy = c->u.copy_tex.dst_y;
+                    if (dx < dmw && dy < dmh) {
+                        NSUInteger w = c->u.copy_tex.src_w ? c->u.copy_tex.src_w : dmw;
+                        NSUInteger h = c->u.copy_tex.src_h ? c->u.copy_tex.src_h : dmh;
+                        if (w > dmw - dx) w = dmw - dx;
+                        if (h > dmh - dy) h = dmh - dy;
+                        uint32_t pitch = c->u.copy_tex.src_pitch ? c->u.copy_tex.src_pitch : ((uint32_t)w * d12_dxgi_bpp(dst->dxgi_fmt));
+                        if (w && h) {
+                            [blit copyFromBuffer:src->mtl_buf
+                                    sourceOffset:(NSUInteger)c->u.copy_tex.src_off
+                               sourceBytesPerRow:pitch
+                             sourceBytesPerImage:(NSUInteger)pitch * h
+                                      sourceSize:MTLSizeMake(w, h, 1)
+                                       toTexture:dst->mtl_tex
+                                destinationSlice:0
+                                destinationLevel:c->u.copy_tex.dst_sub
+                               destinationOrigin:MTLOriginMake(dx, dy, c->u.copy_tex.dst_z)];
+                        }
+                    }
                 } else if (src->mtl_tex && dst->mtl_tex) {
-                    uint32_t w = (uint32_t)(src->width < dst->width ? src->width : dst->width);
-                    uint32_t h = (src->height < dst->height ? src->height : dst->height);
-                    [blit copyFromTexture:src->mtl_tex sourceSlice:0 sourceLevel:c->u.copy_tex.src_sub
-                             sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-                                toTexture:dst->mtl_tex destinationSlice:0 destinationLevel:c->u.copy_tex.dst_sub
-                        destinationOrigin:MTLOriginMake(c->u.copy_tex.dst_x, c->u.copy_tex.dst_y, c->u.copy_tex.dst_z)];
+                    NSUInteger smw = src->mtl_tex.width >> c->u.copy_tex.src_sub; if (!smw) smw = 1;
+                    NSUInteger smh = src->mtl_tex.height >> c->u.copy_tex.src_sub; if (!smh) smh = 1;
+                    NSUInteger dmw = dst->mtl_tex.width >> c->u.copy_tex.dst_sub; if (!dmw) dmw = 1;
+                    NSUInteger dmh = dst->mtl_tex.height >> c->u.copy_tex.dst_sub; if (!dmh) dmh = 1;
+                    NSUInteger sx = c->u.copy_tex.has_src_box ? c->u.copy_tex.src_x : 0;
+                    NSUInteger sy = c->u.copy_tex.has_src_box ? c->u.copy_tex.src_y : 0;
+                    NSUInteger sz = c->u.copy_tex.has_src_box ? c->u.copy_tex.src_z : 0;
+                    NSUInteger dx = c->u.copy_tex.dst_x, dy = c->u.copy_tex.dst_y;
+                    if (sx < smw && sy < smh && dx < dmw && dy < dmh) {
+                        NSUInteger w = c->u.copy_tex.has_src_box
+                            ? (c->u.copy_tex.src_r > sx ? c->u.copy_tex.src_r - sx : 0) : smw;
+                        NSUInteger h = c->u.copy_tex.has_src_box
+                            ? (c->u.copy_tex.src_b > sy ? c->u.copy_tex.src_b - sy : 0) : smh;
+                        if (w > smw - sx) w = smw - sx;
+                        if (h > smh - sy) h = smh - sy;
+                        if (w > dmw - dx) w = dmw - dx;
+                        if (h > dmh - dy) h = dmh - dy;
+                        if (w && h) {
+                            [blit copyFromTexture:src->mtl_tex sourceSlice:0 sourceLevel:c->u.copy_tex.src_sub
+                                     sourceOrigin:MTLOriginMake(sx, sy, sz) sourceSize:MTLSizeMake(w, h, 1)
+                                        toTexture:dst->mtl_tex destinationSlice:0 destinationLevel:c->u.copy_tex.dst_sub
+                                destinationOrigin:MTLOriginMake(dx, dy, c->u.copy_tex.dst_z)];
+                        }
+                    }
                 }
                 [blit endEncoding];
                 break;
@@ -1752,8 +2059,12 @@ static void queue_ExecuteCommandLists(CPU64 *c, void *ud) {
             if (cl) d12_execute_cmdlist(q->dev, cb, cl);
         }
         [cb commit];
-        if (q->last_cmdbuf) D12_RELEASE(q->last_cmdbuf);
-        q->last_cmdbuf = D12_RETAIN(cb);
+        id<MTLCommandBuffer> retained = D12_RETAIN(cb);
+        pthread_mutex_lock(&q->mu);
+        id<MTLCommandBuffer> prev = q->last_cmdbuf;
+        q->last_cmdbuf = retained;
+        pthread_mutex_unlock(&q->mu);
+        if (prev) D12_RELEASE(prev);
     }
 }
 static void queue_Signal(CPU64 *c, void *ud) {
@@ -1762,15 +2073,20 @@ static void queue_Signal(CPU64 *c, void *ud) {
     D12FenceObj *f = (D12FenceObj *)(uintptr_t)c->rdx;
     uint64_t val = c->r8;
     if (!q || !f) { c->rax = D12_E_INVALIDARG; return; }
-    if (q->last_cmdbuf) {
-        [q->last_cmdbuf waitUntilCompleted];
-        D12_RELEASE(q->last_cmdbuf);
-        q->last_cmdbuf = nil;
+    pthread_mutex_lock(&q->mu);
+    id<MTLCommandBuffer> cb = q->last_cmdbuf ? D12_RETAIN(q->last_cmdbuf) : nil;
+    pthread_mutex_unlock(&q->mu);
+    if (cb) {
+        [cb waitUntilCompleted];
+        pthread_mutex_lock(&q->mu);
+        if (q->last_cmdbuf == cb) {
+            D12_RELEASE(q->last_cmdbuf);
+            q->last_cmdbuf = nil;
+        }
+        pthread_mutex_unlock(&q->mu);
+        D12_RELEASE(cb);
     }
-    pthread_mutex_lock(&f->mu);
-    if (val > f->completed) f->completed = val;
-    pthread_cond_broadcast(&f->cv);
-    pthread_mutex_unlock(&f->mu);
+    d12_fence_signal_val(f, val, c);
     c->rax = D12_S_OK;
 }
 static void queue_GetTimestampFrequency(CPU64 *c, void *ud) {
@@ -1803,6 +2119,7 @@ static void dev12_CreateCommandQueue(CPU64 *c, void *ud) {
     q->base.kind = D12_COM_QUEUE;
     q->base.refcount = 1;
     q->dev = dev;
+    pthread_mutex_init(&q->mu, NULL);
     q->type = desc_va ? R32(desc_va + 0) : 0;
     q->mtl_queue = [dev->mtl_dev newCommandQueue];
     W64(pp_q, (uint64_t)(uintptr_t)q);
@@ -2198,6 +2515,8 @@ static void dev12_CreateGraphicsPipelineState(CPU64 *c, void *ud) {
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
         uint32_t slot_cursor[8] = {0};
         uint32_t slot_used = 0;
+        uint32_t slot_inst[8] = {0};
+        uint32_t slot_rate[8] = {0};
         for (uint32_t i = 0; i < il_n; i++) {
             uint64_t el = il_va + i * 32ULL;
             const char *sem = (const char *)(uintptr_t)R64(el + 0);
@@ -2205,7 +2524,13 @@ static void dev12_CreateGraphicsPipelineState(CPU64 *c, void *ud) {
             uint32_t fmt     = R32(el + 12);
             uint32_t slot    = R32(el + 16);
             uint32_t off     = R32(el + 20);
+            uint32_t cls     = R32(el + 24);
+            uint32_t rate    = R32(el + 28);
             if (slot >= 8) slot = 0;
+            if (cls == 1U /* PER_INSTANCE_DATA */) {
+                slot_inst[slot] = 1U;
+                slot_rate[slot] = rate ? rate : 1U;
+            }
             uint32_t esz = 16;
             MTLVertexFormat mf = d12_dxgi_to_vtx_fmt(fmt, &esz);
             if (off == 0xFFFFFFFFU) off = slot_cursor[slot];
@@ -2233,12 +2558,14 @@ static void dev12_CreateGraphicsPipelineState(CPU64 *c, void *ud) {
         for (uint32_t s = 0; s < 8; s++) {
             if (slot_used & (1U << s)) {
                 vd.layouts[s].stride = pso->vb_stride[s] ? pso->vb_stride[s] : 16;
-                vd.layouts[s].stepFunction = MTLVertexStepFunctionPerVertex;
+                vd.layouts[s].stepFunction = slot_inst[s] ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+                vd.layouts[s].stepRate = slot_inst[s] ? (slot_rate[s] ? slot_rate[s] : 1U) : 1U;
             }
         }
         rpd.vertexDescriptor = vd;
     }
 
+    uint32_t indep_blend = R32(d + 0x07C);
     uint32_t num_rts = R32(d + 0x240);
     if (num_rts == 0) num_rts = 1;
     if (num_rts > 8) num_rts = 8;
@@ -2248,8 +2575,9 @@ static void dev12_CreateGraphicsPipelineState(CPU64 *c, void *ud) {
         MTLPixelFormat mf = d12_dxgi_to_mtl_fmt(rtfmt ? rtfmt : 28);
         pso->rtv_fmt[k] = mf;
         rpd.colorAttachments[k].pixelFormat = mf;
-        /* BlendState.RenderTarget[k] at +0x080 + k*40 */
-        uint64_t rb = d + 0x080 + (uint64_t)k * 40ULL;
+        /* BlendState.RenderTarget[k] at +0x080 + k*40 (or [0] when !IndependentBlendEnable) */
+        uint32_t bk = indep_blend ? k : 0U;
+        uint64_t rb = d + 0x080 + (uint64_t)bk * 40ULL;
         if (R32(rb + 0)) {
             rpd.colorAttachments[k].blendingEnabled = YES;
             rpd.colorAttachments[k].sourceRGBBlendFactor = d12_blend_factor(R32(rb + 8));
@@ -2464,7 +2792,7 @@ static void dev12_CreateSampler(CPU64 *c, void *ud) {
     if (slot && dev) {
         d12_slot_clear(slot);
         slot->type = 6;
-        slot->mtl_sampler = dev->default_sampler;
+        slot->mtl_sampler = dev->default_sampler ? D12_RETAIN(dev->default_sampler) : nil;
     }
 }
 static void dev12_CopyDescriptorsSimple(CPU64 *c, void *ud) {
@@ -2472,11 +2800,21 @@ static void dev12_CopyDescriptorsSimple(CPU64 *c, void *ud) {
     uint32_t n = (uint32_t)c->rdx;
     D12DescSlot *dst = (D12DescSlot *)(uintptr_t)c->r8;
     D12DescSlot *src = (D12DescSlot *)(uintptr_t)c->r9;
-    if (dst && src && n) {
+    if (dst && src && n && dst != src) {
         if (dst > src && dst < src + n) {
-            for (uint32_t i = n; i > 0; i--) dst[i - 1] = src[i - 1];
+            for (uint32_t i = n; i > 0; i--) {
+                D12DescSlot tmp = src[i - 1];
+                if (tmp.mtl_sampler) (void)D12_RETAIN(tmp.mtl_sampler);
+                if (dst[i - 1].mtl_sampler) D12_RELEASE(dst[i - 1].mtl_sampler);
+                dst[i - 1] = tmp;
+            }
         } else {
-            for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+            for (uint32_t i = 0; i < n; i++) {
+                D12DescSlot tmp = src[i];
+                if (tmp.mtl_sampler) (void)D12_RETAIN(tmp.mtl_sampler);
+                if (dst[i].mtl_sampler) D12_RELEASE(dst[i].mtl_sampler);
+                dst[i] = tmp;
+            }
         }
     }
 }
@@ -2514,11 +2852,16 @@ static D12ResourceObj *d12_create_res_internal(D12DeviceObj *dev, uint32_t heap_
                                                                                   mipmapped:(r->mip_levels > 1)];
         td.mipmapLevelCount = r->mip_levels;
         td.storageMode = MTLStorageModePrivate;
-        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+        td.usage = MTLTextureUsageShaderRead;
         if (r->mtl_fmt == MTLPixelFormatDepth32Float || r->mtl_fmt == MTLPixelFormatDepth32Float_Stencil8) {
-            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        } else if (flags & 4 /* ALLOW_UNORDERED_ACCESS */) {
-            td.usage |= MTLTextureUsageShaderWrite;
+            td.usage |= MTLTextureUsageRenderTarget;
+        } else {
+            if ((flags & 1U /* ALLOW_RENDER_TARGET */) && !d12_dxgi_is_bc(fmt)) {
+                td.usage |= MTLTextureUsageRenderTarget;
+            }
+            if ((flags & 4U /* ALLOW_UNORDERED_ACCESS */) && !d12_dxgi_is_bc(fmt)) {
+                td.usage |= MTLTextureUsageShaderWrite;
+            }
         }
         r->mtl_tex = [dev->mtl_dev newTextureWithDescriptor:td];
     }
@@ -2559,6 +2902,7 @@ static void dev12_CreateFence(CPU64 *c, void *ud) {
 static void dev12_GetCopyableFootprints(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t desc_va = c->rdx;
+    uint32_t first_sub = (uint32_t)c->r8;
     uint32_t num_sub = (uint32_t)c->r9;
     uint64_t base_off = win64_arg_i(c, 4);
     uint64_t layouts_va = win64_arg_i(c, 5);
@@ -2568,22 +2912,34 @@ static void dev12_GetCopyableFootprints(CPU64 *c, void *ud) {
     if (!desc_va) return;
     uint64_t w = R64(desc_va + 16);
     uint32_t h = R32(desc_va + 24);
+    uint16_t mips = R16(desc_va + 30);
+    if (!mips) mips = 1;
     uint32_t fmt = R32(desc_va + 32);
+    uint32_t bsz = d12_dxgi_block_bytes(fmt);
     uint32_t bpp = d12_dxgi_bpp(fmt);
-    uint64_t row_sz = w * bpp;
-    uint32_t pitch = (uint32_t)((row_sz + 255ULL) & ~255ULL);
-    uint64_t total = (uint64_t)pitch * h;
-    if (layouts_va && num_sub > 0) {
-        W64(layouts_va + 0, base_off);
-        W32(layouts_va + 8, fmt);
-        W32(layouts_va + 12, (uint32_t)w);
-        W32(layouts_va + 16, h);
-        W32(layouts_va + 20, 1);
-        W32(layouts_va + 24, pitch);
+    uint64_t cur_off = base_off;
+    for (uint32_t i = 0; i < num_sub; i++) {
+        if (i > 0) cur_off = (cur_off + 511ULL) & ~511ULL;
+        uint32_t mip = (first_sub + i) % mips;
+        uint64_t mw = w >> mip; if (mw < 1) mw = 1;
+        uint32_t mh = h >> mip; if (mh < 1) mh = 1;
+        uint64_t row_sz = bsz ? (((mw + 3ULL) / 4ULL) * bsz) : (mw * bpp);
+        uint32_t rows = bsz ? ((mh + 3U) / 4U) : mh;
+        uint32_t pitch = (uint32_t)((row_sz + 255ULL) & ~255ULL);
+        if (layouts_va) {
+            uint64_t lo = layouts_va + (uint64_t)i * 32ULL;
+            W64(lo + 0, cur_off);
+            W32(lo + 8, fmt);
+            W32(lo + 12, (uint32_t)mw);
+            W32(lo + 16, mh);
+            W32(lo + 20, 1);
+            W32(lo + 24, pitch);
+        }
+        if (nrows_va) W32(nrows_va + (uint64_t)i * 4ULL, rows);
+        if (rowsz_va) W64(rowsz_va + (uint64_t)i * 8ULL, row_sz);
+        cur_off += (uint64_t)pitch * rows;
     }
-    if (nrows_va && num_sub > 0) W32(nrows_va, h);
-    if (rowsz_va && num_sub > 0) W64(rowsz_va, row_sz);
-    if (total_va) W64(total_va, total);
+    if (total_va) W64(total_va, cur_off - base_off);
 }
 
 static void dev12_GetResourceAllocationInfo(CPU64 *c, void *ud) {
@@ -2731,7 +3087,13 @@ static uint8_t *d12_stateobj_find_or_add_export(D12StateObj *so, const char *nam
     for (uint32_t i = 0; i < so->num_exports; i++) {
         if (strcmp(so->exports[i].name, name) == 0) return so->exports[i].ident;
     }
-    if (so->num_exports >= 32) return so->exports[0].ident;
+    if (so->num_exports == so->exports_cap) {
+        uint32_t ncap = so->exports_cap ? so->exports_cap * 2U : 32U;
+        D12ShaderIdEntry *ne = (D12ShaderIdEntry *)realloc(so->exports, (size_t)ncap * sizeof(*ne));
+        if (!ne) return NULL;
+        so->exports = ne;
+        so->exports_cap = ncap;
+    }
     D12ShaderIdEntry *e = &so->exports[so->num_exports];
     snprintf(e->name, sizeof(e->name), "%s", name);
     memset(e->ident, 0, sizeof(e->ident));
@@ -2758,15 +3120,21 @@ static void stateobj_QueryInterface(CPU64 *c, void *ud) {
         props->dev = so->dev;
         props->type = so->type;
         props->stack_size = so->stack_size;
-        props->num_exports = so->num_exports;
-        memcpy(props->exports, so->exports, sizeof(props->exports));
+        if (so->num_exports > 0 && so->exports) {
+            props->exports = (D12ShaderIdEntry *)malloc((size_t)so->num_exports * sizeof(D12ShaderIdEntry));
+            if (props->exports) {
+                memcpy(props->exports, so->exports, (size_t)so->num_exports * sizeof(D12ShaderIdEntry));
+                props->num_exports = so->num_exports;
+                props->exports_cap = so->num_exports;
+            }
+        }
         props->raygen_cpso = so->raygen_cpso ? D12_RETAIN(so->raygen_cpso) : nil;
         props->rg_ir = so->rg_ir;
         W64(ppv, (uint64_t)(uintptr_t)props);
         c->rax = D12_S_OK;
         return;
     }
-    so->base.refcount++;
+    __atomic_fetch_add(&so->base.refcount, 1, __ATOMIC_RELAXED);
     W64(ppv, (uint64_t)(uintptr_t)so);
     c->rax = D12_S_OK;
 }
@@ -2873,12 +3241,10 @@ static void dev12_GetRTASPrebuildInfo(CPU64 *c, void *ud) {
 }
 
 /* ---- D3D12 IDXGISwapChain3 ---- */
-static id<MTLRenderPipelineState> g_d12_blit_pso = nil;
-static id<MTLSamplerState>        g_d12_blit_smp = nil;
-static MTLPixelFormat             g_d12_blit_fmt = MTLPixelFormatInvalid;
-
-static id<MTLRenderPipelineState> d12_get_present_blit_pso(id<MTLDevice> dev, MTLPixelFormat dst_fmt) {
-    if (g_d12_blit_pso && g_d12_blit_fmt == dst_fmt) return g_d12_blit_pso;
+static id<MTLRenderPipelineState> d12_get_present_blit_pso(D12DeviceObj *dobj, MTLPixelFormat dst_fmt) {
+    if (!dobj || !dobj->mtl_dev) return nil;
+    if (dobj->blit_pso && dobj->blit_fmt == dst_fmt) return dobj->blit_pso;
+    id<MTLDevice> dev = dobj->mtl_dev;
     static NSString *const src =
         @"#include <metal_stdlib>\n"
          "using namespace metal;\n"
@@ -2893,19 +3259,27 @@ static id<MTLRenderPipelineState> d12_get_present_blit_pso(id<MTLDevice> dev, MT
     NSError *err = nil;
     id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
     if (!lib) return nil;
+    id<MTLFunction> vf = [lib newFunctionWithName:@"p_vs"];
+    id<MTLFunction> ff = [lib newFunctionWithName:@"p_ps"];
     MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
-    d.vertexFunction = [lib newFunctionWithName:@"p_vs"];
-    d.fragmentFunction = [lib newFunctionWithName:@"p_ps"];
+    d.vertexFunction = vf;
+    d.fragmentFunction = ff;
     d.colorAttachments[0].pixelFormat = dst_fmt;
-    g_d12_blit_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
-    g_d12_blit_fmt = dst_fmt;
-    if (!g_d12_blit_smp) {
+    if (dobj->blit_pso) { D12_RELEASE(dobj->blit_pso); dobj->blit_pso = nil; }
+    dobj->blit_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    dobj->blit_fmt = dst_fmt;
+    D12_RELEASE(vf);
+    D12_RELEASE(ff);
+    D12_RELEASE(d);
+    D12_RELEASE(lib);
+    if (!dobj->blit_smp) {
         MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
         sd.minFilter = MTLSamplerMinMagFilterLinear;
         sd.magFilter = MTLSamplerMinMagFilterLinear;
-        g_d12_blit_smp = [dev newSamplerStateWithDescriptor:sd];
+        dobj->blit_smp = [dev newSamplerStateWithDescriptor:sd];
+        D12_RELEASE(sd);
     }
-    return g_d12_blit_pso;
+    return dobj->blit_pso;
 }
 
 static void d12_sc_Present(CPU64 *c, void *ud) {
@@ -2929,7 +3303,7 @@ static void d12_sc_Present(CPU64 *c, void *ud) {
                         destinationOrigin:MTLOriginMake(0, 0, 0)];
                     [blit endEncoding];
                 } else {
-                    id<MTLRenderPipelineState> bpso = d12_get_present_blit_pso(sc->queue->dev->mtl_dev, drw.texture.pixelFormat);
+                    id<MTLRenderPipelineState> bpso = d12_get_present_blit_pso(sc->queue->dev, drw.texture.pixelFormat);
                     if (bpso) {
                         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
                         rpd.colorAttachments[0].texture = drw.texture;
@@ -2938,7 +3312,7 @@ static void d12_sc_Present(CPU64 *c, void *ud) {
                         id<MTLRenderCommandEncoder> renc = [cb renderCommandEncoderWithDescriptor:rpd];
                         [renc setRenderPipelineState:bpso];
                         [renc setFragmentTexture:bb->mtl_tex atIndex:0];
-                        [renc setFragmentSamplerState:g_d12_blit_smp atIndex:0];
+                        [renc setFragmentSamplerState:sc->queue->dev->blit_smp atIndex:0];
                         [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                         [renc endEncoding];
                     }
@@ -2956,8 +3330,8 @@ static void d12_sc_GetBuffer(CPU64 *c, void *ud) {
     D12SwapChainObj *sc = (D12SwapChainObj *)(uintptr_t)c->rcx;
     uint32_t idx = (uint32_t)c->rdx;
     uint64_t pp_res = c->r9;
-    if (!sc || !pp_res || idx >= sc->buf_count) { c->rax = D12_E_INVALIDARG; return; }
-    sc->buffers[idx]->base.refcount++;
+    if (!sc || !pp_res || idx >= sc->buf_count || !sc->buffers[idx]) { c->rax = D12_E_INVALIDARG; return; }
+    __atomic_fetch_add(&sc->buffers[idx]->base.refcount, 1, __ATOMIC_RELAXED);
     W64(pp_res, (uint64_t)(uintptr_t)sc->buffers[idx]);
     c->rax = D12_S_OK;
 }
@@ -2969,20 +3343,42 @@ static void d12_sc_GetCurrentBackBufferIndex(CPU64 *c, void *ud) {
 static void d12_sc_ResizeBuffers(CPU64 *c, void *ud) {
     (void)ud;
     D12SwapChainObj *sc = (D12SwapChainObj *)(uintptr_t)c->rcx;
+    uint32_t buf_cnt = (uint32_t)c->rdx;
     uint32_t w = (uint32_t)c->r8, h = (uint32_t)c->r9;
-    if (sc && w && h) {
-        sc->width = w; sc->height = h;
-        for (uint32_t i = 0; i < sc->buf_count; i++) {
-            sc->buffers[i] = d12_create_res_internal(sc->queue->dev, 1, 3, w, h, 1, 1, sc->dxgi_fmt, 1);
-        }
-        if (sc->metal_layer) sc->metal_layer.drawableSize = CGSizeMake(w, h);
+    uint32_t new_fmt = (uint32_t)win64_arg_i(c, 4);
+    if (!sc || !sc->queue || !sc->queue->dev) { c->rax = D12_E_INVALIDARG; return; }
+    if (w == 0 || h == 0) {
+        int dw = 0, dh = 0;
+        if (sc->sdl_win) SDL_Metal_GetDrawableSize(sc->sdl_win, &dw, &dh);
+        if (w == 0) w = (dw > 0) ? (uint32_t)dw : sc->width;
+        if (h == 0) h = (dh > 0) ? (uint32_t)dh : sc->height;
     }
+    if (!w) w = 1;
+    if (!h) h = 1;
+    if (buf_cnt == 0) buf_cnt = sc->buf_count ? sc->buf_count : 2;
+    if (buf_cnt < 2) buf_cnt = 2;
+    if (buf_cnt > 4) buf_cnt = 4;
+    if (new_fmt != 0) sc->dxgi_fmt = new_fmt;
+    for (uint32_t i = 0; i < 4; i++) {
+        if (sc->buffers[i]) {
+            d12_release_obj(&sc->buffers[i]->base);
+            sc->buffers[i] = NULL;
+        }
+    }
+    sc->width = w;
+    sc->height = h;
+    sc->buf_count = buf_cnt;
+    sc->cur_idx = 0;
+    for (uint32_t i = 0; i < sc->buf_count; i++) {
+        sc->buffers[i] = d12_create_res_internal(sc->queue->dev, 1, 3, w, h, 1, 1, sc->dxgi_fmt, 1);
+    }
+    if (sc->metal_layer) sc->metal_layer.drawableSize = CGSizeMake(w, h);
     c->rax = D12_S_OK;
 }
 
 /* ---- Vtable init ---- */
-static void init_d3d12_vtables(void) {
-    if (g_d12_vt_ready) return;
+static pthread_once_t g_d12_vt_once = PTHREAD_ONCE_INIT;
+static void init_d3d12_vtables_impl(void) {
     uint64_t t_qi   = rt_alloc_dynamic_thunk("D3D12::QueryInterface", d12_QueryInterface, NULL);
     uint64_t t_add  = rt_alloc_dynamic_thunk("D3D12::AddRef", d12_AddRef, NULL);
     uint64_t t_rel  = rt_alloc_dynamic_thunk("D3D12::Release", d12_Release, NULL);
@@ -3096,7 +3492,9 @@ static void init_d3d12_vtables(void) {
     g_vt_d12_cmdlist[37] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRootConstantBufferView", cl_SetComputeRootCBV, NULL);
     g_vt_d12_cmdlist[38] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetGraphicsRootConstantBufferView", cl_SetGraphicsRootConstantBufferView, NULL);
     g_vt_d12_cmdlist[39] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRootShaderResourceView", cl_SetComputeRootSRV, NULL);
+    g_vt_d12_cmdlist[40] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetGraphicsRootShaderResourceView", cl_SetGraphicsRootSRV, NULL);
     g_vt_d12_cmdlist[41] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetComputeRootUnorderedAccessView", cl_SetComputeRootUAV, NULL);
+    g_vt_d12_cmdlist[42] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView", cl_SetGraphicsRootUAV, NULL);
     g_vt_d12_cmdlist[43] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::IASetIndexBuffer", cl_IASetIndexBuffer, NULL);
     g_vt_d12_cmdlist[44] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::IASetVertexBuffers", cl_IASetVertexBuffers, NULL);
     g_vt_d12_cmdlist[46] = rt_alloc_dynamic_thunk("ID3D12GraphicsCommandList::OMSetRenderTargets", cl_OMSetRenderTargets, NULL);
@@ -3114,6 +3512,10 @@ static void init_d3d12_vtables(void) {
     g_vt_d12_sc3[36] = rt_alloc_dynamic_thunk("D3D12SwapChain::GetCurrentBackBufferIndex", d12_sc_GetCurrentBackBufferIndex, NULL);
 
     g_d12_vt_ready = 1;
+}
+
+static void init_d3d12_vtables(void) {
+    pthread_once(&g_d12_vt_once, init_d3d12_vtables_impl);
 }
 
 /* Hook called from d3d11_metal.m DXGI factory if pDevice is a D3D12CommandQueueObj */

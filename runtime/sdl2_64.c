@@ -2,6 +2,9 @@
 
 #include <SDL.h>
 #include <SDL_vulkan.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 static void sh_SDL_Init(CPU64 *c, void *ud) {
     (void)ud;
@@ -49,8 +52,25 @@ static void sh_SDL_Delay(CPU64 *c, void *ud) {
 static void sh_SDL_Vulkan_LoadLibrary(CPU64 *c, void *ud) {
     (void)ud;
     const char *path = (const char *)(uintptr_t)c->rdi;
-    /* Override Linux libvulkan.so.1 path with Homebrew MoltenVK on macOS. */
-    if (!path || strstr(path, ".so")) path = "/opt/homebrew/lib/libMoltenVK.dylib";
+    /* Override Linux libvulkan.so.1 path with MoltenVK on macOS using vulkan64.c probe order. */
+    if (!path || strstr(path, ".so")) {
+        static char mvk_path[512];
+        const char *ldir = getenv("ELF64_LIB_DIR");
+        const char *found = NULL;
+        if (ldir && *ldir) {
+            snprintf(mvk_path, sizeof(mvk_path), "%s/libMoltenVK.dylib", ldir);
+            if (access(mvk_path, R_OK) == 0) found = mvk_path;
+        }
+        const char *paths[] = {
+            "/opt/homebrew/lib/libMoltenVK.dylib",
+            "/usr/local/lib/libMoltenVK.dylib",
+            NULL
+        };
+        for (int i = 0; !found && paths[i]; i++) {
+            if (access(paths[i], R_OK) == 0) found = paths[i];
+        }
+        path = found ? found : "libMoltenVK.dylib";
+    }
     c->rax = (uint64_t)(int64_t)SDL_Vulkan_LoadLibrary(path);
 }
 static void sh_SDL_Vulkan_UnloadLibrary(CPU64 *c, void *ud) {

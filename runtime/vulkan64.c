@@ -39,8 +39,10 @@ static inline uint64_t vk_arg(const CPU64 *c, int idx) {
     return g_rt_is_win64 ? win64_arg_i(c, idx) : sysv_arg_i(c, idx);
 }
 
-static int ensure_moltenvk(void) {
-    if (g_mvk_gipa) return 1;
+static pthread_once_t g_mvk_once = PTHREAD_ONCE_INIT;
+static int            g_mvk_ok   = 0;
+
+static void init_moltenvk(void) {
     const char *ldir = getenv("ELF64_LIB_DIR");
     if (ldir && *ldir) {
         char p[512];
@@ -58,7 +60,7 @@ static int ensure_moltenvk(void) {
     }
     if (!g_mvk_handle) {
         fprintf(stderr, "x64-mac-recomp: failed to dlopen libMoltenVK.dylib: %s\n", dlerror());
-        return 0;
+        return;
     }
     g_mvk_gipa = (PFN_vkGetInstanceProcAddr)dlsym(g_mvk_handle, "vkGetInstanceProcAddr");
     g_mvk_gdpa = (PFN_vkGetDeviceProcAddr)dlsym(g_mvk_handle, "vkGetDeviceProcAddr");
@@ -69,7 +71,50 @@ static int ensure_moltenvk(void) {
     g_mvk_get_phys_feat = (PFN_vkGetPhysicalDeviceFeatures)dlsym(g_mvk_handle, "vkGetPhysicalDeviceFeatures");
     g_mvk_get_phys_feat2 = (PFN_vkGetPhysicalDeviceFeatures2)dlsym(g_mvk_handle, "vkGetPhysicalDeviceFeatures2");
     g_mvk_create_metal_surface = (PFN_vkCreateMetalSurfaceEXT_Local)dlsym(g_mvk_handle, "vkCreateMetalSurfaceEXT");
-    return g_mvk_gipa != NULL;
+    g_mvk_ok = (g_mvk_gipa != NULL);
+}
+
+static int ensure_moltenvk(void) {
+    pthread_once(&g_mvk_once, init_moltenvk);
+    return g_mvk_ok;
+}
+
+typedef struct {
+    VkSurfaceKHR  surf;
+    SDL_MetalView view;
+} SurfViewEntry;
+static pthread_mutex_t g_surf_mu = PTHREAD_MUTEX_INITIALIZER;
+static SurfViewEntry  *g_surf_views = NULL;
+static size_t          g_surf_view_cnt = 0, g_surf_view_cap = 0;
+static PFN_vkDestroySurfaceKHR g_mvk_destroy_surface = NULL;
+
+static void surf_view_put(VkSurfaceKHR s, SDL_MetalView v) {
+    if (!s || !v) return;
+    pthread_mutex_lock(&g_surf_mu);
+    if (g_surf_view_cnt == g_surf_view_cap) {
+        size_t nc = g_surf_view_cap ? g_surf_view_cap * 2 : 16;
+        SurfViewEntry *na = (SurfViewEntry *)realloc(g_surf_views, nc * sizeof(*na));
+        if (na) { g_surf_views = na; g_surf_view_cap = nc; }
+    }
+    if (g_surf_view_cnt < g_surf_view_cap) {
+        g_surf_views[g_surf_view_cnt++] = (SurfViewEntry){ s, v };
+    }
+    pthread_mutex_unlock(&g_surf_mu);
+}
+
+static SDL_MetalView surf_view_take(VkSurfaceKHR s) {
+    if (!s) return NULL;
+    SDL_MetalView v = NULL;
+    pthread_mutex_lock(&g_surf_mu);
+    for (size_t i = 0; i < g_surf_view_cnt; i++) {
+        if (g_surf_views[i].surf == s) {
+            v = g_surf_views[i].view;
+            g_surf_views[i] = g_surf_views[--g_surf_view_cnt];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_surf_mu);
+    return v;
 }
 
 static RTShimFn find_vk_tramp(const char *name) {
@@ -113,6 +158,39 @@ static void sh_vkEnumerateInstanceExtensionProperties(CPU64 *c, void *ud) {
     c->rax = (uint64_t)(uint32_t)r;
 }
 
+static size_t vk_inst_pnext_size(VkStructureType st) {
+    switch (st) {
+#ifdef VK_STRUCTURE_TYPE_VALIDATION_FLAGS_EXT
+        case VK_STRUCTURE_TYPE_VALIDATION_FLAGS_EXT: return sizeof(VkValidationFlagsEXT);
+#endif
+#ifdef VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT
+        case VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT: return sizeof(VkValidationFeaturesEXT);
+#endif
+#ifdef VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT
+        case VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT: return sizeof(VkLayerSettingsCreateInfoEXT);
+#endif
+        default: return 0;
+    }
+}
+
+static size_t vk_stage_pnext_size(VkStructureType st) {
+    switch (st) {
+#ifdef VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO
+        case VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO:
+            return sizeof(VkPipelineShaderStageRequiredSubgroupSizeCreateInfo);
+#endif
+#ifdef VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT
+        case VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT:
+            return sizeof(VkPipelineRobustnessCreateInfoEXT);
+#endif
+#ifdef VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT
+        case VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT:
+            return sizeof(VkPipelineShaderStageModuleIdentifierCreateInfoEXT);
+#endif
+        default: return 0;
+    }
+}
+
 static void sh_vkCreateInstance(CPU64 *c, void *ud) {
     (void)ud;
     if (!ensure_moltenvk() || !g_mvk_create_instance) {
@@ -123,15 +201,24 @@ static void sh_vkCreateInstance(CPU64 *c, void *ud) {
     VkInstance *out = (VkInstance *)(uintptr_t)vk_arg(c, 2);
     if (!ci) { c->rax = (uint64_t)(uint32_t)VK_ERROR_INITIALIZATION_FAILED; return; }
 
-    VkExtensionProperties supp[64];
-    uint32_t supp_n = 64;
+    VkExtensionProperties supp[128];
+    uint32_t supp_n = 128;
     if (g_mvk_enum_inst_ext) g_mvk_enum_inst_ext(NULL, &supp_n, supp);
     else supp_n = 0;
+
+    int has_portability = 0;
+    for (uint32_t j = 0; j < supp_n; j++) {
+        if (strcmp(supp[j].extensionName, "VK_KHR_portability_enumeration") == 0) {
+            has_portability = 1;
+            break;
+        }
+    }
 
     VkInstanceCreateInfo local_ci = *ci;
     const char *exts[64];
     uint32_t ext_n = 0;
-    for (uint32_t i = 0; ci->ppEnabledExtensionNames && i < ci->enabledExtensionCount && ext_n < 60; i++) {
+    int added_portability = 0;
+    for (uint32_t i = 0; ci->ppEnabledExtensionNames && i < ci->enabledExtensionCount && ext_n < 63; i++) {
         const char *en = ci->ppEnabledExtensionNames[i];
         if (!en) continue;
         if (strcmp(en, "VK_KHR_win32_surface") == 0 ||
@@ -143,36 +230,65 @@ static void sh_vkCreateInstance(CPU64 *c, void *ud) {
         for (uint32_t j = 0; j < supp_n; j++) {
             if (strcmp(supp[j].extensionName, en) == 0) { ok = 1; break; }
         }
-        if (ok) exts[ext_n++] = en;
+        if (ok) {
+            if (strcmp(en, "VK_KHR_portability_enumeration") == 0) added_portability = 1;
+            exts[ext_n++] = en;
+        }
+    }
+    if (has_portability) {
+        if (!added_portability && ext_n < 64) {
+            exts[ext_n++] = "VK_KHR_portability_enumeration";
+        }
+        local_ci.flags |= 0x00000001U; /* VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR */
     }
     local_ci.enabledExtensionCount = ext_n;
     local_ci.ppEnabledExtensionNames = exts;
     local_ci.enabledLayerCount = 0;
     local_ci.ppEnabledLayerNames = NULL;
-    /* Strip guest debug messenger/report pNext nodes only when present (avoids mutating const caller chains otherwise). */
-    VkBaseOutStructure *pn_nodes[64];
-    int pn_cnt = 0, has_dbg_pn = 0;
-    const VkBaseInStructure *pn_head = NULL;
+
+    /* Clone kept pNext nodes when stripping debug messenger/report entries so const caller chains stay immutable. */
+    const VkBaseInStructure *pn_list[64];
+    int pn_cnt = 0, last_dbg = -1;
     const VkBaseInStructure *pn = (const VkBaseInStructure *)ci->pNext;
     while (pn && pn_cnt < 64) {
+        pn_list[pn_cnt] = pn;
         if (pn->sType == 1000128004 /* VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT */ ||
             pn->sType == 1000011000 /* VK_STRUCTURE_TYPE_DEBUG_REPORT_CALLBACK_CREATE_INFO_EXT */) {
-            has_dbg_pn = 1;
-            pn = pn->pNext;
-            continue;
+            last_dbg = pn_cnt;
         }
-        pn_nodes[pn_cnt++] = (VkBaseOutStructure *)(uintptr_t)pn;
-        if (!pn_head) pn_head = pn;
+        pn_cnt++;
         pn = pn->pNext;
     }
-    if (has_dbg_pn) {
-        for (int i = 0; i + 1 < pn_cnt; i++) pn_nodes[i]->pNext = pn_nodes[i + 1];
-        if (pn_cnt > 0) pn_nodes[pn_cnt - 1]->pNext = (VkBaseOutStructure *)(uintptr_t)pn;
-        local_ci.pNext = pn_head;
+    VkBaseOutStructure *clones[64];
+    int clone_cnt = 0;
+    if (last_dbg >= 0) {
+        const VkBaseInStructure *tail = (last_dbg + 1 < pn_cnt) ? pn_list[last_dbg + 1] : pn;
+        VkBaseOutStructure *head = NULL, *prev = NULL;
+        for (int i = 0; i < last_dbg; i++) {
+            const VkBaseInStructure *cur = pn_list[i];
+            if (cur->sType == 1000128004 || cur->sType == 1000011000) continue;
+            size_t sz = vk_inst_pnext_size(cur->sType);
+            if (!sz) continue;
+            VkBaseOutStructure *cp = (VkBaseOutStructure *)malloc(sz);
+            if (!cp) continue;
+            memcpy(cp, cur, sz);
+            cp->pNext = NULL;
+            clones[clone_cnt++] = cp;
+            if (!head) head = cp;
+            if (prev) prev->pNext = cp;
+            prev = cp;
+        }
+        if (prev) {
+            prev->pNext = (VkBaseOutStructure *)(uintptr_t)tail;
+            local_ci.pNext = head;
+        } else {
+            local_ci.pNext = tail;
+        }
     }
 
     /* shortcut: pass NULL for guest VkAllocationCallbacks because callback ptrs are guest x86_64 code; wrap via rt_invoke64 if a game requires custom allocators. */
     VkResult r = g_mvk_create_instance(&local_ci, NULL, out);
+    for (int i = 0; i < clone_cnt; i++) free(clones[i]);
     c->rax = (uint64_t)(uint32_t)r;
 }
 
@@ -207,7 +323,7 @@ static void sh_vkCreateDevice(CPU64 *c, void *ud) {
     VkDeviceCreateInfo local_ci = *ci;
     const char *exts[256];
     uint32_t ext_n = 0;
-    for (uint32_t i = 0; i < ci->enabledExtensionCount && ext_n < 250; i++) {
+    for (uint32_t i = 0; ci->ppEnabledExtensionNames && i < ci->enabledExtensionCount && ext_n < 250; i++) {
         const char *en = ci->ppEnabledExtensionNames[i];
         if (!en) continue;
         int ok = (supp_n == 0);
@@ -225,33 +341,76 @@ static void sh_vkCreateDevice(CPU64 *c, void *ud) {
         mask_phys_features(phys, &local_feat);
         local_ci.pEnabledFeatures = &local_feat;
     }
-    /* Also mask VkPhysicalDeviceFeatures2 and all extension feature structs in pNext chain */
-    VkBaseOutStructure *pnext = (VkBaseOutStructure *)(uintptr_t)local_ci.pNext;
-    while (pnext) {
-        if (pnext->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
-            VkPhysicalDeviceFeatures2 *f2 = (VkPhysicalDeviceFeatures2 *)pnext;
-            mask_phys_features(phys, &f2->features);
+    /* Clone VkPhysicalDeviceFeatures2 and recognized extension feature structs so const caller pNext is never mutated. */
+    VkBaseOutStructure *pn_clones[64];
+    int pn_clone_cnt = 0;
+    VkBaseOutStructure *pn_head = NULL, *pn_prev = NULL;
+    const VkBaseInStructure *src_pn = (const VkBaseInStructure *)ci->pNext;
+    int cloned_any = 0;
+    while (src_pn && pn_clone_cnt < 64) {
+        VkBaseOutStructure *cp = NULL;
+        if (src_pn->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+            cp = (VkBaseOutStructure *)malloc(sizeof(VkPhysicalDeviceFeatures2));
+            if (cp) {
+                memcpy(cp, src_pn, sizeof(VkPhysicalDeviceFeatures2));
+                cp->pNext = NULL;
+                mask_phys_features(phys, &((VkPhysicalDeviceFeatures2 *)cp)->features);
+                cloned_any = 1;
+            }
         } else if (g_mvk_get_phys_feat2) {
-            uint32_t supp_buf[64];
+            _Alignas(8) uint32_t supp_buf[64];
             memset(supp_buf, 0xFF, sizeof(supp_buf));
             VkBaseOutStructure *shdr = (VkBaseOutStructure *)supp_buf;
-            shdr->sType = pnext->sType;
+            shdr->sType = src_pn->sType;
             shdr->pNext = NULL;
             VkPhysicalDeviceFeatures2 qf2;
             memset(&qf2, 0, sizeof(qf2));
             qf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
             qf2.pNext = shdr;
             g_mvk_get_phys_feat2(phys, &qf2);
-            uint32_t *req_words = (uint32_t *)pnext;
+            size_t last_w = 0;
+            int is_bool_feat = 1;
             for (size_t k = 4; k < 64; k++) {
-                if (supp_buf[k] == 0) req_words[k] = 0;
+                if (supp_buf[k] != 0xFFFFFFFFU) {
+                    if (supp_buf[k] > 1U) { is_bool_feat = 0; break; }
+                    last_w = k;
+                }
+            }
+            if (is_bool_feat && last_w >= 4) {
+                size_t sz = (last_w + 1) * sizeof(uint32_t);
+                cp = (VkBaseOutStructure *)malloc(sz);
+                if (cp) {
+                    memcpy(cp, src_pn, sz);
+                    cp->pNext = NULL;
+                    uint32_t *dst_words = (uint32_t *)cp;
+                    for (size_t k = 4; k <= last_w; k++) {
+                        if (supp_buf[k] == 0) dst_words[k] = 0;
+                    }
+                    cloned_any = 1;
+                }
             }
         }
-        pnext = pnext->pNext;
+        if (cp) {
+            pn_clones[pn_clone_cnt++] = cp;
+            if (!pn_head) pn_head = cp;
+            if (pn_prev) pn_prev->pNext = cp;
+            pn_prev = cp;
+        } else if (!cloned_any) {
+            /* Nothing cloned yet; keep original node unmodified unless a later node needs cloning. */
+            if (!pn_head) pn_head = (VkBaseOutStructure *)(uintptr_t)src_pn;
+            src_pn = src_pn->pNext;
+            break;
+        }
+        src_pn = src_pn->pNext;
+    }
+    if (cloned_any) {
+        if (pn_prev) pn_prev->pNext = (VkBaseOutStructure *)(uintptr_t)src_pn;
+        local_ci.pNext = pn_head;
     }
 
     /* shortcut: ignore guest VkAllocationCallbacks ptr (see sh_vkCreateInstance). */
     VkResult r = g_mvk_create_device(phys, &local_ci, NULL, out);
+    for (int i = 0; i < pn_clone_cnt; i++) free(pn_clones[i]);
     c->rax = (uint64_t)(uint32_t)r;
 }
 
@@ -278,6 +437,7 @@ static void sh_vkCreateWin32SurfaceKHR(CPU64 *c, void *ud) {
     SDL_MetalView view = SDL_Metal_CreateView(win);
     void *layer = view ? SDL_Metal_GetLayer(view) : NULL;
     if (!layer) {
+        if (view) SDL_Metal_DestroyView(view);
         c->rax = (uint64_t)(uint32_t)VK_ERROR_SURFACE_LOST_KHR;
         return;
     }
@@ -288,7 +448,22 @@ static void sh_vkCreateWin32SurfaceKHR(CPU64 *c, void *ud) {
     mci.sType  = (VkStructureType)1000217000; /* VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT */
     mci.pLayer = layer;
     VkResult r = g_mvk_create_metal_surface(inst, &mci, NULL, out);
+    if (r == VK_SUCCESS && *out) {
+        surf_view_put(*out, view);
+    } else {
+        SDL_Metal_DestroyView(view);
+    }
     c->rax = (uint64_t)(uint32_t)r;
+}
+
+static void sh_vkDestroySurfaceKHR(CPU64 *c, void *ud) {
+    PFN_vkDestroySurfaceKHR fn = (PFN_vkDestroySurfaceKHR)ud;
+    if (!fn) fn = g_mvk_destroy_surface;
+    VkInstance inst = (VkInstance)(uintptr_t)vk_arg(c, 0);
+    VkSurfaceKHR surf = (VkSurfaceKHR)(uintptr_t)vk_arg(c, 1);
+    SDL_MetalView view = surf_view_take(surf);
+    if (fn) fn(inst, surf, NULL);
+    if (view) SDL_Metal_DestroyView(view);
 }
 
 static void sh_vkGetPhysicalDeviceWin32PresentationSupportKHR(CPU64 *c, void *ud) {
@@ -400,7 +575,9 @@ static int spv_dealias_samplers(const uint32_t *w, size_t nw, uint32_t spec1_val
     uint32_t *const_val = (uint32_t *)calloc(bound, sizeof(uint32_t));
     uint8_t  *is_const  = (uint8_t  *)calloc(bound, 1);
     uint32_t *ineq_lhs  = (uint32_t *)calloc(bound, sizeof(uint32_t));
+    uint32_t *bfe_base  = (uint32_t *)calloc(bound, sizeof(uint32_t));
     uint32_t *bfe_off   = (uint32_t *)calloc(bound, sizeof(uint32_t));
+    uint8_t  *is_spec1  = (uint8_t  *)calloc(bound, 1);
     uint32_t *blk_start = (uint32_t *)calloc(bound, sizeof(uint32_t));
     uint32_t *blk_end   = (uint32_t *)calloc(bound, sizeof(uint32_t));
     uint8_t  *is_dead_v = (uint8_t  *)calloc(bound, 1);
@@ -414,8 +591,8 @@ static int spv_dealias_samplers(const uint32_t *w, size_t nw, uint32_t spec1_val
     int       ret = 0;
 
     if (!inst_off || !set_arr || !bind_arr || !has_bind || !ptr_ty || !simg_ty ||
-        !img_depth || !var_ty || !const_val || !is_const || !ineq_lhs || !bfe_off ||
-        !blk_start || !blk_end || !is_dead_v || !is_dead_b || !del_inst || !rw_branch)
+        !img_depth || !var_ty || !const_val || !is_const || !ineq_lhs || !bfe_base || !bfe_off ||
+        !is_spec1 || !blk_start || !blk_end || !is_dead_v || !is_dead_b || !del_inst || !rw_branch)
         goto cleanup;
 
     /* Pass 1: index instructions, types, decorations, constants, blocks */
@@ -435,12 +612,14 @@ static int spv_dealias_samplers(const uint32_t *w, size_t nw, uint32_t spec1_val
         } else if (op == 71 && wc >= 4 && w[i + 1] < bound) { /* OpDecorate */
             if (w[i + 2] == 34) set_arr[w[i + 1]] = w[i + 3];
             else if (w[i + 2] == 33) { bind_arr[w[i + 1]] = w[i + 3]; has_bind[w[i + 1]] = 1; }
+            else if (w[i + 2] == 1 && w[i + 3] == 1) is_spec1[w[i + 1]] = 1; /* SpecId == 1 */
         } else if (op == 59 && wc >= 4 && w[i + 3] == 0 && w[i + 1] < bound && w[i + 2] < bound) { /* OpVariable UC */
             var_ty[w[i + 2]] = w[i + 1];
             if (uc_cnt < 64) uc_vars[uc_cnt++] = w[i + 2];
         } else if (op == 171 && wc >= 5 && w[i + 2] < bound) { /* OpINotEqual */
             ineq_lhs[w[i + 2]] = w[i + 3];
         } else if (op == 203 && wc >= 6 && w[i + 2] < bound) { /* OpBitFieldUExtract */
+            bfe_base[w[i + 2]] = w[i + 3];
             bfe_off[w[i + 2]] = w[i + 4];
         } else if (op == 248 && wc >= 2 && w[i + 1] < bound) { /* OpLabel */
             if (cur_lbl) blk_end[cur_lbl] = (uint32_t)idx;
@@ -492,26 +671,32 @@ static int spv_dealias_samplers(const uint32_t *w, size_t nw, uint32_t spec1_val
             }
             for (uint32_t k = blk_start[f_lbl]; k < blk_end[f_lbl]; k++) {
                 size_t ko = inst_off[k];
-                if ((w[ko] & 0xFFFFU) == 61) {
+                if ((w[ko] & 0xFFFFU) == 61 && (w[ko] >> 16) >= 4) {
                     if (w[ko + 3] == pairs[p].reg_var) f_reg = 1;
                     if (w[ko + 3] == pairs[p].shd_var) f_shd = 1;
                 }
             }
             if ((t_shd && f_reg) || (t_reg && f_shd)) {
                 uint32_t lhs = (cond < bound) ? ineq_lhs[cond] : 0;
+                uint32_t base_id = (lhs < bound) ? bfe_base[lhs] : 0;
                 uint32_t off_id = (lhs < bound) ? bfe_off[lhs] : 0;
-                if (off_id < bound && is_const[off_id] && const_val[off_id] < 32) {
+                if (base_id < bound && is_spec1[base_id] &&
+                    off_id < bound && is_const[off_id] && const_val[off_id] < 32) {
                     pairs[p].bit_idx = (int)const_val[off_id];
                 }
             }
         }
     }
 
+    int any_dead = 0;
     for (int p = 0; p < pair_cnt; p++) {
-        int use_shadow = (pairs[p].bit_idx >= 0) ? (int)((spec1_val >> pairs[p].bit_idx) & 1U) : 0;
+        if (pairs[p].bit_idx < 0) continue;
+        int use_shadow = (int)((spec1_val >> pairs[p].bit_idx) & 1U);
         pairs[p].dead_var = use_shadow ? pairs[p].reg_var : pairs[p].shd_var;
         is_dead_v[pairs[p].dead_var] = 1;
+        any_dead = 1;
     }
+    if (!any_dead) goto cleanup;
 
     /* Pass 3: mark dead branch blocks and dead variable declarations */
     for (size_t idx = 0; idx < ninst; idx++) {
@@ -529,11 +714,11 @@ static int spv_dealias_samplers(const uint32_t *w, size_t nw, uint32_t spec1_val
             int t_dead = 0, f_dead = 0;
             for (uint32_t k = blk_start[t_lbl]; k < blk_end[t_lbl]; k++) {
                 size_t ko = inst_off[k];
-                if ((w[ko] & 0xFFFFU) == 61 && w[ko + 3] < bound && is_dead_v[w[ko + 3]]) t_dead = 1;
+                if ((w[ko] & 0xFFFFU) == 61 && (w[ko] >> 16) >= 4 && w[ko + 3] < bound && is_dead_v[w[ko + 3]]) t_dead = 1;
             }
             for (uint32_t k = blk_start[f_lbl]; k < blk_end[f_lbl]; k++) {
                 size_t ko = inst_off[k];
-                if ((w[ko] & 0xFFFFU) == 61 && w[ko + 3] < bound && is_dead_v[w[ko + 3]]) f_dead = 1;
+                if ((w[ko] & 0xFFFFU) == 61 && (w[ko] >> 16) >= 4 && w[ko + 3] < bound && is_dead_v[w[ko + 3]]) f_dead = 1;
             }
             if (t_dead && !f_dead) {
                 if (idx > 0 && (w[inst_off[idx - 1]] & 0xFFFFU) == 247) del_inst[idx - 1] = 1;
@@ -600,8 +785,8 @@ static int spv_dealias_samplers(const uint32_t *w, size_t nw, uint32_t spec1_val
 cleanup:
     free(inst_off); free(set_arr); free(bind_arr); free(has_bind);
     free(ptr_ty); free(simg_ty); free(img_depth); free(var_ty);
-    free(const_val); free(is_const); free(ineq_lhs); free(bfe_off);
-    free(blk_start); free(blk_end); free(is_dead_v); free(is_dead_b);
+    free(const_val); free(is_const); free(ineq_lhs); free(bfe_base); free(bfe_off);
+    free(is_spec1); free(blk_start); free(blk_end); free(is_dead_v); free(is_dead_b);
     free(del_inst); free(rw_branch);
     return ret;
 }
@@ -711,6 +896,8 @@ static void sh_vkCreateGraphicsPipelines(CPU64 *c, void *ud) {
     size_t spv_cnt = 0, spv_cap = 0;
     VkShaderModuleCreateInfo **tmp_smcis = NULL;
     size_t smci_cnt = 0, smci_cap = 0;
+    void **tmp_pnext = NULL;
+    size_t pnext_cnt = 0, pnext_cap = 0;
 
     for (uint32_t p = 0; p < count; p++) {
         for (uint32_t s = 0; s < cis[p].stageCount; s++) {
@@ -749,32 +936,38 @@ static void sh_vkCreateGraphicsPipelines(CPU64 *c, void *ud) {
             if (!mod_cis) {
                 mod_cis = (VkGraphicsPipelineCreateInfo *)malloc(count * sizeof(*mod_cis));
                 stage_copies = (VkPipelineShaderStageCreateInfo **)calloc(count, sizeof(*stage_copies));
+                if (!mod_cis || !stage_copies) { free(patched); continue; }
                 memcpy(mod_cis, cis, count * sizeof(*mod_cis));
             }
             if (!stage_copies[p]) {
                 stage_copies[p] = (VkPipelineShaderStageCreateInfo *)malloc(cis[p].stageCount * sizeof(*stage_copies[p]));
+                if (!stage_copies[p]) { free(patched); continue; }
                 memcpy(stage_copies[p], cis[p].pStages, cis[p].stageCount * sizeof(*stage_copies[p]));
                 mod_cis[p].pStages = stage_copies[p];
             }
 
             if (inline_smci) {
                 if (spv_cnt == spv_cap) {
-                    spv_cap = spv_cap ? spv_cap * 2 : 16;
-                    tmp_spvs = (uint32_t **)realloc(tmp_spvs, spv_cap * sizeof(*tmp_spvs));
+                    size_t nc = spv_cap ? spv_cap * 2 : 16;
+                    uint32_t **na = (uint32_t **)realloc(tmp_spvs, nc * sizeof(*na));
+                    if (!na) { free(patched); continue; }
+                    tmp_spvs = na; spv_cap = nc;
                 }
                 tmp_spvs[spv_cnt++] = patched;
-                /* If inline_smci is head of pNext (always true for DXVK maintenance5), replace directly; else create temp module. */
+                /* Preserve sibling pNext structs whether inline_smci is head or later in the chain. */
                 if (st->pNext == (const void *)inline_smci) {
                     VkShaderModuleCreateInfo *sm_copy = (VkShaderModuleCreateInfo *)malloc(sizeof(*sm_copy));
                     if (sm_copy) {
+                        if (smci_cnt == smci_cap) {
+                            size_t nc = smci_cap ? smci_cap * 2 : 16;
+                            VkShaderModuleCreateInfo **na = (VkShaderModuleCreateInfo **)realloc(tmp_smcis, nc * sizeof(*na));
+                            if (!na) { free(sm_copy); continue; }
+                            tmp_smcis = na; smci_cap = nc;
+                        }
                         *sm_copy = *inline_smci;
                         sm_copy->pCode = patched;
                         sm_copy->codeSize = patched_nw * sizeof(uint32_t);
                         stage_copies[p][s].pNext = sm_copy;
-                        if (smci_cnt == smci_cap) {
-                            smci_cap = smci_cap ? smci_cap * 2 : 16;
-                            tmp_smcis = (VkShaderModuleCreateInfo **)realloc(tmp_smcis, smci_cap * sizeof(*tmp_smcis));
-                        }
                         tmp_smcis[smci_cnt++] = sm_copy;
                     }
                 } else if (g_mvk_create_shader_module) {
@@ -784,13 +977,46 @@ static void sh_vkCreateGraphicsPipelines(CPU64 *c, void *ud) {
                     smci.codeSize = patched_nw * sizeof(uint32_t);
                     VkShaderModule tm = VK_NULL_HANDLE;
                     if (g_mvk_create_shader_module(dev, &smci, NULL, &tm) == VK_SUCCESS && tm) {
-                        stage_copies[p][s].module = tm;
-                        stage_copies[p][s].pNext = NULL;
                         if (tmp_cnt == tmp_cap) {
-                            tmp_cap = tmp_cap ? tmp_cap * 2 : 16;
-                            tmp_mods = (VkShaderModule *)realloc(tmp_mods, tmp_cap * sizeof(*tmp_mods));
+                            size_t nc = tmp_cap ? tmp_cap * 2 : 16;
+                            VkShaderModule *na = (VkShaderModule *)realloc(tmp_mods, nc * sizeof(*na));
+                            if (!na) {
+                                if (g_mvk_destroy_shader_module) g_mvk_destroy_shader_module(dev, tm, NULL);
+                                continue;
+                            }
+                            tmp_mods = na; tmp_cap = nc;
                         }
                         tmp_mods[tmp_cnt++] = tm;
+                        stage_copies[p][s].module = tm;
+                        VkBaseOutStructure *phead = NULL, *pprev = NULL;
+                        const VkBaseInStructure *cur = (const VkBaseInStructure *)st->pNext;
+                        while (cur && cur != (const VkBaseInStructure *)inline_smci) {
+                            size_t ssz = vk_stage_pnext_size(cur->sType);
+                            if (ssz) {
+                                VkBaseOutStructure *cp = (VkBaseOutStructure *)malloc(ssz);
+                                if (cp) {
+                                    if (pnext_cnt == pnext_cap) {
+                                        size_t nc = pnext_cap ? pnext_cap * 2 : 16;
+                                        void **na = (void **)realloc(tmp_pnext, nc * sizeof(*na));
+                                        if (!na) { free(cp); break; }
+                                        tmp_pnext = na; pnext_cap = nc;
+                                    }
+                                    memcpy(cp, cur, ssz);
+                                    cp->pNext = NULL;
+                                    tmp_pnext[pnext_cnt++] = cp;
+                                    if (!phead) phead = cp;
+                                    if (pprev) pprev->pNext = cp;
+                                    pprev = cp;
+                                }
+                            }
+                            cur = cur->pNext;
+                        }
+                        if (pprev) {
+                            pprev->pNext = (VkBaseOutStructure *)(uintptr_t)inline_smci->pNext;
+                            stage_copies[p][s].pNext = phead;
+                        } else {
+                            stage_copies[p][s].pNext = inline_smci->pNext;
+                        }
                     }
                 }
             } else if (g_mvk_create_shader_module) {
@@ -801,11 +1027,17 @@ static void sh_vkCreateGraphicsPipelines(CPU64 *c, void *ud) {
                 smci.pCode = patched;
                 VkShaderModule tm = VK_NULL_HANDLE;
                 if (g_mvk_create_shader_module(dev, &smci, NULL, &tm) == VK_SUCCESS && tm) {
-                    stage_copies[p][s].module = tm;
                     if (tmp_cnt == tmp_cap) {
-                        tmp_cap = tmp_cap ? tmp_cap * 2 : 16;
-                        tmp_mods = (VkShaderModule *)realloc(tmp_mods, tmp_cap * sizeof(*tmp_mods));
+                        size_t nc = tmp_cap ? tmp_cap * 2 : 16;
+                        VkShaderModule *na = (VkShaderModule *)realloc(tmp_mods, nc * sizeof(*na));
+                        if (!na) {
+                            if (g_mvk_destroy_shader_module) g_mvk_destroy_shader_module(dev, tm, NULL);
+                            free(patched);
+                            continue;
+                        }
+                        tmp_mods = na; tmp_cap = nc;
                     }
+                    stage_copies[p][s].module = tm;
                     tmp_mods[tmp_cnt++] = tm;
                 }
                 free(patched);
@@ -815,7 +1047,6 @@ static void sh_vkCreateGraphicsPipelines(CPU64 *c, void *ud) {
         }
     }
 
-    /* Fixup pointers in case tmp_smcis was reallocated (only needed if >16 inline shaders in one batch). */
     VkResult r = fn(dev, cache, count, mod_cis ? mod_cis : cis, NULL, out);
 
     if (g_mvk_destroy_shader_module) {
@@ -825,6 +1056,8 @@ static void sh_vkCreateGraphicsPipelines(CPU64 *c, void *ud) {
     free(tmp_spvs);
     for (size_t i = 0; i < smci_cnt; i++) free(tmp_smcis[i]);
     free(tmp_smcis);
+    for (size_t i = 0; i < pnext_cnt; i++) free(tmp_pnext[i]);
+    free(tmp_pnext);
     free(tmp_mods);
     if (stage_copies) {
         for (uint32_t p = 0; p < count; p++) free(stage_copies[p]);
@@ -874,6 +1107,10 @@ static uint64_t wrap_vk_proc(const char *name, PFN_vkVoidFunction pfn) {
     if (strcmp(name, "vkCreateGraphicsPipelines") == 0 && pfn) {
         g_mvk_create_graphics_pipelines = (PFN_vkCreateGraphicsPipelines)pfn;
         return rt_alloc_dynamic_thunk("vkCreateGraphicsPipelines", sh_vkCreateGraphicsPipelines, (void *)pfn);
+    }
+    if (strcmp(name, "vkDestroySurfaceKHR") == 0 && pfn) {
+        g_mvk_destroy_surface = (PFN_vkDestroySurfaceKHR)pfn;
+        return rt_alloc_dynamic_thunk("vkDestroySurfaceKHR", sh_vkDestroySurfaceKHR, (void *)pfn);
     }
     if (!pfn) return 0;
 
@@ -938,6 +1175,10 @@ void rt_register_vulkan64(void) {
         if ((sym = dlsym(g_mvk_handle, "vkCreateGraphicsPipelines"))) {
             g_mvk_create_graphics_pipelines = (PFN_vkCreateGraphicsPipelines)sym;
             rt_register_shim("vkCreateGraphicsPipelines", sh_vkCreateGraphicsPipelines, sym);
+        }
+        if ((sym = dlsym(g_mvk_handle, "vkDestroySurfaceKHR"))) {
+            g_mvk_destroy_surface = (PFN_vkDestroySurfaceKHR)sym;
+            rt_register_shim("vkDestroySurfaceKHR", sh_vkDestroySurfaceKHR, sym);
         }
     }
     /* Register custom wrappers after the MoltenVK loop so direct imports never bypass them. */

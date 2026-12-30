@@ -277,6 +277,25 @@ static void w_FcPatternAdd(CPU64 *c, void *ud) {
     c->rax = (uint64_t)fn((void *)(uintptr_t)c->rcx, (const char *)(uintptr_t)c->rdx, v, (int)c->r9);
 }
 
+static void w_FT_Get_Kerning(CPU64 *c, void *ud) {
+    (void)ud;
+    ensure_dls();
+    typedef int (*Fn)(uint64_t, uint32_t, uint32_t, uint32_t, int64_t *);
+    Fn fn = g_dl_ft ? (Fn)dlsym(g_dl_ft, "FT_Get_Kerning") : NULL;
+    if (!fn) { c->rax = 0; return; }
+    uint64_t out_va = win64_arg_i(c, 4);
+    int64_t host_vec[2] = { 0, 0 };
+    int err = fn(win64_arg_i(c, 0), (uint32_t)win64_arg_i(c, 1),
+                 (uint32_t)win64_arg_i(c, 2), (uint32_t)win64_arg_i(c, 3),
+                 out_va ? host_vec : NULL);
+    /* Win64 FT_Vector is {int32_t x, y} (8B); ARM64 LP64 FT_Vector is {long x, y} (16B). */
+    if (out_va) {
+        W32(out_va + 0, (uint32_t)(int32_t)host_vec[0]);
+        W32(out_va + 4, (uint32_t)(int32_t)host_vec[1]);
+    }
+    c->rax = (uint64_t)(int64_t)err;
+}
+
 static void w_noop_zero(CPU64 *c, void *ud) { (void)ud; c->rax = 0; }
 
 static CpSpec g_cp_specs[] = {
@@ -327,9 +346,8 @@ static CpSpec g_cp_specs[] = {
     { LIB_CAIRO, "cairo_surface_destroy", "v_p", NULL },
     { LIB_CAIRO, "cairo_transform", "v_pp", NULL },
     { LIB_CAIRO, "cairo_translate", "v_pdd", NULL },
-    /* FreeType (4) */
+    /* FreeType (3 generic + FT_Get_Kerning wrapper) */
     { LIB_FT, "FT_Get_Char_Index", "p_pp", NULL },
-    { LIB_FT, "FT_Get_Kerning", "p_ppppp", NULL },
     { LIB_FT, "FT_Load_Glyph", "p_ppp", NULL },
     { LIB_FT, "FT_New_Memory_Face", "p_ppppp", NULL },
     /* GLib / GObject (3) */
@@ -437,6 +455,7 @@ void rt_register_cairo_pango_64(void) {
     rt_register_shim("FcConfigAppFontAddDir", w_FcConfigAppFontAdd, (void *)"FcConfigAppFontAddDir");
     rt_register_shim("FcConfigAppFontAddFile", w_FcConfigAppFontAdd, (void *)"FcConfigAppFontAddFile");
     rt_register_shim("FcPatternAdd", w_FcPatternAdd, NULL);
+    rt_register_shim("FT_Get_Kerning", w_FT_Get_Kerning, NULL);
     rt_register_shim("pango_attribute_init", w_pango_attribute_init, NULL);
     /* Valve-custom hooks absent from upstream Pango/Fontconfig */
     rt_register_shim("pango_ft2_new_face_substitute", w_noop_zero, NULL);

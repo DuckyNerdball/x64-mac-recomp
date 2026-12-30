@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---- 32-bit Win32 Window, Menu, Dialog, and GDI32 subsystem ---- */
@@ -928,28 +929,31 @@ static void u32_GetMenuItemCount(CPU64 *c, void *ud) {
     Win32Menu *m = menu_from_hmenu(x86_arg(c, 0)); stdcall_clean(c, 1);
     c->rax = m ? (uint32_t)m->count : 0xFFFFFFFFU;
 }
-static void u32_CheckEnableMenuItem(CPU64 *c, void *ud) {
-    (void)ud;
+static void u32_set_menu_item_flag(CPU64 *c, uint32_t mask) {
     uint32_t hm = x86_arg(c, 0), id = x86_arg(c, 1), fl = x86_arg(c, 2); stdcall_clean(c, 3);
     Win32Menu *m = menu_from_hmenu(hm);
     if (!m) { c->rax = 0xFFFFFFFFU; return; }
     for (int i = 0; i < m->count; i++) {
-        if (m->items[i].id == id || ((fl & 0x400U /* MF_BYPOSITION */) && (uint32_t)i == id)) {
+        int match = (fl & 0x400U /* MF_BYPOSITION */) ? ((uint32_t)i == id) : (m->items[i].id == id);
+        if (match) {
             uint32_t prev = m->items[i].flags;
-            m->items[i].flags = (prev & ~0x0BU) | (fl & 0x0BU);
-            c->rax = prev & 0x0BU;
+            m->items[i].flags = (prev & ~mask) | (fl & mask);
+            c->rax = prev & mask;
             return;
         }
     }
     c->rax = 0xFFFFFFFFU;
 }
+static void u32_CheckMenuItem(CPU64 *c, void *ud)  { (void)ud; u32_set_menu_item_flag(c, 0x08U /* MF_CHECKED */); }
+static void u32_EnableMenuItem(CPU64 *c, void *ud) { (void)ud; u32_set_menu_item_flag(c, 0x03U /* MF_GRAYED | MF_DISABLED */); }
 static void u32_GetMenuState(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t hm = x86_arg(c, 0), id = x86_arg(c, 1), fl = x86_arg(c, 2); stdcall_clean(c, 3);
     Win32Menu *m = menu_from_hmenu(hm);
     if (!m) { c->rax = 0xFFFFFFFFU; return; }
     for (int i = 0; i < m->count; i++) {
-        if (m->items[i].id == id || ((fl & 0x400U) && (uint32_t)i == id)) {
+        int match = (fl & 0x400U /* MF_BYPOSITION */) ? ((uint32_t)i == id) : (m->items[i].id == id);
+        if (match) {
             c->rax = m->items[i].flags;
             return;
         }
@@ -983,8 +987,12 @@ static void u32_DialogBoxCommon(CPU64 *c, int modal) {
         if (tw) ui32_call_wndproc(c, tw, m.msg, m.wp, m.lp);
     }
     int32_t res = w->dlg_result;
+    if (w->sdl_tex) SDL_DestroyTexture(w->sdl_tex);
+    if (w->sdl_ren) SDL_DestroyRenderer(w->sdl_ren);
+    if (w->sdl_win) SDL_DestroyWindow(w->sdl_win);
     free(w->fb);
     memset(w, 0, sizeof(*w));
+    if (g_active_hwnd == hdlg) g_active_hwnd = wnd_from_hwnd(parent) ? parent : 0;
     c->rax = (uint32_t)res;
 }
 static void u32_DialogBoxParam(CPU64 *c, void *ud)    { (void)ud; u32_DialogBoxCommon(c, 1); }
@@ -1210,10 +1218,24 @@ static void g32_GetStockObject(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t idx = x86_arg(c, 0); stdcall_clean(c, 1);
     if (idx < 24 && g_stock_objs[idx]) { c->rax = g_stock_objs[idx]; return; }
-    uint32_t cr = (idx == 0) ? 0x00FFFFFFU : (idx == 4 ? 0x00000000U : 0x00808080U);
-    uint32_t hobj = gdi_alloc_handle(GDI32_BRUSH);
+    Gdi32Kind kind = GDI32_BRUSH;
+    uint32_t cr = 0x00808080U;
+    int fh = 0;
+    switch (idx) {
+        case 0: case 18: kind = GDI32_BRUSH; cr = 0x00FFFFFFU; break; /* WHITE_BRUSH / DC_BRUSH */
+        case 1: kind = GDI32_BRUSH; cr = 0x00C0C0C0U; break;          /* LTGRAY_BRUSH */
+        case 2: kind = GDI32_BRUSH; cr = 0x00808080U; break;          /* GRAY_BRUSH */
+        case 3: kind = GDI32_BRUSH; cr = 0x00404040U; break;          /* DKGRAY_BRUSH */
+        case 4: case 5: kind = GDI32_BRUSH; cr = 0x00000000U; break;  /* BLACK_BRUSH / NULL_BRUSH */
+        case 6: kind = GDI32_PEN; cr = 0x00FFFFFFU; break;            /* WHITE_PEN */
+        case 7: case 8: case 19: kind = GDI32_PEN; cr = 0x00000000U; break; /* BLACK_PEN / NULL_PEN / DC_PEN */
+        case 10: case 11: case 12: case 13: case 14: case 16: case 17:
+            kind = GDI32_FONT; cr = 0; fh = 16; break;
+        default: break;
+    }
+    uint32_t hobj = gdi_alloc_handle(kind);
     Gdi32Obj *o = gdi_from_handle(hobj);
-    if (o) o->color = cr;
+    if (o) { o->color = cr; o->h = fh; }
     if (idx < 24) g_stock_objs[idx] = hobj;
     c->rax = hobj;
 }
@@ -1232,7 +1254,11 @@ static void g32_SelectObject(CPU64 *c, void *ud) {
 }
 static void g32_DeleteObject(CPU64 *c, void *ud) {
     (void)ud;
-    Gdi32Obj *o = gdi_from_handle(x86_arg(c, 0)); stdcall_clean(c, 1);
+    uint32_t hobj = x86_arg(c, 0); stdcall_clean(c, 1);
+    for (int i = 0; i < 24; i++) {
+        if (g_stock_objs[i] && g_stock_objs[i] == hobj) { c->rax = 1; return; }
+    }
+    Gdi32Obj *o = gdi_from_handle(hobj);
     if (o) {
         free(o->pixels);
         if (o->guest_bits) dib_free_bits(o->guest_bits, o->guest_bytes);
@@ -1351,6 +1377,24 @@ static void g32_StretchDIBits(CPU64 *c, void *ud) {
     }
     c->rax = (uint32_t)sh;
 }
+static void w16_to_u8_n(uint32_t sp, int len, char *buf, size_t cap) {
+    if (!buf || cap == 0) return;
+    int k = 0;
+    for (int i = 0; (len < 0 || i < len) && k < (int)cap - 4; i++) {
+        uint16_t ch = R16(sp + (uint32_t)i * 2U);
+        if (ch == 0) break;
+        if (ch < 0x80U) buf[k++] = (char)ch;
+        else if (ch < 0x800U) {
+            buf[k++] = (char)(0xC0U | (ch >> 6));
+            buf[k++] = (char)(0x80U | (ch & 0x3FU));
+        } else {
+            buf[k++] = (char)(0xE0U | (ch >> 12));
+            buf[k++] = (char)(0x80U | ((ch >> 6) & 0x3FU));
+            buf[k++] = (char)(0x80U | (ch & 0x3FU));
+        }
+    }
+    buf[k] = '\0';
+}
 static void g32_TextOutCommon(CPU64 *c, int wide) {
     uint32_t hdc = x86_arg(c, 0);
     int x = (int)(int32_t)x86_arg(c, 1), y = (int)(int32_t)x86_arg(c, 2);
@@ -1362,8 +1406,7 @@ static void g32_TextOutCommon(CPU64 *c, int wide) {
     if (pix && sp && len != 0) {
         char buf[512];
         if (wide) {
-            x86_w16_to_u8(sp, buf, sizeof(buf));
-            if (len > 0 && (size_t)len < sizeof(buf)) buf[len] = '\0';
+            w16_to_u8_n(sp, len, buf, sizeof(buf));
         } else {
             const char *s = x86_cstr(sp);
             size_t n = (len > 0) ? (size_t)len : (s ? strlen(s) : 0);
@@ -1569,16 +1612,17 @@ static void u32_MsgWaitForMultipleObjects(CPU64 *c, void *ud) {
         c->rax = (cnt > 0 && handles) ? w32_wait_multi_impl(cnt, handles, wait_all, 0U) : 0x102U;
         return;
     }
-    struct timeval tv0, tv1;
-    gettimeofday(&tv0, NULL);
+    struct timespec ts0, ts1;
+    clock_gettime(CLOCK_MONOTONIC, &ts0);
     for (;;) {
         uint32_t slice = 5U;
         if (ms != 0xFFFFFFFFU) {
-            gettimeofday(&tv1, NULL);
-            uint64_t elapsed = (uint64_t)(tv1.tv_sec - tv0.tv_sec) * 1000ULL +
-                               (uint64_t)(tv1.tv_usec - tv0.tv_usec) / 1000ULL;
-            if (elapsed >= ms) { c->rax = 0x102U /* WAIT_TIMEOUT */; return; }
-            uint32_t rem = (uint32_t)(ms - elapsed);
+            clock_gettime(CLOCK_MONOTONIC, &ts1);
+            int64_t elapsed = (int64_t)(ts1.tv_sec - ts0.tv_sec) * 1000LL +
+                              (int64_t)(ts1.tv_nsec - ts0.tv_nsec) / 1000000LL;
+            if (elapsed < 0) elapsed = 0;
+            if (elapsed >= (int64_t)ms) { c->rax = 0x102U /* WAIT_TIMEOUT */; return; }
+            uint32_t rem = (uint32_t)((int64_t)ms - elapsed);
             if (rem < slice) slice = rem;
         }
         if (cnt > 0 && handles) {
@@ -1673,12 +1717,16 @@ static void g32_GetDIBits(CPU64 *c, void *ud) {
     if (!o || o->kind != GDI32_BITMAP || !px || o->w <= 0 || o->h <= 0) { c->rax = 0; return; }
     int32_t bh = bmi ? (int32_t)R32(bmi + 8) : o->h;
     int top_down = (bh < 0);
+    uint16_t bpp = bmi ? R16(bmi + 14) : 32U;
+    if (bpp == 0U || (!bits && bpp != 8U && bpp != 16U && bpp != 24U && bpp != 32U)) bpp = 32U;
+    if (bpp != 8U && bpp != 16U && bpp != 24U && bpp != 32U) { c->rax = 0; return; }
+    uint32_t stride = (((uint32_t)o->w * (uint32_t)bpp + 31U) / 32U) * 4U;
     if (bmi) {
         W32(bmi + 4, (uint32_t)o->w);
-        W32(bmi + 8, (uint32_t)o->h);
+        W32(bmi + 8, (uint32_t)(top_down ? -o->h : o->h));
         W16(bmi + 12, 1U);
-        W16(bmi + 14, 32U);
-        W32(bmi + 20, (uint32_t)o->w * (uint32_t)o->h * 4U);
+        W16(bmi + 14, bpp);
+        W32(bmi + 20, stride * (uint32_t)o->h);
     }
     if (!bits) { c->rax = 1; return; }
     uint32_t copied = 0;
@@ -1686,8 +1734,29 @@ static void g32_GetDIBits(CPU64 *c, void *ud) {
         int y = (int)(start + row);
         if (y >= o->h) break;
         int sy = top_down ? y : (o->h - 1 - y);
-        memcpy((uint8_t *)RT_PTR(bits) + (size_t)row * (size_t)o->w * 4U,
-               px + (size_t)sy * (size_t)o->w, (size_t)o->w * 4U);
+        const uint32_t *src = px + (size_t)sy * (size_t)o->w;
+        uint8_t *dst = (uint8_t *)RT_PTR(bits) + (size_t)row * (size_t)stride;
+        if (bpp == 32U) {
+            memcpy(dst, src, (size_t)o->w * 4U);
+        } else if (bpp == 24U) {
+            for (int x = 0; x < o->w; x++) {
+                uint32_t p = src[x];
+                dst[x * 3 + 0] = (uint8_t)(p & 0xFFU);
+                dst[x * 3 + 1] = (uint8_t)((p >> 8) & 0xFFU);
+                dst[x * 3 + 2] = (uint8_t)((p >> 16) & 0xFFU);
+            }
+        } else if (bpp == 16U) {
+            uint16_t *d16 = (uint16_t *)dst;
+            for (int x = 0; x < o->w; x++) {
+                uint32_t p = src[x];
+                d16[x] = (uint16_t)((((p >> 19) & 0x1FU) << 10) | (((p >> 11) & 0x1FU) << 5) | ((p >> 3) & 0x1FU));
+            }
+        } else {
+            for (int x = 0; x < o->w; x++) {
+                uint32_t p = src[x];
+                dst[x] = (uint8_t)((((p >> 16) & 0xFFU) * 77U + ((p >> 8) & 0xFFU) * 150U + (p & 0xFFU) * 29U) >> 8);
+            }
+        }
         copied++;
     }
     c->rax = copied;
@@ -1864,21 +1933,7 @@ static void g32_ExtTextOutCommon(CPU64 *c, int wide) {
         if (sp && len > 0) {
             char buf[512];
             if (wide) {
-                int k = 0;
-                for (int i = 0; i < len && k < (int)sizeof(buf) - 4; i++) {
-                    uint16_t ch = R16(sp + (uint32_t)i * 2U);
-                    if (ch == 0) break;
-                    if (ch < 0x80U) buf[k++] = (char)ch;
-                    else if (ch < 0x800U) {
-                        buf[k++] = (char)(0xC0U | (ch >> 6));
-                        buf[k++] = (char)(0x80U | (ch & 0x3FU));
-                    } else {
-                        buf[k++] = (char)(0xE0U | (ch >> 12));
-                        buf[k++] = (char)(0x80U | ((ch >> 6) & 0x3FU));
-                        buf[k++] = (char)(0x80U | (ch & 0x3FU));
-                    }
-                }
-                buf[k] = '\0';
+                w16_to_u8_n(sp, len, buf, sizeof(buf));
             } else {
                 const char *s = x86_cstr(sp);
                 size_t n = (size_t)len;
@@ -1933,7 +1988,7 @@ static const Shim32Entry k_win32_ui32_shims[] = {
     {"ModifyMenuA", u32_InsertModifyMenu}, {"ModifyMenuW", u32_InsertModifyMenu},
     {"SetMenu", u32_SetMenu}, {"GetMenu", u32_GetMenu}, {"GetSubMenu", u32_GetSubMenu},
     {"GetMenuItemCount", u32_GetMenuItemCount},
-    {"CheckMenuItem", u32_CheckEnableMenuItem}, {"EnableMenuItem", u32_CheckEnableMenuItem},
+    {"CheckMenuItem", u32_CheckMenuItem}, {"EnableMenuItem", u32_EnableMenuItem},
     {"GetMenuState", u32_GetMenuState},
     {"DrawMenuBar", u32_DrawMenuBar}, {"TrackPopupMenu", u32_TrackPopupMenu},
     /* Dialogs */

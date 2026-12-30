@@ -366,7 +366,7 @@ static size_t d9_row_pitch(uint32_t fmt, int w) {
     if (fmt == 0x31545844U || fmt == 0x31495441U) return (size_t)((w + 3) / 4) * 8U;
     if (fmt == 0x33545844U || fmt == 0x35545844U || fmt == 0x32495441U) return (size_t)((w + 3) / 4) * 16U;
     if (fmt == 20U) return (size_t)w * 3U; /* R8G8B8 */
-    if (fmt == 23U || fmt == 25U || fmt == 26U || fmt == 51U || fmt == 60U || fmt == 80U || fmt == 111U) return (size_t)w * 2U; /* 16-bit */
+    if (fmt == 23U || fmt == 25U || fmt == 26U || fmt == 51U || fmt == 60U || fmt == 80U || fmt == 81U || fmt == 111U) return (size_t)w * 2U; /* 16-bit */
     if (fmt == 28U || fmt == 50U) return (size_t)w; /* A8 / L8 */
     if (fmt == 36U || fmt == 110U || fmt == 113U || fmt == 115U) return (size_t)w * 8U; /* 64-bit */
     if (fmt == 116U) return (size_t)w * 16U; /* 128-bit */
@@ -634,10 +634,12 @@ static void d9b_GetDesc(CPU64 *c, void *ud) {
     uint32_t self = x86_arg(c, 0), desc = x86_arg(c, 1); stdcall_clean(c, 2);
     uint32_t id = self ? R32(self + 4U) : 0;
     if (id >= 1U && id < D3D9_MAX_BUFS && g_d3d9_bufs[id].used && desc) {
-        memset(RT_PTR(desc), 0, 32);
+        int is_ib = (g_d3d9_bufs[id].fmt != 0U);
+        memset(RT_PTR(desc), 0, is_ib ? 20U : 24U);
         W32(desc + 0, g_d3d9_bufs[id].fmt);
+        W32(desc + 4, is_ib ? 7U /* INDEXBUFFER */ : 6U /* VERTEXBUFFER */);
         W32(desc + 16, g_d3d9_bufs[id].size);
-        W32(desc + 20, g_d3d9_bufs[id].fvf);
+        if (!is_ib) W32(desc + 20, g_d3d9_bufs[id].fvf);
     }
     c->rax = 0;
 }
@@ -724,7 +726,7 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
             !d9_fmt_is_bc(tx->fmt) && !d9_fmt_is_depth(tx->fmt)) {
             d9_flush_gpu();
             @autoreleasepool {
-                if (tx->fmt == 20U || tx->fmt == 50U || tx->fmt == 51U || tx->fmt == 23U || tx->fmt == 26U) {
+                if (tx->fmt == 20U || tx->fmt == 50U || tx->fmt == 51U || tx->fmt == 23U || tx->fmt == 25U || tx->fmt == 26U) {
                     size_t npix = (size_t)tx->w * (size_t)tx->h;
                     uint8_t *tmp = (uint8_t *)malloc(npix * 4U);
                     if (tmp) {
@@ -743,6 +745,9 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
                                 dst[i * 2 + 0] = r; dst[i * 2 + 1] = a;
                             } else if (tx->fmt == 23U) {
                                 uint16_t v = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+                                dst[i * 2 + 0] = (uint8_t)v; dst[i * 2 + 1] = (uint8_t)(v >> 8);
+                            } else if (tx->fmt == 25U) {
+                                uint16_t v = (uint16_t)(((a >= 128U ? 1U : 0U) << 15) | ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
                                 dst[i * 2 + 0] = (uint8_t)v; dst[i * 2 + 1] = (uint8_t)(v >> 8);
                             } else {
                                 uint16_t v = (uint16_t)(((a >> 4) << 12) | ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4));
@@ -771,12 +776,29 @@ static void d9s_LockRect(CPU64 *c, void *ud) {
         }
         W32(lr + 0, (uint32_t)pitch);
         W32(lr + 4, ptr);
-    } else {
+    } else if (self == g_d3d9.backbuf_surf_obj) {
         size_t sz = (size_t)g_d3d9.w * (size_t)g_d3d9.h * 4U;
-        if (!sf->guest_va) sf->guest_va = d9_alloc_guest(sz, &sf->guest_cap);
+        if (!sf->guest_va || sf->guest_cap < sz) {
+            if (sf->guest_va) d9_free_guest(sf->guest_va, sf->guest_cap);
+            sf->guest_va = d9_alloc_guest(sz, &sf->guest_cap);
+        }
+        if (!sf->guest_va) { c->rax = 0x8007000EU; return; }
         d3d9_readback_rt();
         if (g_d3d9.readback_buf) memcpy(RT_PTR(sf->guest_va), g_d3d9.readback_buf, sz);
         W32(lr + 0, (uint32_t)g_d3d9.w * 4U);
+        W32(lr + 4, sf->guest_va);
+    } else {
+        uint32_t fmt = sf->fmt ? sf->fmt : 21U;
+        int sw = sf->w > 0 ? sf->w : 1, sh = sf->h > 0 ? sf->h : 1;
+        size_t pitch = d9_row_pitch(fmt, sw);
+        size_t rows = d9_fmt_is_bc(fmt) ? (size_t)((sh + 3) / 4) : (size_t)sh;
+        size_t sz = pitch * rows;
+        if (!sf->guest_va || sf->guest_cap < sz) {
+            if (sf->guest_va) d9_free_guest(sf->guest_va, sf->guest_cap);
+            sf->guest_va = d9_alloc_guest(sz, &sf->guest_cap);
+        }
+        if (!sf->guest_va) { c->rax = 0x8007000EU; return; }
+        W32(lr + 0, (uint32_t)pitch);
         W32(lr + 4, sf->guest_va);
     }
     c->rax = 0;
@@ -791,7 +813,7 @@ static void d9_upload_tex(D3D9Tex *tx) {
         size_t npix = (size_t)tx->w * (size_t)tx->h;
         if (tx->fmt == 22U /* X8R8G8B8 */ || tx->fmt == 20U /* R8G8B8 */ ||
             tx->fmt == 50U /* L8 */ || tx->fmt == 51U /* A8L8 */ ||
-            tx->fmt == 23U /* R5G6B5 */ || tx->fmt == 26U /* A4R4G4B4 */) {
+            tx->fmt == 23U /* R5G6B5 */ || tx->fmt == 25U /* A1R5G5B5 */ || tx->fmt == 26U /* A4R4G4B4 */) {
             uint8_t *tmp = (uint8_t *)malloc(npix * 4U);
             if (!tmp) return;
             for (size_t i = 0; i < npix; i++) {
@@ -809,6 +831,12 @@ static void d9_upload_tex(D3D9Tex *tx) {
                     r = (uint8_t)(((v >> 11) & 31U) * 255U / 31U);
                     g = (uint8_t)(((v >> 5) & 63U) * 255U / 63U);
                     b = (uint8_t)((v & 31U) * 255U / 31U);
+                } else if (tx->fmt == 25U) {
+                    uint16_t v = (uint16_t)(src[i * 2] | (src[i * 2 + 1] << 8));
+                    b = (uint8_t)((v & 31U) * 255U / 31U);
+                    g = (uint8_t)(((v >> 5) & 31U) * 255U / 31U);
+                    r = (uint8_t)(((v >> 10) & 31U) * 255U / 31U);
+                    a = (v & 0x8000U) ? 255 : 0;
                 } else if (tx->fmt == 26U) {
                     uint16_t v = (uint16_t)(src[i * 2] | (src[i * 2 + 1] << 8));
                     b = (uint8_t)((v & 15U) * 17U); g = (uint8_t)(((v >> 4) & 15U) * 17U);
@@ -1180,8 +1208,10 @@ static void d9d_CreateDepthStencilSurface(CPU64 *c, void *ud) {
 static void d9d_CreateOffscreenPlainSurface(CPU64 *c, void *ud) {
     (void)ud;
     int w = (int)x86_arg(c, 1), h = (int)x86_arg(c, 2);
-    uint32_t out = x86_arg(c, 5); stdcall_clean(c, 7);
-    if (out) W32(out, d9_alloc_surf(w > 0 ? w : 1, h > 0 ? h : 1, 0));
+    uint32_t fmt = x86_arg(c, 3), out = x86_arg(c, 5); stdcall_clean(c, 7);
+    uint32_t obj = d9_alloc_surf(w > 0 ? w : 1, h > 0 ? h : 1, 0);
+    if (obj) g_d3d9_surfs[R32(obj + 4U)].fmt = fmt ? fmt : 21U;
+    if (out) W32(out, obj);
     c->rax = 0;
 }
 static void d9_res_GetType_tex(CPU64 *c, void *ud)  { (void)ud; stdcall_clean(c, 1); c->rax = 3U; /* D3DRTYPE_TEXTURE */ }
@@ -1217,8 +1247,9 @@ static void d9vol_LockBox(CPU64 *c, void *ud) {
         int mw = tx->w >> sh; if (mw < 1) mw = 1;
         int mh = tx->h >> sh; if (mh < 1) mh = 1;
         size_t rp = d9_row_pitch(tx->fmt, mw);
+        size_t rows = d9_fmt_is_bc(tx->fmt) ? (size_t)((mh + 3) / 4) : (size_t)mh;
         W32(out + 0, (uint32_t)rp);
-        W32(out + 4, (uint32_t)d9_tex_bytes(tx->fmt, mw, mh));
+        W32(out + 4, (uint32_t)(rp * rows));
         W32(out + 8, (level > 0U) ? d9_get_mip_scratch() : tx->guest_va);
     }
     c->rax = 0;
@@ -1281,6 +1312,12 @@ static void d9sc_Present(CPU64 *c, void *ud) {
     d3d9_readback_rt();
     if (g_d3d9.readback_buf)
         win32_ui32_present_argb(h_ov ? h_ov : g_d3d9.hwnd, g_d3d9.readback_buf, g_d3d9.w, g_d3d9.h, g_d3d9.w);
+    c->rax = 0;
+}
+static void d9sc_GetDisplayMode(CPU64 *c, void *ud) {
+    (void)ud;
+    uint32_t out = x86_arg(c, 1); stdcall_clean(c, 2);
+    if (out) { W32(out + 0, (uint32_t)g_d3d9.w); W32(out + 4, (uint32_t)g_d3d9.h); W32(out + 8, 60U); W32(out + 12, 22U); }
     c->rax = 0;
 }
 static void d9sc_GetBackBuffer(CPU64 *c, void *ud) {
@@ -1591,11 +1628,30 @@ static void d9d_StretchRect(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t src_obj = x86_arg(c, 1), dst_obj = x86_arg(c, 3); stdcall_clean(c, 6);
     uint32_t sid = src_obj ? R32(src_obj + 4U) : 0U, did = dst_obj ? R32(dst_obj + 4U) : 0U;
-    id<MTLTexture> st = (sid && sid < D3D9_MAX_SURFS && g_d3d9_surfs[sid].tex_id)
-                        ? g_d3d9_texs[g_d3d9_surfs[sid].tex_id].mtl_tex : g_d3d9.mtl_rt;
-    id<MTLTexture> dt = (did && did < D3D9_MAX_SURFS && g_d3d9_surfs[did].tex_id)
-                        ? g_d3d9_texs[g_d3d9_surfs[did].tex_id].mtl_tex : g_d3d9.mtl_rt;
-    if (g_d3d9.mtl_q && st && dt && st != dt) {
+    id<MTLTexture> st = nil, dt = nil;
+    uint32_t sfmt = 21U, dfmt = 21U;
+    if (sid >= 1U && sid < D3D9_MAX_SURFS && g_d3d9_surfs[sid].used && g_d3d9_surfs[sid].tex_id) {
+        uint32_t tid = g_d3d9_surfs[sid].tex_id;
+        if (tid < D3D9_MAX_TEXS && g_d3d9_texs[tid].used) {
+            d9_ensure_tex_mtl(&g_d3d9_texs[tid]);
+            st = g_d3d9_texs[tid].mtl_tex;
+            sfmt = g_d3d9_texs[tid].fmt;
+        }
+    } else if (src_obj == g_d3d9.backbuf_surf_obj || sid == 0U) {
+        st = g_d3d9.mtl_rt;
+    }
+    if (did >= 1U && did < D3D9_MAX_SURFS && g_d3d9_surfs[did].used && g_d3d9_surfs[did].tex_id) {
+        uint32_t tid = g_d3d9_surfs[did].tex_id;
+        if (tid < D3D9_MAX_TEXS && g_d3d9_texs[tid].used) {
+            d9_ensure_tex_mtl(&g_d3d9_texs[tid]);
+            dt = g_d3d9_texs[tid].mtl_tex;
+            dfmt = g_d3d9_texs[tid].fmt;
+        }
+    } else if (dst_obj == g_d3d9.backbuf_surf_obj || did == 0U) {
+        dt = g_d3d9.mtl_rt;
+    }
+    if (g_d3d9.mtl_q && st && dt && st != dt &&
+        st.pixelFormat == dt.pixelFormat && !d9_fmt_is_bc(sfmt) && !d9_fmt_is_bc(dfmt)) {
         NSUInteger cw = (st.width < dt.width) ? st.width : dt.width;
         NSUInteger ch = (st.height < dt.height) ? st.height : dt.height;
         @autoreleasepool {
@@ -2195,6 +2251,28 @@ static int d9_buf_append(char **buf, size_t *cap, size_t *pos, const char *fmt, 
     }
 }
 
+static uint32_t d9_sm1_nparam(uint32_t op, uint32_t ver) {
+    if (op == 66U) return ((ver & 0xFFFFU) < 0x0104U) ? 1U : 2U;
+    switch (op) {
+        case 1: case 6: case 7: case 14: case 15: case 16: case 19:
+        case 25: case 26: case 34: case 35: case 36: case 37: case 46:
+        case 67: case 68: case 70: case 71: case 72: case 73: case 74:
+        case 75: case 76: case 78: case 79: case 82: case 83: case 84:
+        case 85: case 86: case 91: case 92:
+            return 2U;
+        case 2: case 3: case 5: case 8: case 9: case 10: case 11: case 12:
+        case 13: case 17: case 20: case 21: case 22: case 23: case 24:
+        case 32: case 33: case 89:
+            return 3U;
+        case 4: case 18: case 69: case 77: case 80: case 88: case 90:
+            return 4U;
+        case 64: case 65: case 87:
+            return 1U;
+        default:
+            return 0U;
+    }
+}
+
 static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, int *out_mrt_count) {
     if (out_mrt_count) *out_mrt_count = 1;
     if (!bc || !g_d3d9.mtl_dev) return nil;
@@ -2202,6 +2280,7 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
     int is_ps = ((ver >> 16) == 0xFFFFU);
     int is_vs = ((ver >> 16) == 0xFFFEU);
     int is_sm3 = ((ver & 0xFF00U) >= 0x0300U);
+    int is_sm1 = ((ver & 0xFF00U) < 0x0200U);
     if (!is_ps && !is_vs) return nil;
     if (expect_ps != is_ps) return nil;
 
@@ -2269,7 +2348,8 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
                 sidx += dlen;
                 continue;
             }
-            if (op == 0U || op == 42U || op == 43U || op == 39U || op == 28U || op == 29U || op == 44U) continue;
+            if (op == 0U || op == 0xFFFDU /* PHASE */ || op == 42U || op == 43U || op == 39U || op == 28U || op == 29U || op == 44U) continue;
+            if (np == 0 && is_sm1) np = d9_sm1_nparam(op, ver);
             if (np == 0 || np > 8U) break;
             uint32_t dst = bc[sidx];
             uint32_t rt = ((dst >> 28) & 0x7U) | ((dst >> 8) & 0x18U);
@@ -2387,7 +2467,7 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
         if (op == 81U /* D3DSIO_DEF */ || op == 48U /* D3DSIO_DEFI */) { idx += 5; continue; }
         if (op == 47U /* D3DSIO_DEFB */) { idx += 2; continue; }
         if (op == 31U /* D3DSIO_DCL */) { idx += (nparam ? nparam : 2U); continue; }
-        if (op == 0U /* NOP */ || op == 28U /* RET */) continue;
+        if (op == 0U /* NOP */ || op == 0xFFFDU /* PHASE */ || op == 28U /* RET */) continue;
         if (op == 42U /* ELSE */) { if (brace_depth > 0 && blk_kind[brace_depth - 1] == 'i') EMIT("    } else {\n"); continue; }
         if (op == 43U /* ENDIF */ || op == 39U /* ENDREP */ || op == 29U /* ENDLOOP */) {
             if (brace_depth > 0) {
@@ -2398,6 +2478,7 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
             continue;
         }
         if (op == 44U /* BREAK */) { if (brace_depth > 0) EMIT("    break;\n"); continue; }
+        if (nparam == 0 && is_sm1) nparam = d9_sm1_nparam(op, ver);
         if (nparam == 0 || nparam > 8U) break;
         uint32_t raw_p[8] = {0};
         for (uint32_t k = 0; k < nparam; k++) raw_p[k] = bc[idx++];
@@ -2486,27 +2567,18 @@ static id<MTLFunction> d9_compile_bytecode(const uint32_t *bc, int expect_ps, in
             case 18: snprintf(rhs, sizeof(rhs), "mix((%s), (%s), (%s))", s2, s1, s0); break;
             case 19: snprintf(rhs, sizeof(rhs), "fract(%s)", s0); break;
             case 20: case 21: case 22: case 23: case 24: {
-                static const char ch[4] = {'x', 'y', 'z', 'w'};
-                uint32_t cn = p[2] & 255U;
-                int m_rel = (p[2] & (1U << 13)) != 0;
-                char r0[64], r1[64], r2[64], r3[64];
-                if (m_rel) {
-                    char rc = ch[(rel[2] >> 16) & 3U];
-                    snprintf(r0, sizeof(r0), "c[clamp(int(a0.%c)+%u,0,255)]", rc, cn);
-                    snprintf(r1, sizeof(r1), "c[clamp(int(a0.%c)+%u,0,255)]", rc, cn + 1U);
-                    snprintf(r2, sizeof(r2), "c[clamp(int(a0.%c)+%u,0,255)]", rc, cn + 2U);
-                    snprintf(r3, sizeof(r3), "c[clamp(int(a0.%c)+%u,0,255)]", rc, cn + 3U);
-                } else {
-                    snprintf(r0, sizeof(r0), "c[%u]", cn & 255U);
-                    snprintf(r1, sizeof(r1), "c[%u]", (cn + 1U) & 255U);
-                    snprintf(r2, sizeof(r2), "c[%u]", (cn + 2U) & 255U);
-                    snprintf(r3, sizeof(r3), "c[%u]", (cn + 3U) & 255U);
-                }
+                char r0[96], r1[96], r2[96], r3[96];
+                uint32_t rbase = p[2] & ~0x0FFF07FFU;
+                uint32_t ridx = p[2] & 0x7FFU;
+                d9_fmt_reg(r0, sizeof(r0), rbase | ((ridx + 0U) & 0x7FFU) | 0x00E40000U, rel[2], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
+                d9_fmt_reg(r1, sizeof(r1), rbase | ((ridx + 1U) & 0x7FFU) | 0x00E40000U, rel[2], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
+                d9_fmt_reg(r2, sizeof(r2), rbase | ((ridx + 2U) & 0x7FFU) | 0x00E40000U, rel[2], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
+                d9_fmt_reg(r3, sizeof(r3), rbase | ((ridx + 3U) & 0x7FFU) | 0x00E40000U, rel[2], is_ps, 0, is_sm3, def_mask, &sm3_io_map);
                 if (op == 20) snprintf(rhs, sizeof(rhs), "float4(dot(%s,%s),dot(%s,%s),dot(%s,%s),dot(%s,%s))", s0, r0, s0, r1, s0, r2, s0, r3);
                 else if (op == 21) snprintf(rhs, sizeof(rhs), "float4(dot(%s,%s),dot(%s,%s),dot(%s,%s),1.0f)", s0, r0, s0, r1, s0, r2);
-                else if (op == 22) snprintf(rhs, sizeof(rhs), "float4(dot((%s).xyz,%s.xyz),dot((%s).xyz,%s.xyz),dot((%s).xyz,%s.xyz),dot((%s).xyz,%s.xyz))", s0, r0, s0, r1, s0, r2, s0, r3);
-                else if (op == 23) snprintf(rhs, sizeof(rhs), "float4(dot((%s).xyz,%s.xyz),dot((%s).xyz,%s.xyz),dot((%s).xyz,%s.xyz),1.0f)", s0, r0, s0, r1, s0, r2);
-                else snprintf(rhs, sizeof(rhs), "float4(dot((%s).xyz,%s.xyz),dot((%s).xyz,%s.xyz),0.0f,1.0f)", s0, r0, s0, r1);
+                else if (op == 22) snprintf(rhs, sizeof(rhs), "float4(dot((%s).xyz,(%s).xyz),dot((%s).xyz,(%s).xyz),dot((%s).xyz,(%s).xyz),dot((%s).xyz,(%s).xyz))", s0, r0, s0, r1, s0, r2, s0, r3);
+                else if (op == 23) snprintf(rhs, sizeof(rhs), "float4(dot((%s).xyz,(%s).xyz),dot((%s).xyz,(%s).xyz),dot((%s).xyz,(%s).xyz),1.0f)", s0, r0, s0, r1, s0, r2);
+                else snprintf(rhs, sizeof(rhs), "float4(dot((%s).xyz,(%s).xyz),dot((%s).xyz,(%s).xyz),0.0f,1.0f)", s0, r0, s0, r1);
                 break;
             }
             case 32: snprintf(rhs, sizeof(rhs), "float4(pow(max(abs((%s).x), 1e-12f), (%s).x))", s0, s1); break;
@@ -3124,7 +3196,7 @@ static void d9_CreateDevice(CPU64 *c, void *ud) {
     stdcall_clean(c, 7);
     int w = pp ? (int)R32(pp + 0) : 0;
     int h = pp ? (int)R32(pp + 4) : 0;
-    uint32_t pp_hwnd = pp ? R32(pp + 24) : 0;
+    uint32_t pp_hwnd = pp ? R32(pp + 28) : 0;
     uint32_t use_hwnd = pp_hwnd ? pp_hwnd : hwnd;
     if (w <= 0 || h <= 0) win32_ui32_get_client_size(use_hwnd, &w, &h);
     g_d3d9.hwnd = use_hwnd;
@@ -3211,7 +3283,7 @@ static void d3d9_init_vtables(void) {
     };
     static const RTShimFn swap_fns[10] = {
         d9_unk_QI, d9_unk_AddRef, d9_unk_Release,
-        d9sc_Present, d9_ok_2, d9sc_GetBackBuffer, d9_ok_2, d9d_GetDisplayMode, d9_res_GetDevice, d9_ok_2
+        d9sc_Present, d9_ok_2, d9sc_GetBackBuffer, d9_ok_2, d9sc_GetDisplayMode, d9_res_GetDevice, d9_ok_2
     };
     static const RTShimFn sb_fns[6] = {
         d9_unk_QI, d9_unk_AddRef, d9_unk_Release,

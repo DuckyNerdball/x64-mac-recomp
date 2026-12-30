@@ -3,6 +3,7 @@
 
 #include <SDL2/SDL.h>
 #include <dlfcn.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,10 +39,18 @@ typedef struct {
 } WglCtxObj;
 
 #define MAX_WGL_CTXS 64
+static pthread_mutex_t g_wgl_mu = PTHREAD_MUTEX_INITIALIZER;
 static WglCtxObj g_wgl_ctxs[MAX_WGL_CTXS];
-static uint64_t  g_cur_hglrc = 0;
-static uint64_t  g_cur_hdc   = 0;
+static _Thread_local uint64_t g_cur_hglrc = 0;
+static _Thread_local uint64_t g_cur_hdc   = 0;
 static int       g_cur_pf    = 1;
+
+typedef struct {
+    char    *name;
+    uint64_t thunk;
+} GlThunkCache;
+static GlThunkCache *g_gl_thunks = NULL;
+static size_t        g_gl_thunk_cnt = 0, g_gl_thunk_cap = 0;
 
 static uint64_t hdc_to_hwnd(uint64_t hdc) {
     if (hdc >= 0x1000 && hdc < 0x1040) return hdc;
@@ -49,18 +58,21 @@ static uint64_t hdc_to_hwnd(uint64_t hdc) {
 }
 
 static uint64_t alloc_wgl_ctx(SDL_Window *win, SDL_GLContext ctx, uint64_t hwnd) {
+    pthread_mutex_lock(&g_wgl_mu);
     for (int i = 0; i < MAX_WGL_CTXS; i++) {
         if (!g_wgl_ctxs[i].ctx) {
             g_wgl_ctxs[i].ctx  = ctx;
             g_wgl_ctxs[i].win  = win;
             g_wgl_ctxs[i].hwnd = hwnd;
+            pthread_mutex_unlock(&g_wgl_mu);
             return 0x6A0000ULL + (uint64_t)i;
         }
     }
+    pthread_mutex_unlock(&g_wgl_mu);
     return 0;
 }
 
-static WglCtxObj *get_wgl_ctx(uint64_t h) {
+static WglCtxObj *get_wgl_ctx_locked(uint64_t h) {
     if (h < 0x6A0000ULL || h >= 0x6A0000ULL + MAX_WGL_CTXS) return NULL;
     WglCtxObj *o = &g_wgl_ctxs[h - 0x6A0000ULL];
     return o->ctx ? o : NULL;
@@ -113,19 +125,27 @@ static void w_wglCreateContextAttribsARB(CPU64 *c, void *ud) {
     if (major >= 3) {
         /* macOS OpenGL only supports 3.2..4.1 in Core Profile. */
         core = 1;
+        if (major == 3 && minor < 2) minor = 2;
         if (major > 4 || (major == 4 && minor > 1)) { major = 4; minor = 1; }
     }
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, share_ctx ? 1 : 0);
-    c->rax = create_gl_ctx_for_hdc(hdc, major, minor, core);
+    uint64_t hctx = create_gl_ctx_for_hdc(hdc, major, minor, core);
+    SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 0);
+    c->rax = hctx;
 }
 
 static void w_wglDeleteContext(CPU64 *c, void *ud) {
     (void)ud;
-    WglCtxObj *o = get_wgl_ctx(c->rcx);
+    pthread_mutex_lock(&g_wgl_mu);
+    WglCtxObj *o = get_wgl_ctx_locked(c->rcx);
     if (o) {
-        if (g_cur_hglrc == c->rcx) { g_cur_hglrc = 0; g_cur_hdc = 0; }
-        SDL_GL_DeleteContext(o->ctx);
+        SDL_GLContext ctx = o->ctx;
         memset(o, 0, sizeof(*o));
+        pthread_mutex_unlock(&g_wgl_mu);
+        if (g_cur_hglrc == c->rcx) { g_cur_hglrc = 0; g_cur_hdc = 0; }
+        SDL_GL_DeleteContext(ctx);
+    } else {
+        pthread_mutex_unlock(&g_wgl_mu);
     }
     c->rax = 1;
 }
@@ -140,16 +160,20 @@ static void w_wglMakeCurrent(CPU64 *c, void *ud) {
         c->rax = 1;
         return;
     }
-    WglCtxObj *o = get_wgl_ctx(hglrc);
-    if (!o) { c->rax = 0; return; }
+    pthread_mutex_lock(&g_wgl_mu);
+    WglCtxObj *o = get_wgl_ctx_locked(hglrc);
+    if (!o) { pthread_mutex_unlock(&g_wgl_mu); c->rax = 0; return; }
     SDL_Window *win = o->win;
+    SDL_GLContext ctx = o->ctx;
+    uint64_t def_hwnd = o->hwnd;
+    pthread_mutex_unlock(&g_wgl_mu);
     if (hdc >= 0x1000 && hdc < 0x1040) {
         SDL_Window *hw = win32_hwnd_to_sdl(hdc);
         if (hw && (SDL_GetWindowFlags(hw) & SDL_WINDOW_OPENGL)) win = hw;
     }
-    if (SDL_GL_MakeCurrent(win, o->ctx) == 0) {
+    if (SDL_GL_MakeCurrent(win, ctx) == 0) {
         g_cur_hglrc = hglrc;
-        g_cur_hdc   = hdc ? hdc : o->hwnd;
+        g_cur_hdc   = hdc ? hdc : def_hwnd;
         c->rax = 1;
     } else {
         fprintf(stderr, "[opengl64] SDL_GL_MakeCurrent failed: %s\n", SDL_GetError());
@@ -201,6 +225,7 @@ static void w_wglGetPixelFormatAttribivARB(CPU64 *c, void *ud) {
             uint32_t a = R32(attrs_va + (uint64_t)i * 4ULL);
             uint32_t v = 0;
             switch (a) {
+                case 0x2000: v = 1; break;      /* WGL_NUMBER_PIXEL_FORMATS_ARB */
                 case 0x2001: v = 1; break;      /* WGL_DRAW_TO_WINDOW_ARB */
                 case 0x2003: v = 0x2027; break; /* WGL_ACCELERATION_ARB -> FULL */
                 case 0x2010: v = 1; break;      /* WGL_SUPPORT_OPENGL_ARB */
@@ -248,8 +273,10 @@ static void w_SwapBuffers(CPU64 *c, void *ud) {
     uint64_t hwnd = hdc_to_hwnd(c->rcx);
     SDL_Window *win = win32_hwnd_to_sdl(hwnd);
     if (!win && g_cur_hglrc) {
-        WglCtxObj *o = get_wgl_ctx(g_cur_hglrc);
+        pthread_mutex_lock(&g_wgl_mu);
+        WglCtxObj *o = get_wgl_ctx_locked(g_cur_hglrc);
         if (o) win = o->win;
+        pthread_mutex_unlock(&g_wgl_mu);
     }
     if (win && (SDL_GetWindowFlags(win) & SDL_WINDOW_OPENGL)) {
         SDL_GL_SwapWindow(win);
@@ -271,6 +298,31 @@ static RTShimFn find_gl_gen_shim(const char *name) {
     return NULL;
 }
 
+static uint64_t gl64_cached_thunk(const char *name, RTShimFn fn, void *sud) {
+    pthread_mutex_lock(&g_wgl_mu);
+    for (size_t i = 0; i < g_gl_thunk_cnt; i++) {
+        if (strcmp(g_gl_thunks[i].name, name) == 0) {
+            uint64_t th = g_gl_thunks[i].thunk;
+            pthread_mutex_unlock(&g_wgl_mu);
+            return th;
+        }
+    }
+    char *dup = strdup(name);
+    if (!dup) { pthread_mutex_unlock(&g_wgl_mu); return 0; }
+    uint64_t th = rt_alloc_dynamic_thunk(dup, fn, sud);
+    if (!th) { free(dup); pthread_mutex_unlock(&g_wgl_mu); return 0; }
+    if (g_gl_thunk_cnt == g_gl_thunk_cap) {
+        size_t ncap = g_gl_thunk_cap ? g_gl_thunk_cap * 2 : 64;
+        GlThunkCache *nt = (GlThunkCache *)realloc(g_gl_thunks, ncap * sizeof(*nt));
+        if (nt) { g_gl_thunks = nt; g_gl_thunk_cap = ncap; }
+    }
+    if (g_gl_thunk_cnt < g_gl_thunk_cap) {
+        g_gl_thunks[g_gl_thunk_cnt++] = (GlThunkCache){ dup, th };
+    }
+    pthread_mutex_unlock(&g_wgl_mu);
+    return th;
+}
+
 static void w_wglGetProcAddress(CPU64 *c, void *ud) {
     (void)ud;
     const char *name = (const char *)(uintptr_t)c->rcx;
@@ -284,7 +336,7 @@ static void w_wglGetProcAddress(CPU64 *c, void *ud) {
             c->rax = 0;
             return;
         }
-        c->rax = rt_alloc_dynamic_thunk(strdup(name), fn, sud);
+        c->rax = gl64_cached_thunk(name, fn, sud);
         return;
     }
     /* Strip ARB/EXT suffix fallback when core entry point exists on macOS GL 4.1 */
@@ -296,7 +348,7 @@ static void w_wglGetProcAddress(CPU64 *c, void *ud) {
             base[nlen - 3] = '\0';
             fn = find_gl_gen_shim(base);
             if (fn && gl64_resolve(base)) {
-                c->rax = rt_alloc_dynamic_thunk(strdup(name), fn, NULL);
+                c->rax = gl64_cached_thunk(name, fn, NULL);
                 return;
             }
         }

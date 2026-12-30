@@ -166,8 +166,24 @@ static void dd_unk_AddRef(CPU64 *c, void *ud) {
 static void dd_unk_Release(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t self = x86_arg(c, 0); stdcall_clean(c, 1);
-    uint32_t rc = (self && R32(self + 12U) > 0U) ? (R32(self + 12U) - 1U) : 0U;
-    if (self) W32(self + 12U, rc);
+    if (!self) { c->rax = 0; return; }
+    uint32_t prev = R32(self + 12U);
+    uint32_t rc = (prev > 0U) ? (prev - 1U) : 0U;
+    W32(self + 12U, rc);
+    if (prev == 1U) {
+        uint32_t id = R32(self + 4U);
+        uint32_t tag = R32(self + 8U);
+        if (tag == 0xDD01U && id >= 1U && id < DD_MAX_DEVS) {
+            memset(&g_dd_devs[id], 0, sizeof(g_dd_devs[id]));
+        } else if (tag == 0xDD02U && id >= 1U && id < DD_MAX_SURFS) {
+            free(g_dd_surfs[id].present_buf);
+            memset(&g_dd_surfs[id], 0, sizeof(g_dd_surfs[id]));
+        } else if (tag == 0xDD03U && id >= 1U && id < DD_MAX_PALS) {
+            memset(&g_dd_pals[id], 0, sizeof(g_dd_pals[id]));
+        } else if (tag == 0xDD04U && id >= 1U && id < DD_MAX_CLIPS) {
+            memset(&g_dd_clips[id], 0, sizeof(g_dd_clips[id]));
+        }
+    }
     c->rax = rc;
 }
 static void dd_ok_1(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 1); c->rax = 0; }
@@ -175,6 +191,7 @@ static void dd_ok_2(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 2); c->rax 
 static void dd_ok_3(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 3); c->rax = 0; }
 static void dd_ok_4(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 4); c->rax = 0; }
 static void dd_ok_5(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 5); c->rax = 0; }
+static void dd_ok_6(CPU64 *c, void *ud) { (void)ud; stdcall_clean(c, 6); c->rax = 0; }
 
 /* ---- IDirectDrawClipper ---- */
 static void ddc_GetHWnd(CPU64 *c, void *ud) {
@@ -255,14 +272,15 @@ static void dds_Blt(CPU64 *c, void *ud) {
     uint32_t flags = x86_arg(c, 4), fx = x86_arg(c, 5);
     stdcall_clean(c, 6);
     if (!dst || !dst->guest_pixels) { c->rax = 0x80070057U; return; }
-    int dx0 = drc ? (int)(int32_t)R32(drc + 0) : 0;
-    int dy0 = drc ? (int)(int32_t)R32(drc + 4) : 0;
-    int dx1 = drc ? (int)(int32_t)R32(drc + 8) : dst->w;
-    int dy1 = drc ? (int)(int32_t)R32(drc + 12) : dst->h;
-    if (dx0 < 0) dx0 = 0;
-    if (dy0 < 0) dy0 = 0;
-    if (dx1 > dst->w) dx1 = dst->w;
-    if (dy1 > dst->h) dy1 = dst->h;
+    int raw_dx0 = drc ? (int)(int32_t)R32(drc + 0) : 0;
+    int raw_dy0 = drc ? (int)(int32_t)R32(drc + 4) : 0;
+    int raw_dx1 = drc ? (int)(int32_t)R32(drc + 8) : dst->w;
+    int raw_dy1 = drc ? (int)(int32_t)R32(drc + 12) : dst->h;
+    int dx0 = (raw_dx0 < 0) ? 0 : raw_dx0;
+    int dy0 = (raw_dy0 < 0) ? 0 : raw_dy0;
+    int dx1 = (raw_dx1 > dst->w) ? dst->w : raw_dx1;
+    int dy1 = (raw_dy1 > dst->h) ? dst->h : raw_dy1;
+    if (dx0 >= dx1 || dy0 >= dy1) { c->rax = 0; return; }
     uint8_t *dp = (uint8_t *)RT_PTR(dst->guest_pixels);
     if ((flags & DDBLT_COLORFILL) && fx) {
         uint32_t fill = R32(fx + 80U); /* DDBLTFX::dwFillColor */
@@ -282,28 +300,32 @@ static void dds_Blt(CPU64 *c, void *ud) {
         int sy0 = src_rc ? (int)(int32_t)R32(src_rc + 4) : 0;
         int sx1 = src_rc ? (int)(int32_t)R32(src_rc + 8) : src->w;
         int sy1 = src_rc ? (int)(int32_t)R32(src_rc + 12) : src->h;
-        int sw = sx1 - sx0, sh = sy1 - sy0, dw = dx1 - dx0, dh = dy1 - dy0;
+        int sw = sx1 - sx0, sh = sy1 - sy0, dw = raw_dx1 - raw_dx0, dh = raw_dy1 - raw_dy0;
         if (sw > 0 && sh > 0 && dw > 0 && dh > 0) {
             const uint8_t *sp = (const uint8_t *)RT_PTR(src->guest_pixels);
             int use_ck = (flags & DDBLT_KEYSRC) && src->has_ckey;
-            for (int y = 0; y < dh; y++) {
-                int fy = sy0 + (y * sh) / dh;
+            int rev_y = (src == dst && raw_dy0 > sy0);
+            int rev_x = (src == dst && raw_dx0 > sx0);
+            for (int yi = 0; yi < dy1 - dy0; yi++) {
+                int ty = rev_y ? (dy1 - 1 - yi) : (dy0 + yi);
+                int fy = sy0 + (int)(((int64_t)(ty - raw_dy0) * sh) / dh);
                 if (fy < 0 || fy >= src->h) continue;
-                for (int x = 0; x < dw; x++) {
-                    int fx_i = sx0 + (x * sw) / dw;
+                for (int xi = 0; xi < dx1 - dx0; xi++) {
+                    int tx = rev_x ? (dx1 - 1 - xi) : (dx0 + xi);
+                    int fx_i = sx0 + (int)(((int64_t)(tx - raw_dx0) * sw) / dw);
                     if (fx_i < 0 || fx_i >= src->w) continue;
                     if (dst->bpp == 32) {
                         uint32_t p = ((const uint32_t *)(sp + (size_t)fy * (size_t)src->pitch))[fx_i];
                         if (use_ck && p >= src->ckey_lo && p <= src->ckey_hi) continue;
-                        ((uint32_t *)(dp + (size_t)(dy0 + y) * (size_t)dst->pitch))[dx0 + x] = p;
+                        ((uint32_t *)(dp + (size_t)ty * (size_t)dst->pitch))[tx] = p;
                     } else if (dst->bpp == 16) {
                         uint16_t p = ((const uint16_t *)(sp + (size_t)fy * (size_t)src->pitch))[fx_i];
                         if (use_ck && p >= src->ckey_lo && p <= src->ckey_hi) continue;
-                        ((uint16_t *)(dp + (size_t)(dy0 + y) * (size_t)dst->pitch))[dx0 + x] = p;
+                        ((uint16_t *)(dp + (size_t)ty * (size_t)dst->pitch))[tx] = p;
                     } else {
                         uint8_t p = sp[(size_t)fy * (size_t)src->pitch + (size_t)fx_i];
                         if (use_ck && p >= src->ckey_lo && p <= src->ckey_hi) continue;
-                        dp[(size_t)(dy0 + y) * (size_t)dst->pitch + (size_t)(dx0 + x)] = p;
+                        dp[(size_t)ty * (size_t)dst->pitch + (size_t)tx] = p;
                     }
                 }
             }
@@ -329,10 +351,14 @@ static void dds_BltFast(CPU64 *c, void *ud) {
     const uint8_t *sp = (const uint8_t *)RT_PTR(src->guest_pixels);
     uint8_t *dp = (uint8_t *)RT_PTR(dst->guest_pixels);
     int use_ck = (trans & DDBLTFAST_SRCCK) && src->has_ckey;
-    for (int y = 0; y < bh; y++) {
+    int rev_y = (src == dst && dy > sy0);
+    int rev_x = (src == dst && dx > sx0);
+    for (int yi = 0; yi < bh; yi++) {
+        int y = rev_y ? (bh - 1 - yi) : yi;
         int ty = dy + y, fy = sy0 + y;
         if (ty < 0 || ty >= dst->h || fy < 0 || fy >= src->h) continue;
-        for (int x = 0; x < bw; x++) {
+        for (int xi = 0; xi < bw; xi++) {
+            int x = rev_x ? (bw - 1 - xi) : xi;
             int tx = dx + x, fx_i = sx0 + x;
             if (tx < 0 || tx >= dst->w || fx_i < 0 || fx_i >= src->w) continue;
             if (dst->bpp == 32) {
@@ -567,14 +593,16 @@ static void dd_init_vtables(void) {
         dd_SetCooperativeLevel, dd7_SetDisplayMode, dd_ok_3,
         dd_GetAvailableVidMem, dd_ok_3, dd_ok_1, dd_ok_1, dd_ok_3, dd_ok_4, dd_ok_3
     };
-    static const RTShimFn surf_fns[33] = {
+    static const RTShimFn surf_fns[49] = {
         dd_unk_QI, dd_unk_AddRef, dd_unk_Release,
         dd_ok_2, dd_ok_2, dds_Blt, dd_ok_4, dds_BltFast,
         dd_ok_3, dd_ok_3, dd_ok_4, dds_Flip, dds_GetAttachedSurface,
         dd_ok_2, dd_ok_2, dd_ok_2, dd_ok_3, dd_ok_2, dd_ok_2, dd_ok_3, dd_ok_2,
         dds_GetPixelFormat, dds_GetSurfaceDesc, dd_ok_3, dd_ok_1,
         dds_Lock, dd_ok_2, dd_ok_1, dds_SetClipper, dds_SetColorKey,
-        dd_ok_3, dds_SetPalette, dds_Unlock
+        dd_ok_3, dds_SetPalette, dds_Unlock,
+        dd_ok_6, dd_ok_2, dd_ok_3, dd_ok_2, dd_ok_2, dd_ok_2, dd_ok_3,
+        dd_ok_5, dd_ok_4, dd_ok_2, dd_ok_2, dd_ok_1, dd_ok_2, dd_ok_2, dd_ok_2, dd_ok_2
     };
     static const RTShimFn pal_fns[7] = {
         dd_unk_QI, dd_unk_AddRef, dd_unk_Release,
@@ -586,7 +614,7 @@ static void dd_init_vtables(void) {
     };
     g_vt_dd1  = com32_build_vtable("IDirectDraw", dd1_fns, 23);
     g_vt_dd7  = com32_build_vtable("IDirectDraw7", dd7_fns, 30);
-    g_vt_surf = com32_build_vtable("IDirectDrawSurface7", surf_fns, 33);
+    g_vt_surf = com32_build_vtable("IDirectDrawSurface7", surf_fns, 49);
     g_vt_pal  = com32_build_vtable("IDirectDrawPalette", pal_fns, 7);
     g_vt_clip = com32_build_vtable("IDirectDrawClipper", clip_fns, 9);
 }
