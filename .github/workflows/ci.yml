@@ -3,7 +3,18 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "Formula/**"
+      - "docs/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - "*.md"
+      - "LICENSE"
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
