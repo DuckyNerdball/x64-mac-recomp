@@ -144,7 +144,7 @@ def parse_insn_text(raw_text: str) -> Tuple[str, str, List[str]]:
 
     parts = text.split(None, 1)
     prefix = ""
-    while parts[0] in ("lock", "rep", "repe", "repz", "repne", "repnz", "data16", "rex64", "bnd", "notrack"):
+    while parts[0] in ("lock", "rep", "repe", "repz", "repne", "repnz", "data16", "rex64", "bnd", "notrack", "xacquire", "xrelease"):
         p = parts[0]
         if p in ("lock", "rep", "repe", "repz", "repne", "repnz"):
             prefix = p
@@ -164,7 +164,7 @@ def find_objdump() -> str:
     return "objdump"
 
 
-_PFX_WORDS = frozenset(("lock", "rep", "repe", "repz", "repne", "repnz", "data16", "rex64", "bnd", "notrack"))
+_PFX_WORDS = frozenset(("lock", "rep", "repe", "repz", "repne", "repnz", "data16", "rex64", "bnd", "notrack", "xacquire", "xrelease"))
 _KEEP_PFX = frozenset(("lock", "rep", "repe", "repz", "repne", "repnz"))
 
 
@@ -233,10 +233,29 @@ def _prune_inline_jump_tables(funcs: List[LiftedFunc], base: int, fmt: str) -> L
             if ins.mnemonic not in ("mov", "movsxd", "movzx") or len(ins.ops) != 2:
                 continue
             disp = _jt_disp_from_op(ins.ops[1])
-            if disp is not None and any(
-                n.mnemonic == "jmp" and len(n.ops) == 1 and parse_imm(n.ops[0]) is None
-                for n in insns[i + 1 : i + 6]
-            ):
+            dst = ins.ops[0].strip().lower()
+            if disp is None or dst not in REG_INFO:
+                continue
+            tainted = {REG_INFO[dst][0]}
+            matched = False
+            for n in insns[i + 1 : i + 6]:
+                if n.mnemonic == "jmp" and len(n.ops) == 1 and parse_imm(n.ops[0]) is None:
+                    jmp_roots = {REG_INFO[t][0] for t in re.findall(r"[a-z][a-z0-9]*", n.ops[0].lower()) if t in REG_INFO}
+                    if jmp_roots & tainted:
+                        matched = True
+                        break
+                elif n.mnemonic in ("add", "sub", "lea", "mov", "movsxd", "movzx") and len(n.ops) == 2:
+                    d0 = n.ops[0].strip().lower()
+                    d_root = REG_INFO[d0][0] if d0 in REG_INFO else None
+                    rhs_roots = {REG_INFO[t][0] for t in re.findall(r"[a-z][a-z0-9]*", n.ops[1].lower()) if t in REG_INFO}
+                    if n.mnemonic in ("add", "sub") and d_root in tainted:
+                        continue
+                    if d_root is not None:
+                        if rhs_roots & tainted:
+                            tainted.add(d_root)
+                        else:
+                            tainted.discard(d_root)
+            if matched:
                 jt_vas.add((base + disp) if fmt == "pe64" else disp)
     if not jt_vas:
         return funcs
@@ -260,6 +279,34 @@ def _prune_inline_jump_tables(funcs: List[LiftedFunc], base: int, fmt: str) -> L
                 fn.insns = insns[:cut]
                 break
     return funcs
+
+
+def _find_pic_jt_by_lea(insns: List[Insn], in_exec) -> Dict[int, int]:
+    """Map RIP-relative `lea reg, [rip+disp]` instruction addresses to inline jump-table VAs."""
+    pic_jt: Dict[int, int] = {}
+    for _i, insn in enumerate(insns):
+        if insn.mnemonic == "lea" and len(insn.ops) == 2 and "[rip" in insn.ops[1]:
+            m_rip = re.search(r"\[rip\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\]", insn.ops[1])
+            if not m_rip:
+                continue
+            disp = int(m_rip.group(2), 0)
+            if m_rip.group(1) == "-":
+                disp = -disp
+            t = insn.next_addr + disp
+            if not in_exec(t):
+                continue
+            reg = insn.ops[0].strip().lower()
+            for nxt in insns[_i + 1 : _i + 5]:
+                if (
+                    nxt.mnemonic in ("movsxd", "mov", "movzx")
+                    and len(nxt.ops) == 2
+                    and "[" in nxt.ops[1]
+                    and "*" in nxt.ops[1]
+                    and re.search(rf"\b{re.escape(reg)}\b", nxt.ops[1].lower())
+                ):
+                    pic_jt[insn.addr] = t
+                    break
+    return pic_jt
 
 
 def disassemble_module(
@@ -352,7 +399,7 @@ def disassemble_module(
                 prefix, mnem, ops = parse_insn_text(text)
                 # Shift direct PC-relative branch/call immediates when rebasing PE64.
                 if shift and ops and (
-                    mnem in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
+                    mnem in ("call", "jmp", "jcxz", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
                     or (mnem.startswith("j") and mnem[1:] in CC_EXPR)
                 ):
                     t = parse_imm(ops[0])
@@ -391,29 +438,7 @@ def disassemble_module(
                 return hi
         return hi_code
 
-    pic_jt_by_lea: Dict[int, int] = {}
-    for _i, insn in enumerate(all_insns):
-        if insn.mnemonic == "lea" and len(insn.ops) == 2 and "[rip" in insn.ops[1]:
-            m_rip = re.search(r"\[rip\s*([+-])\s*(0x[0-9a-fA-F]+|\d+)\]", insn.ops[1])
-            if not m_rip:
-                continue
-            disp = int(m_rip.group(2), 0)
-            if m_rip.group(1) == "-":
-                disp = -disp
-            t = insn.next_addr + disp
-            if not _in_exec(t):
-                continue
-            reg = insn.ops[0].strip().lower()
-            for nxt in all_insns[_i + 1 : _i + 5]:
-                if (
-                    nxt.mnemonic in ("movsxd", "mov", "movzx")
-                    and len(nxt.ops) == 2
-                    and "[" in nxt.ops[1]
-                    and "*" in nxt.ops[1]
-                    and re.search(rf"\b{re.escape(reg)}\b", nxt.ops[1].lower())
-                ):
-                    pic_jt_by_lea[insn.addr] = t
-                    break
+    pic_jt_by_lea = _find_pic_jt_by_lea(all_insns, _in_exec)
     pic_jt_vals = set(pic_jt_by_lea.values())
 
     want_roots = {r for r in code_roots if _in_exec(r)}
@@ -508,7 +533,7 @@ def disassemble_module(
                         break
                     prefix, mnem, ops = parse_insn_text(text)
                     if shift and ops and (
-                        mnem in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
+                        mnem in ("call", "jmp", "jcxz", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
                         or (mnem.startswith("j") and mnem[1:] in CC_EXPR)
                     ):
                         t = parse_imm(ops[0])
@@ -636,7 +661,7 @@ def disassemble_module(
             local = {ins.addr for ins in fn.insns}
             for ins in fn.insns:
                 if ins.ops and (
-                    ins.mnemonic in ("jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
+                    ins.mnemonic in ("jmp", "jcxz", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
                     or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)
                 ):
                     t = parse_imm(ins.ops[0])
@@ -696,6 +721,7 @@ def parse_mem(op: str, next_rip: int) -> Optional[Tuple[Optional[int], str]]:
     # Tokenize by + and - keeping sign
     tokens = _MEM_TOK_RE.findall(inner.replace(" ", ""))
     terms = []
+    addr32 = False
     for tok in tokens:
         sign = ""
         if tok[0] in "+-":
@@ -706,22 +732,33 @@ def parse_mem(op: str, next_rip: int) -> Optional[Tuple[Optional[int], str]]:
         if "*" in tok:
             lhs, rhs = tok.split("*", 1)
             if lhs in ("riz", "eiz") or rhs in ("riz", "eiz"):
+                if "eiz" in (lhs, rhs):
+                    addr32 = True
                 term = "0ULL"
             elif lhs in REG_INFO:
+                if REG_INFO[lhs][1] == 32:
+                    addr32 = True
                 r = reg_read_expr(lhs)
                 scale = int(rhs, 0)
                 term = f"((uint64_t)({r}) * {scale}ULL)"
             else:
+                if rhs in REG_INFO and REG_INFO[rhs][1] == 32:
+                    addr32 = True
                 r = reg_read_expr(rhs)
                 scale = int(lhs, 0)
                 term = f"((uint64_t)({r}) * {scale}ULL)"
         elif tok in ("riz", "eiz"):
+            if tok == "eiz":
+                addr32 = True
             term = "0ULL"
         elif tok == "rip":
             term = f"0x{next_rip:x}ULL"
         elif tok == "eip":
+            addr32 = True
             term = f"0x{next_rip & 0xFFFFFFFF:x}ULL"
         elif tok in REG_INFO:
+            if REG_INFO[tok][1] == 32:
+                addr32 = True
             term = f"(uint64_t)({reg_read_expr(tok)})"
         else:
             val = int(tok, 0)
@@ -733,6 +770,8 @@ def parse_mem(op: str, next_rip: int) -> Optional[Tuple[Optional[int], str]]:
             terms.append(f" {'-' if sign == '-' else '+'} {term}")
 
     expr = "".join(terms) if terms else "0ULL"
+    if addr32:
+        expr = f"(uint64_t)(uint32_t)({expr})"
     return width, f"({seg_prefix}({expr}))"
 
 
@@ -861,6 +900,34 @@ def read_xmm128(op: str, next_rip: int) -> str:
     if m is not None:
         return f"R128({m[1]})"
     raise ValueError(f"bad xmm128 op: {op}")
+
+
+_CMP_PREDS = {
+    "eq": "(_a == _b)", "eq_oq": "(_a == _b)",
+    "lt": "(_a < _b)", "lt_os": "(_a < _b)", "lt_oq": "(_a < _b)",
+    "le": "(_a <= _b)", "le_os": "(_a <= _b)", "le_oq": "(_a <= _b)",
+    "unord": "(isnan(_a) || isnan(_b))", "unord_q": "(isnan(_a) || isnan(_b))", "unord_s": "(isnan(_a) || isnan(_b))",
+    "neq": "!(_a == _b)", "neq_uq": "!(_a == _b)", "neq_us": "!(_a == _b)",
+    "nlt": "!(_a < _b)", "nlt_us": "!(_a < _b)", "nlt_uq": "!(_a < _b)",
+    "nle": "!(_a <= _b)", "nle_us": "!(_a <= _b)", "nle_uq": "!(_a <= _b)",
+    "ord": "(!isnan(_a) && !isnan(_b))", "ord_q": "(!isnan(_a) && !isnan(_b))", "ord_s": "(!isnan(_a) && !isnan(_b))",
+    "eq_uq": "(isnan(_a) || isnan(_b) || _a == _b)", "eq_us": "(isnan(_a) || isnan(_b) || _a == _b)", "eq_os": "(_a == _b)",
+    "nge": "!(_a >= _b)", "nge_us": "!(_a >= _b)", "nge_uq": "!(_a >= _b)",
+    "ngt": "!(_a > _b)", "ngt_us": "!(_a > _b)", "ngt_uq": "!(_a > _b)",
+    "false": "0", "false_oq": "0", "false_os": "0",
+    "neq_oq": "(!isnan(_a) && !isnan(_b) && _a != _b)", "neq_os": "(!isnan(_a) && !isnan(_b) && _a != _b)",
+    "ge": "(_a >= _b)", "ge_os": "(_a >= _b)", "ge_oq": "(_a >= _b)",
+    "gt": "(_a > _b)", "gt_os": "(_a > _b)", "gt_oq": "(_a > _b)",
+    "true": "1", "true_uq": "1", "true_us": "1",
+}
+_CMP_PREDS_32 = [
+    _CMP_PREDS[k] for k in (
+        "eq_oq", "lt_os", "le_os", "unord_q", "neq_uq", "nlt_us", "nle_us", "ord_q",
+        "eq_uq", "nge_us", "ngt_us", "false_oq", "neq_oq", "ge_os", "gt_os", "true_uq",
+        "eq_os", "lt_oq", "le_oq", "unord_s", "neq_us", "nlt_uq", "nle_uq", "ord_s",
+        "eq_us", "nge_uq", "ngt_uq", "false_os", "neq_os", "ge_oq", "gt_oq", "true_us",
+    )
+]
 
 
 def lift_sse(insn: Insn) -> Optional[str]:
@@ -1386,26 +1453,14 @@ def lift_sse(insn: Insn) -> Optional[str]:
         if mm is not None:
             return f"{{ Xmm128 _s; memset(&_s, 0, 16); memcpy(&_s, (const void *)RT_PTR({mm[1]}), {nbytes}); Xmm128 _r; memset(&_r, 0, 16); for (int _i=0; _i<{cnt}; _i++) _r.{df}[_i] = (uint64_t)({cast_t})_s.{sf}[_i]; {d} = _r; }}"
         return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}; Xmm128 _r; memset(&_r, 0, 16); for (int _i=0; _i<{cnt}; _i++) _r.{df}[_i] = (uint64_t)({cast_t})_s.{sf}[_i]; {d} = _r; }}"
-    cmp_preds = {
-        "eq": "(_a == _b)", "eq_oq": "(_a == _b)",
-        "lt": "(_a < _b)", "lt_os": "(_a < _b)", "lt_oq": "(_a < _b)",
-        "le": "(_a <= _b)", "le_os": "(_a <= _b)", "le_oq": "(_a <= _b)",
-        "unord": "(isnan(_a) || isnan(_b))", "unord_q": "(isnan(_a) || isnan(_b))", "unord_s": "(isnan(_a) || isnan(_b))",
-        "neq": "!(_a == _b)", "neq_uq": "!(_a == _b)", "neq_us": "!(_a == _b)",
-        "nlt": "!(_a < _b)", "nlt_us": "!(_a < _b)", "nlt_uq": "!(_a < _b)",
-        "nle": "!(_a <= _b)", "nle_us": "!(_a <= _b)", "nle_uq": "!(_a <= _b)",
-        "ord": "(!isnan(_a) && !isnan(_b))", "ord_q": "(!isnan(_a) && !isnan(_b))", "ord_s": "(!isnan(_a) && !isnan(_b))",
-        "eq_uq": "(isnan(_a) || isnan(_b) || _a == _b)", "eq_us": "(isnan(_a) || isnan(_b) || _a == _b)", "eq_os": "(_a == _b)",
-        "nge": "!(_a >= _b)", "nge_us": "!(_a >= _b)", "nge_uq": "!(_a >= _b)",
-        "ngt": "!(_a > _b)", "ngt_us": "!(_a > _b)", "ngt_uq": "!(_a > _b)",
-        "false": "0", "false_oq": "0", "false_os": "0",
-        "neq_oq": "(!isnan(_a) && !isnan(_b) && _a != _b)", "neq_os": "(!isnan(_a) && !isnan(_b) && _a != _b)",
-        "ge": "(_a >= _b)", "ge_os": "(_a >= _b)", "ge_oq": "(_a >= _b)",
-        "gt": "(_a > _b)", "gt_os": "(_a > _b)", "gt_oq": "(_a > _b)",
-        "true": "1", "true_uq": "1", "true_us": "1",
-    }
-    if m.startswith("cmp") and len(m) >= 7 and m[-2:] in ("ps", "pd", "ss", "sd") and m[3:-2] in cmp_preds:
-        pred = cmp_preds[m[3:-2]]
+    pred = None
+    if m.startswith("cmp") and len(m) >= 7 and m[-2:] in ("ps", "pd", "ss", "sd") and m[3:-2] in _CMP_PREDS:
+        pred = _CMP_PREDS[m[3:-2]]
+    elif m in ("cmpps", "cmppd", "cmpss", "cmpsd") and len(ops) == 3 and ops[0] in REG_INFO and REG_INFO[ops[0]][2] == "xmm":
+        imm = parse_imm(ops[2])
+        if imm is not None:
+            pred = _CMP_PREDS_32[imm & 31]
+    if pred is not None:
         suf = m[-2:]
         d = f"c->{REG_INFO[ops[0]][0]}"
         if suf == "ps":
@@ -1797,13 +1852,17 @@ def lift_avx512(insn: Insn) -> Optional[str]:
         return " ".join(lines)
 
     # FMA3 on ZMM or masked
-    if re.match(r"^vfn?m(?:add|sub)(?:132|213|231)p[sd]$", m) and len(cops) == 3 and dst_raw in REG_INFO:
+    fm = re.match(r"^(vfmaddsub|vfmsubadd|vfn?m(?:add|sub))(132|213|231)p([sd])$", m)
+    if fm and len(cops) == 3 and dst_raw in REG_INFO:
+        base_f, ord_s, suf_c = fm.group(1), fm.group(2), fm.group(3)
         di, nc = _evex_nchunks(dst_raw)
-        is_pd = m.endswith("pd")
+        is_pd = suf_c == "d"
         fld, per, eb = ("df", 2, 64) if is_pd else ("f", 4, 32)
-        neg = m.startswith("vfnm")
-        sub = "sub" in m
-        ord_s = "132" if "132" in m else ("213" if "213" in m else "231")
+        fn = "fma" if is_pd else "fmaf"
+        neg = base_f.startswith("vfnm")
+        is_addsub = base_f == "vfmaddsub"
+        is_subadd = base_f == "vfmsubadd"
+        is_sub = base_f in ("vfmsub", "vfnmsub")
         asrc = _evex_read_chunks(dst_raw, nc, nr, eb)
         bsrc = _evex_read_chunks(cops[1], nc, nr, eb)
         csrc = _evex_read_chunks(cops[2], nc, nr, eb)
@@ -1818,8 +1877,15 @@ def lift_avx512(insn: Insn) -> Optional[str]:
                 p1, p2, addend = f"_y{k}.{fld}[_i]", f"_x{k}.{fld}[_i]", f"_z{k}.{fld}[_i]"
             else:
                 p1, p2, addend = f"_y{k}.{fld}[_i]", f"_z{k}.{fld}[_i]", f"_x{k}.{fld}[_i]"
-            prod = f"(-({p1} * {p2}))" if neg else f"({p1} * {p2})"
-            val_e = f"{prod} {'-' if sub else '+'} {addend}"
+            if neg:
+                p1 = f"-({p1})"
+            if is_addsub:
+                addend = f"((_i & 1) ? ({addend}) : -({addend}))"
+            elif is_subadd:
+                addend = f"((_i & 1) ? -({addend}) : ({addend}))"
+            elif is_sub:
+                addend = f"-({addend})"
+            val_e = f"{fn}({p1}, {p2}, {addend})"
             cond = f"if ((_km >> ({k * per} + _i)) & 1ULL) " if mask_k is not None else ""
             lines.append(f"for (int _i=0; _i<{per}; _i++) {cond}_r{k}.{fld}[_i] = {val_e};")
             lines.append(f"c->{_AV512_CHUNKS[k]}[{di}] = _r{k};")
@@ -1857,35 +1923,50 @@ def lift_avx512(insn: Insn) -> Optional[str]:
         lines.append(_evex_clear_upper(di, nc) + " }")
         return " ".join(lines)
 
-    # Compare / Test to opmask register k0..k7 (vpcmpeq*, vpcmpgt*, vpcmp*, vptestm*, vptestnm*)
+    # Compare / Test to opmask register k0..k7 (vpcmpeq*, vpcmpgt*, vpcmp*, vcmp*p{s,d}, vptestm*, vptestnm*)
     if dst_raw in REG_INFO and REG_INFO[dst_raw][2] == "kreg" and len(cops) >= 3:
         ki = int(dst_raw[1:])
         s1_c = re.sub(r"\{[^}]*\}", "", cops[1]).strip()
         if s1_c in REG_INFO and REG_INFO[s1_c][2] in ("xmm", "ymm", "zmm"):
             _, nc = _evex_nchunks(s1_c)
-            eb = 8 if m.endswith("b") or m.endswith("ub") else (16 if m.endswith("w") or m.endswith("uw") else (64 if m.endswith("q") or m.endswith("uq") or m.endswith("pd") else 32))
-            is_uns = m.endswith("ub") or m.endswith("uw") or m.endswith("ud") or m.endswith("uq")
-            fld, per = {8: ("b" if is_uns else "sb", 16), 16: ("w" if is_uns else "sw", 8),
-                        32: ("d" if is_uns else "sd", 4), 64: ("q" if is_uns else "sq", 2)}[eb]
-            asrc = _evex_read_chunks(cops[1], nc, nr, eb)
-            bsrc = _evex_read_chunks(cops[2], nc, nr, eb)
-            cond_expr = None
-            if m.startswith("vpcmpeq"):
-                cond_expr = "_a == _b"
-            elif m.startswith("vpcmpgt"):
-                cond_expr = "_a > _b"
-            elif m.startswith("vptestnm"):
-                cond_expr = "((_a & _b) == 0)"
-            elif m.startswith("vptestm"):
-                cond_expr = "((_a & _b) != 0)"
-            elif m.startswith("vpcmp") and len(cops) >= 4:
-                imm = (parse_imm(cops[3]) or 0) & 7
-                cond_expr = ["_a == _b", "_a < _b", "_a <= _b", "0", "_a != _b", "_a >= _b", "_a > _b", "1"][imm]
+            is_fp_cmp = m.startswith("vcmp") and m.endswith(("ps", "pd"))
+            if is_fp_cmp:
+                is_pd = m.endswith("pd")
+                eb, fld, per, ct = (64, "df", 2, "double") if is_pd else (32, "f", 4, "float")
+                pred_name = m[4:-2]
+                if not pred_name and len(cops) >= 4:
+                    imm = parse_imm(cops[3])
+                    cond_expr = _CMP_PREDS_32[imm & 31] if imm is not None else None
+                else:
+                    cond_expr = _CMP_PREDS.get(pred_name)
+            else:
+                eb = 8 if m.endswith("b") or m.endswith("ub") else (16 if m.endswith("w") or m.endswith("uw") else (64 if m.endswith("q") or m.endswith("uq") else 32))
+                is_uns = m.endswith("ub") or m.endswith("uw") or m.endswith("ud") or m.endswith("uq")
+                fld, per = {8: ("b" if is_uns else "sb", 16), 16: ("w" if is_uns else "sw", 8),
+                            32: ("d" if is_uns else "sd", 4), 64: ("q" if is_uns else "sq", 2)}[eb]
+                ct = "uint64_t" if is_uns else "int64_t"
+                _vpcmp_preds = {
+                    "eq": "_a == _b", "lt": "_a < _b", "le": "_a <= _b", "false": "0",
+                    "neq": "_a != _b", "nlt": "_a >= _b", "nle": "_a > _b", "true": "1",
+                    "gt": "_a > _b", "ge": "_a >= _b",
+                }
+                cond_expr = None
+                pm_cmp = re.match(r"^vpcmp(eq|lt|le|false|neq|nlt|nle|true|gt|ge)u?[bwdq]$", m)
+                if pm_cmp and len(cops) == 3:
+                    cond_expr = _vpcmp_preds[pm_cmp.group(1)]
+                elif m.startswith("vptestnm"):
+                    cond_expr = "((_a & _b) == 0)"
+                elif m.startswith("vptestm"):
+                    cond_expr = "((_a & _b) != 0)"
+                elif m.startswith("vpcmp") and len(cops) >= 4:
+                    imm = (parse_imm(cops[3]) or 0) & 7
+                    cond_expr = ["_a == _b", "_a < _b", "_a <= _b", "0", "_a != _b", "_a >= _b", "_a > _b", "1"][imm]
             if cond_expr is not None:
+                asrc = _evex_read_chunks(cops[1], nc, nr, eb)
+                bsrc = _evex_read_chunks(cops[2], nc, nr, eb)
                 lines = ["{ uint64_t _out = 0;"]
                 if mask_k is not None:
                     lines.append(f"uint64_t _km = c->kreg[{mask_k}];")
-                ct = "uint64_t" if is_uns else "int64_t"
                 for k in range(nc):
                     lines.append(f"Xmm128 _a{k} = {asrc[k]}, _b{k} = {bsrc[k]};")
                     km_chk = f"((_km >> ({k * per} + _i)) & 1ULL) && " if mask_k is not None else ""
@@ -1916,49 +1997,77 @@ def lift_avx512(insn: Insn) -> Optional[str]:
         lines.append(f"c->kreg[{ki}] = _out; }}")
         return " ".join(lines)
 
-    # vextracti32x4 / vextractf32x4 / vextracti64x4 / vextractf64x4
+    # vextracti32x4 / vextractf32x4 / vextracti64x2 / vextractf64x2 / *64x4 / *32x8
+    def _evex_write_masked(di: int, nc: int, eb: int, fld: str, per: int) -> List[str]:
+        if mask_k is None:
+            return [f"c->{_AV512_CHUNKS[k]}[{di}] = _r{k};" for k in range(nc)]
+        out = [f"uint64_t _km = c->kreg[{mask_k}];"]
+        for k in range(nc):
+            init = "((Xmm128){0})" if zeroing else f"c->{_AV512_CHUNKS[k]}[{di}]"
+            out.append(f"Xmm128 _d{k} = {init};")
+            out.append(f"for (int _i=0; _i<{per}; _i++) if ((_km >> ({k * per} + _i)) & 1ULL) _d{k}.{fld}[_i] = _r{k}.{fld}[_i];")
+            out.append(f"c->{_AV512_CHUNKS[k]}[{di}] = _d{k};")
+        return out
+
     if m in ("vextracti32x4", "vextractf32x4", "vextracti64x2", "vextractf64x2") and len(cops) == 3:
         si, _ = _evex_nchunks(cops[1])
         imm = (parse_imm(cops[2]) or 0) & 3
+        eb, fld, per = (64, "q", 2) if "64x2" in m else (32, "d", 4)
         src_c = f"c->{_AV512_CHUNKS[imm]}[{si}]"
         if dst_raw in REG_INFO:
             di = int(dst_raw[3:])
-            return f"{{ c->xmm[{di}] = {src_c}; {_evex_clear_upper(di, 1)} }}"
+            lines = [f"{{ Xmm128 _r0 = {src_c};"] + _evex_write_masked(di, 1, eb, fld, per) + [_evex_clear_upper(di, 1), "}"]
+            return " ".join(lines)
         mm = parse_mem(dst_raw, nr)
         if mm is not None:
-            return f"W128({mm[1]}, {src_c});"
+            if mask_k is None:
+                return f"W128({mm[1]}, {src_c});"
+            return (
+                f"{{ uint64_t _a = {mm[1]}, _km = c->kreg[{mask_k}]; Xmm128 _r0 = {src_c}; "
+                f"for (int _i=0; _i<{per}; _i++) if ((_km >> _i) & 1ULL) W{eb}(_a + (uint64_t)_i * {eb // 8}ULL, _r0.{fld}[_i]); }}"
+            )
     if m in ("vextracti64x4", "vextractf64x4", "vextracti32x8", "vextractf32x8") and len(cops) == 3:
         si, _ = _evex_nchunks(cops[1])
         hi = (parse_imm(cops[2]) or 0) & 1
+        eb, fld, per = (64, "q", 2) if "64x4" in m else (32, "d", 4)
         c0 = f"c->{_AV512_CHUNKS[hi * 2]}[{si}]"
         c1 = f"c->{_AV512_CHUNKS[hi * 2 + 1]}[{si}]"
         if dst_raw in REG_INFO:
             di = int(dst_raw[3:])
-            return f"{{ Xmm128 _l = {c0}, _h = {c1}; c->xmm[{di}] = _l; c->ymm_hi[{di}] = _h; {_evex_clear_upper(di, 2)} }}"
+            lines = [f"{{ Xmm128 _r0 = {c0}, _r1 = {c1};"] + _evex_write_masked(di, 2, eb, fld, per) + [_evex_clear_upper(di, 2), "}"]
+            return " ".join(lines)
         mm = parse_mem(dst_raw, nr)
         if mm is not None:
-            return f"{{ uint64_t _a = {mm[1]}; W128(_a, {c0}); W128(_a + 16ULL, {c1}); }}"
+            if mask_k is None:
+                return f"{{ uint64_t _a = {mm[1]}; W128(_a, {c0}); W128(_a + 16ULL, {c1}); }}"
+            return (
+                f"{{ uint64_t _a = {mm[1]}, _km = c->kreg[{mask_k}]; Xmm128 _r0 = {c0}, _r1 = {c1}; "
+                f"for (int _i=0; _i<{per}; _i++) if ((_km >> _i) & 1ULL) W{eb}(_a + (uint64_t)_i * {eb // 8}ULL, _r0.{fld}[_i]); "
+                f"for (int _i=0; _i<{per}; _i++) if ((_km >> ({per} + _i)) & 1ULL) W{eb}(_a + 16ULL + (uint64_t)_i * {eb // 8}ULL, _r1.{fld}[_i]); }}"
+            )
 
-    # vinserti32x4 / vinsertf32x4 / vinserti64x4 / vinsertf64x4
+    # vinserti32x4 / vinsertf32x4 / vinserti64x2 / vinsertf64x2 / *64x4 / *32x8
     if m in ("vinserti32x4", "vinsertf32x4", "vinserti64x2", "vinsertf64x2") and len(cops) == 4 and dst_raw in REG_INFO:
         di, nc = _evex_nchunks(dst_raw)
-        asrc = _evex_read_chunks(cops[1], nc, nr, 32)
-        ins_e = _evex_read_chunks(cops[2], 1, nr, 32)[0]
+        eb, fld, per = (64, "q", 2) if "64x2" in m else (32, "d", 4)
+        asrc = _evex_read_chunks(cops[1], nc, nr, eb)
+        ins_e = _evex_read_chunks(cops[2], 1, nr, eb)[0]
         imm = (parse_imm(cops[3]) or 0) & (nc - 1)
         lines = ["{"] + [f"Xmm128 _r{k} = {asrc[k]};" for k in range(nc)] + [f"_r{imm} = {ins_e};"]
-        lines += [f"c->{_AV512_CHUNKS[k]}[{di}] = _r{k};" for k in range(nc)] + [_evex_clear_upper(di, nc), "}"]
+        lines += _evex_write_masked(di, nc, eb, fld, per) + [_evex_clear_upper(di, nc), "}"]
         return " ".join(lines)
     if m in ("vinserti64x4", "vinsertf64x4", "vinserti32x8", "vinsertf32x8") and len(cops) == 4 and dst_raw in REG_INFO:
         di, nc = _evex_nchunks(dst_raw)
-        asrc = _evex_read_chunks(cops[1], nc, nr, 64)
-        ins_e = _evex_read_chunks(cops[2], 2, nr, 64)
+        eb, fld, per = (64, "q", 2) if "64x4" in m else (32, "d", 4)
+        asrc = _evex_read_chunks(cops[1], nc, nr, eb)
+        ins_e = _evex_read_chunks(cops[2], 2, nr, eb)
         hi = (parse_imm(cops[3]) or 0) & 1
         lines = ["{"] + [f"Xmm128 _r{k} = {asrc[k]};" for k in range(nc)]
         lines += [f"_r{hi * 2} = {ins_e[0]}; _r{hi * 2 + 1} = {ins_e[1]};"]
-        lines += [f"c->{_AV512_CHUNKS[k]}[{di}] = _r{k};" for k in range(nc)] + [_evex_clear_upper(di, nc), "}"]
+        lines += _evex_write_masked(di, nc, eb, fld, per) + [_evex_clear_upper(di, nc), "}"]
         return " ".join(lines)
 
-    # vpermq / vpermpd / vpermd / vpermps on ZMM
+    # vpermq / vpermpd on ZMM
     if m in ("vpermq", "vpermpd") and len(cops) == 3 and dst_raw in REG_INFO and dst_raw.startswith("zmm"):
         di = int(dst_raw[3:])
         srcs = _evex_read_chunks(cops[1], 4, nr, 64)
@@ -1967,10 +2076,30 @@ def lift_avx512(insn: Insn) -> Optional[str]:
             lines = ["{"] + [f"Xmm128 _s{k} = {srcs[k]};" for k in range(4)]
             for half in (0, 2):
                 lines.append(f"uint64_t _q{half}[4] = {{ _s{half}.q[0], _s{half}.q[1], _s{half+1}.q[0], _s{half+1}.q[1] }};")
-                lines.append(f"c->{_AV512_CHUNKS[half]}[{di}].q[0] = _q{half}[{imm & 3}]; c->{_AV512_CHUNKS[half]}[{di}].q[1] = _q{half}[{(imm >> 2) & 3}];")
-                lines.append(f"c->{_AV512_CHUNKS[half+1]}[{di}].q[0] = _q{half}[{(imm >> 4) & 3}]; c->{_AV512_CHUNKS[half+1]}[{di}].q[1] = _q{half}[{(imm >> 6) & 3}];")
-            lines.append("}")
+                lines.append(f"Xmm128 _r{half} = {{ .q = {{ _q{half}[{imm & 3}], _q{half}[{(imm >> 2) & 3}] }} }};")
+                lines.append(f"Xmm128 _r{half+1} = {{ .q = {{ _q{half}[{(imm >> 4) & 3}], _q{half}[{(imm >> 6) & 3}] }} }};")
+            lines += _evex_write_masked(di, 4, 64, "q", 2) + ["}"]
             return " ".join(lines)
+
+    # vpdpbusd (AVX-VNNI / AVX-512 VNNI): u8 * s8 dot product accumulated into i32 lanes
+    if m == "vpdpbusd" and len(cops) == 3 and dst_raw in REG_INFO and REG_INFO[dst_raw][2] in ("xmm", "ymm", "zmm"):
+        di, nc = _evex_nchunks(dst_raw)
+        asrc = _evex_read_chunks(cops[1], nc, nr, 32)
+        bsrc = _evex_read_chunks(cops[2], nc, nr, 32)
+        lines = ["{"]
+        if mask_k is not None:
+            lines.append(f"uint64_t _km = c->kreg[{mask_k}];")
+        for k in range(nc):
+            lines.append(f"Xmm128 _a{k} = {asrc[k]}, _b{k} = {bsrc[k]}, _p{k} = c->{_AV512_CHUNKS[k]}[{di}], _r{k} = {'((Xmm128){0})' if (mask_k is not None and zeroing) else f'_p{k}'};")
+            cond = f"if ((_km >> ({k * 4} + _i)) & 1ULL) " if mask_k is not None else ""
+            lines.append(
+                f"for (int _i=0; _i<4; _i++) {cond}{{ int32_t _acc = 0; "
+                f"for (int _j=0; _j<4; _j++) _acc += (int32_t)_a{k}.b[4*_i+_j] * (int32_t)_b{k}.sb[4*_i+_j]; "
+                f"_r{k}.d[_i] = _p{k}.d[_i] + (uint32_t)_acc; }}"
+            )
+            lines.append(f"c->{_AV512_CHUNKS[k]}[{di}] = _r{k};")
+        lines.append(_evex_clear_upper(di, nc) + " }")
+        return " ".join(lines)
     return None
 
 
@@ -2026,14 +2155,16 @@ def lift_mmx(insn: Insn) -> Optional[str]:
         return f"{{ Xmm128 _s = {_mm_vec(ops[1])}; c->xmm[{di}].f[0] = (float)_s.sd[0]; c->xmm[{di}].f[1] = (float)_s.sd[1]; }}"
     if m in ("cvtps2pi", "cvttps2pi"):
         di = int(ops[0][2:])
-        fn = "(int32_t)truncf" if m == "cvttps2pi" else "(int32_t)lrintf"
-        return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}, _r = {{0}}; _r.sd[0] = {fn}(_s.f[0]); _r.sd[1] = {fn}(_s.f[1]); c->mm[{di}] = _r.q[0]; }}"
+        fn = "f_cvtt_i32" if m == "cvttps2pi" else "f_cvt_i32"
+        mm = parse_mem(ops[1], nr)
+        src_e = f"((Xmm128){{ .q = {{ R64({mm[1]}), 0 }} }})" if mm is not None else read_xmm128(ops[1], nr)
+        return f"{{ Xmm128 _s = {src_e}, _r = {{0}}; _r.sd[0] = {fn}(_s.f[0]); _r.sd[1] = {fn}(_s.f[1]); c->mm[{di}] = _r.q[0]; }}"
     if m == "cvtpi2pd":
         di = int(ops[0][3:])
         return f"{{ Xmm128 _s = {_mm_vec(ops[1])}; c->xmm[{di}].df[0] = (double)_s.sd[0]; c->xmm[{di}].df[1] = (double)_s.sd[1]; }}"
     if m in ("cvtpd2pi", "cvttpd2pi"):
         di = int(ops[0][2:])
-        fn = "(int32_t)trunc" if m == "cvttpd2pi" else "(int32_t)lrint"
+        fn = "f_cvtt_i32" if m == "cvttpd2pi" else "f_cvt_i32"
         return f"{{ Xmm128 _s = {read_xmm128(ops[1], nr)}, _r = {{0}}; _r.sd[0] = {fn}(_s.df[0]); _r.sd[1] = {fn}(_s.df[1]); c->mm[{di}] = _r.q[0]; }}"
 
     if ops[0] not in REG_INFO or REG_INFO[ops[0]][2] != "mm":
@@ -2137,7 +2268,7 @@ def lift_mmx(insn: Insn) -> Optional[str]:
 
 def lift_avx(insn: Insn) -> Optional[str]:
     """Lift VEX-encoded AVX / AVX2 / FMA instructions (128-bit XMM with zero-extend + 256-bit YMM)."""
-    m, ops, nr = insn.mnemonic, insn.ops, insn.next_addr
+    m, ops = insn.mnemonic, insn.ops
     if m.startswith("k"):
         return lift_avx512(insn)
     if not m.startswith("v"):
@@ -2149,11 +2280,28 @@ def lift_avx(insn: Insn) -> Optional[str]:
     if any("{" in o or "zmm" in o.lower() or (o in REG_INFO and REG_INFO[o][2] == "kreg") for o in ops) or m in (
         "vmovdqu8", "vmovdqu16", "vmovdqu32", "vmovdqu64", "vmovdqa32", "vmovdqa64",
         "vpxord", "vpxorq", "vpord", "vporq", "vpandd", "vpandq", "vpandnd", "vpandnq",
-        "vpmullq", "vextracti32x4", "vextractf32x4", "vextracti64x4", "vextractf64x4",
-        "vinserti32x4", "vinsertf32x4", "vinserti64x4", "vinsertf64x4",
+        "vpmullq", "vextracti32x4", "vextractf32x4", "vextracti64x2", "vextractf64x2", "vextracti64x4", "vextractf64x4",
+        "vinserti32x4", "vinsertf32x4", "vinserti64x2", "vinsertf64x2", "vinserti64x4", "vinsertf64x4",
         "vpmovm2b", "vpmovm2w", "vpmovm2d", "vpmovm2q", "vpmovb2m", "vpmovw2m", "vpmovd2m", "vpmovq2m",
+        "vpdpbusd",
     ):
         return lift_avx512(insn)
+    code = _lift_avx_vex(insn)
+    if code is None:
+        return None
+    if m in ("vpcmpistrm", "vpcmpestrm"):
+        return f"{{ {code} memset(&c->zmm_hi2[0], 0, 16); memset(&c->zmm_hi3[0], 0, 16); }}"
+    if m not in (
+        "vcomiss", "vucomiss", "vcomisd", "vucomisd", "vptest", "vtestps", "vtestpd",
+        "vpcmpistri", "vpcmpestri", "vstmxcsr", "vldmxcsr",
+    ) and ops and ops[0] in REG_INFO and REG_INFO[ops[0]][2] in ("xmm", "ymm"):
+        di = int(ops[0][3:])
+        return f"{{ {code} memset(&c->zmm_hi2[{di}], 0, 16); memset(&c->zmm_hi3[{di}], 0, 16); }}"
+    return code
+
+
+def _lift_avx_vex(insn: Insn) -> Optional[str]:
+    m, ops, nr = insn.mnemonic, insn.ops, insn.next_addr
 
     # 128/256-bit vector moves
     if m in ("vmovdqu", "vmovdqa", "vmovntdq", "vmovntdqa", "vlddqu", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovntps", "vmovntpd"):
@@ -2724,9 +2872,9 @@ def lift_avx(insn: Insn) -> Optional[str]:
             )
         if not is_ymm:
             lines.append(f"memset(&c->ymm_hi[{di}], 0, 16);")
-            lines.append(f"memset(&c->xmm[{mi}], 0, 16); memset(&c->ymm_hi[{mi}], 0, 16);")
+            lines.append(f"memset(&c->xmm[{mi}], 0, 16); memset(&c->ymm_hi[{mi}], 0, 16); memset(&c->zmm_hi2[{mi}], 0, 16); memset(&c->zmm_hi3[{mi}], 0, 16);")
         else:
-            lines.append(f"memset(&c->xmm[{mi}], 0, 16); memset(&c->ymm_hi[{mi}], 0, 16);")
+            lines.append(f"memset(&c->xmm[{mi}], 0, 16); memset(&c->ymm_hi[{mi}], 0, 16); memset(&c->zmm_hi2[{mi}], 0, 16); memset(&c->zmm_hi3[{mi}], 0, 16);")
         if m in ("vgatherqps", "vpgatherqd") and not idx_is_ymm:
             lines.append(f"c->xmm[{di}].q[1] = 0;")
         lines.append("}")
@@ -2816,7 +2964,7 @@ def lift_avx(insn: Insn) -> Optional[str]:
     if m in ("vcvtpd2dq", "vcvttpd2dq") and ((ops[1] in REG_INFO and REG_INFO[ops[1]][2] == "ymm") or "ymmword" in ops[1]):
         di = int(ops[0][3:])
         s_lo, s_hi = _read_ymm_pair(ops[1], nr)
-        cv = "(int32_t)" if m == "vcvttpd2dq" else "(int32_t)llrint"
+        cv = "f_cvtt_i32" if m == "vcvttpd2dq" else "f_cvt_i32"
         return (
             f"{{ Xmm128 _sl = {s_lo}, _sh = {s_hi}; "
             f"c->xmm[{di}].sd[0] = {cv}(_sl.df[0]); c->xmm[{di}].sd[1] = {cv}(_sl.df[1]); "
@@ -2840,6 +2988,42 @@ def lift_avx(insn: Insn) -> Optional[str]:
             f"{{ {load_s} Xmm128 _rl = {{0}}, _rh = {{0}}; "
             f"for (int _i=0; _i<{half}; _i++) {{ _rl.{df}[_i] = ({ct})_s.{sf}[_i]; _rh.{df}[_i] = ({ct})_s.{sf}[_i + {half}]; }} "
             f"c->xmm[{di}] = _rl; c->ymm_hi[{di}] = _rh; }}"
+        )
+
+    # 256-bit instructions whose imm8 high bits select upper-lane behavior (cannot share imm8 verbatim with SSE)
+    if m in ("vblendps", "vblendpd", "vshufpd", "vmpsadbw") and len(ops) == 4 and ops[0] in REG_INFO and REG_INFO[ops[0]][2] == "ymm":
+        di = int(ops[0][3:])
+        imm = parse_imm(ops[3]) or 0
+        a_lo, a_hi = _read_ymm_pair(ops[1], nr)
+        b_lo, b_hi = _read_ymm_pair(ops[2], nr)
+        if m == "vblendps":
+            return (
+                f"{{ Xmm128 _al = {a_lo}, _ah = {a_hi}, _bl = {b_lo}, _bh = {b_hi}, _rl, _rh; "
+                f"for (int _i=0; _i<4; _i++) {{ _rl.d[_i] = (({imm} >> _i) & 1) ? _bl.d[_i] : _al.d[_i]; "
+                f"_rh.d[_i] = (({imm} >> (_i + 4)) & 1) ? _bh.d[_i] : _ah.d[_i]; }} c->xmm[{di}] = _rl; c->ymm_hi[{di}] = _rh; }}"
+            )
+        if m == "vblendpd":
+            return (
+                f"{{ Xmm128 _al = {a_lo}, _ah = {a_hi}, _bl = {b_lo}, _bh = {b_hi}, _rl, _rh; "
+                f"for (int _i=0; _i<2; _i++) {{ _rl.q[_i] = (({imm} >> _i) & 1) ? _bl.q[_i] : _al.q[_i]; "
+                f"_rh.q[_i] = (({imm} >> (_i + 2)) & 1) ? _bh.q[_i] : _ah.q[_i]; }} c->xmm[{di}] = _rl; c->ymm_hi[{di}] = _rh; }}"
+            )
+        if m == "vshufpd":
+            return (
+                f"{{ Xmm128 _al = {a_lo}, _ah = {a_hi}, _bl = {b_lo}, _bh = {b_hi}, _rl, _rh; "
+                f"_rl.q[0] = _al.q[{imm & 1}]; _rl.q[1] = _bl.q[{(imm >> 1) & 1}]; "
+                f"_rh.q[0] = _ah.q[{(imm >> 2) & 1}]; _rh.q[1] = _bh.q[{(imm >> 3) & 1}]; "
+                f"c->xmm[{di}] = _rl; c->ymm_hi[{di}] = _rh; }}"
+            )
+        sl, dl = (imm & 3) * 4, ((imm >> 2) & 1) * 4
+        imm_hi = (imm >> 3) & 7
+        sh, dh = (imm_hi & 3) * 4, ((imm_hi >> 2) & 1) * 4
+        return (
+            f"{{ Xmm128 _al = {a_lo}, _ah = {a_hi}, _bl = {b_lo}, _bh = {b_hi}, _rl, _rh; "
+            f"for (int _i=0; _i<8; _i++) {{ uint16_t _acc_l = 0, _acc_h = 0; for (int _k=0; _k<4; _k++) {{ "
+            f"int _dl = (int)_al.b[{dl} + _i + _k] - (int)_bl.b[{sl} + _k]; _acc_l += (uint16_t)(_dl < 0 ? -_dl : _dl); "
+            f"int _dh = (int)_ah.b[{dh} + _i + _k] - (int)_bh.b[{sh} + _k]; _acc_h += (uint16_t)(_dh < 0 ? -_dh : _dh); }} "
+            f"_rl.w[_i] = _acc_l; _rh.w[_i] = _acc_h; }} c->xmm[{di}] = _rl; c->ymm_hi[{di}] = _rh; }}"
         )
 
     # Generic VEX-to-SSE lane adapter for all remaining 128-bit & 256-bit lane-independent v<sse_op> instructions!
@@ -3015,8 +3199,16 @@ def lift_x87(insn: Insn) -> Optional[str]:
             w, addr = mm
             w = w or 32
             pop_s = " fpu_pop(c);" if m != "fist" else ""
-            conv = "(int64_t)trunc(*fpu_st(c, 0))" if m == "fisttp" else "(int64_t)llrint(*fpu_st(c, 0))"
-            return f"{{ int{w}_t _iv = (int{w}_t)({conv}); W{w}({addr}, (uint{w}_t)_iv);{pop_s} }}"
+            lo, hi, indef = {
+                16: ("-32768.0", "32768.0", "(int16_t)0x8000"),
+                32: ("-2147483648.0", "2147483648.0", "(int32_t)0x80000000U"),
+            }.get(w, ("-9223372036854775808.0", "9223372036854775808.0", "(int64_t)0x8000000000000000ULL"))
+            rnd = "trunc(*fpu_st(c, 0))" if m == "fisttp" else "rint(*fpu_st(c, 0))"
+            return (
+                f"{{ double _fv = {rnd}; "
+                f"int{w}_t _iv = (_fv >= {lo} && _fv < {hi}) ? (int{w}_t)_fv : {indef}; "
+                f"W{w}({addr}, (uint{w}_t)_iv);{pop_s} }}"
+            )
         return None
 
     if m == "fld":
@@ -3354,8 +3546,8 @@ def lift_insn(
             return f"if ({cc}) {{ fn_{t:x}(c); return; }}"
         return f"if ({cc}) {{ rt_tailcall(c, 0x{t:x}ULL); return; }}"
 
-    if m in ("jecxz", "jrcxz"):
-        cond = "(GET32(c->rcx) == 0)" if m == "jecxz" else "(c->rcx == 0)"
+    if m in ("jcxz", "jecxz", "jrcxz"):
+        cond = "(GET16(c->rcx) == 0)" if m == "jcxz" else ("(GET32(c->rcx) == 0)" if m == "jecxz" else "(c->rcx == 0)")
         t = parse_imm(ops[0])
         if t in local_addrs:
             return f"if ({cond}) goto L_{t:x};"
@@ -3487,9 +3679,14 @@ def lift_insn(
                 f"{{ {ct} _s = ({ct})({src}); {ct} _old = __atomic_fetch_add(({ct} *)RT_PTR({mm[1]}), _s, __ATOMIC_SEQ_CST); "
                 f"f_add(c, _old, _s, {w}); {write_op(ops[1], w, '_old', nr)}; }}"
             )
+        if mm is not None:
+            return (
+                f"{{ uint64_t _ea = {mm[1]}; uint64_t _a = R{w}(_ea), _b = {src}; "
+                f"uint64_t _r = f_add(c, _a, _b, {w}); {write_op(ops[1], w, '_a', nr)}; W{w}(_ea, (uint{w}_t)_r); }}"
+            )
         return (
             f"{{ uint64_t _a = {read_op(ops[0], w, nr)}, _b = {src}; "
-            f"uint64_t _r = f_add(c, _a, _b, {w}); {write_op(ops[0], w, '_r', nr)}; {write_op(ops[1], w, '_a', nr)}; }}"
+            f"uint64_t _r = f_add(c, _a, _b, {w}); {write_op(ops[1], w, '_a', nr)}; {write_op(ops[0], w, '_r', nr)}; }}"
         )
 
     # Integer ALU (with lock atomic support for add/sub/and/or/xor/inc/dec on memory)
@@ -3631,16 +3828,18 @@ def lift_insn(
     if m in ("shl", "sal", "shr", "sar", "rol", "ror"):
         w = op_width(ops[0], nr) or 64
         cnt = read_op(ops[1], 8, nr) if len(ops) > 1 else "1ULL"
+        cmask = 63 if w == 64 else 31
         if flags_dead and m in ("shl", "sal", "shr", "sar"):
-            cmask = 63 if w == 64 else 31
             a = read_op(ops[0], w, nr)
             if m in ("shl", "sal"):
-                return f"{{ uint64_t _r = (uint64_t)({a}) << (({cnt}) & {cmask}U); {write_op(ops[0], w, '_r', nr)}; }}"
-            if m == "shr":
-                return f"{{ uint64_t _r = (uint64_t)({a}) >> (({cnt}) & {cmask}U); {write_op(ops[0], w, '_r', nr)}; }}"
-            return f"{{ uint64_t _r = (uint64_t)((int64_t)(int{w}_t)({a}) >> (({cnt}) & {cmask}U)); {write_op(ops[0], w, '_r', nr)}; }}"
+                body = f"uint64_t _r = (uint64_t)({a}) << _sc; {write_op(ops[0], w, '_r', nr)};"
+            elif m == "shr":
+                body = f"uint64_t _r = (uint64_t)({a}) >> _sc; {write_op(ops[0], w, '_r', nr)};"
+            else:
+                body = f"uint64_t _r = (uint64_t)((int64_t)(int{w}_t)({a}) >> _sc); {write_op(ops[0], w, '_r', nr)};"
+            return f"{{ unsigned _sc = (unsigned)(({cnt}) & {cmask}U); if (_sc != 0) {{ {body} }} }}"
         fn = "f_shl" if m in ("shl", "sal") else f"f_{m}"
-        return f"{{ uint64_t _r = {fn}(c, {read_op(ops[0], w, nr)}, {cnt}, {w}); {write_op(ops[0], w, '_r', nr)}; }}"
+        return f"{{ unsigned _sc = (unsigned)(({cnt}) & {cmask}U); if (_sc != 0) {{ uint64_t _r = {fn}(c, {read_op(ops[0], w, nr)}, _sc, {w}); {write_op(ops[0], w, '_r', nr)}; }} }}"
 
     if m in ("rcl", "rcr"):
         w = op_width(ops[0], nr) or 64
@@ -3649,18 +3848,20 @@ def lift_insn(
         wmask = "~0ULL" if w == 64 else f"((1ULL << {w}) - 1ULL)"
         if m == "rcr":
             return (
-                f"{{ uint64_t _v = ({read_op(ops[0], w, nr)}) & {wmask}; "
-                f"unsigned _c = (unsigned)(({cnt}) & {cmask}U) % {w + 1}U; uint8_t _cf = c->cf & 1; "
+                f"{{ unsigned _sc = (unsigned)(({cnt}) & {cmask}U); if (_sc != 0) {{ "
+                f"uint64_t _v = ({read_op(ops[0], w, nr)}) & {wmask}; "
+                f"unsigned _c = _sc % {w + 1}U; uint8_t _cf = c->cf & 1; "
                 f"for (unsigned _i = 0; _i < _c; _i++) {{ uint8_t _nc = (uint8_t)(_v & 1); _v = (_v >> 1) | ((uint64_t)_cf << {w - 1}); _cf = _nc; }} "
-                f"c->cf = _cf; if ((({cnt}) & {cmask}U) == 1) c->of = (uint8_t)(((_v >> {w - 1}) ^ (_v >> {w - 2})) & 1); "
-                f"{write_op(ops[0], w, '_v', nr)}; }}"
+                f"c->cf = _cf; if (_sc == 1) c->of = (uint8_t)(((_v >> {w - 1}) ^ (_v >> {w - 2})) & 1); "
+                f"{write_op(ops[0], w, '_v', nr)}; }} }}"
             )
         return (
-            f"{{ uint64_t _v = ({read_op(ops[0], w, nr)}) & {wmask}; "
-            f"unsigned _c = (unsigned)(({cnt}) & {cmask}U) % {w + 1}U; uint8_t _cf = c->cf & 1; "
+            f"{{ unsigned _sc = (unsigned)(({cnt}) & {cmask}U); if (_sc != 0) {{ "
+            f"uint64_t _v = ({read_op(ops[0], w, nr)}) & {wmask}; "
+            f"unsigned _c = _sc % {w + 1}U; uint8_t _cf = c->cf & 1; "
             f"for (unsigned _i = 0; _i < _c; _i++) {{ uint8_t _nc = (uint8_t)((_v >> {w - 1}) & 1); _v = ((_v << 1) | _cf) & {wmask}; _cf = _nc; }} "
-            f"c->cf = _cf; if ((({cnt}) & {cmask}U) == 1) c->of = (uint8_t)(((_v >> {w - 1}) ^ _cf) & 1); "
-            f"{write_op(ops[0], w, '_v', nr)}; }}"
+            f"c->cf = _cf; if (_sc == 1) c->of = (uint8_t)(((_v >> {w - 1}) ^ _cf) & 1); "
+            f"{write_op(ops[0], w, '_v', nr)}; }} }}"
         )
 
     if m == "lahf":
@@ -3852,29 +4053,35 @@ def lift_insn(
 
     # String ops (movs*, stos*, cmps*, scas*) — never match SSE2 movsd/cmpsd with xmm operands!
     has_xmm_op = any(op in REG_INFO and REG_INFO[op][2] == "xmm" for op in ops)
-    cx_expr = "(c->rcx = (uint32_t)c->rcx)" if is_arch32 else "c->rcx"
+    addr32_str = is_arch32 or any(re.search(r"\be[sd]i\b", op) for op in ops)
+    cx_expr = "(c->rcx = (uint32_t)c->rcx)" if addr32_str else "c->rcx"
+    si_r = "GET32(c->rsi)" if addr32_str else "c->rsi"
+    di_r = "GET32(c->rdi)" if addr32_str else "c->rdi"
+    si_adv = lambda d: f"SET32(c->rsi, (uint32_t)(c->rsi + {d}));" if addr32_str else f"c->rsi += {d};"
+    di_adv = lambda d: f"SET32(c->rdi, (uint32_t)(c->rdi + {d}));" if addr32_str else f"c->rdi += {d};"
+    is_rep = pfx in ("rep", "repe", "repz", "repne", "repnz")
     if not has_xmm_op and m in ("movsb", "movsw", "movsd", "movsq") and (len(ops) == 0 or "ptr" in ops[0]):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
-        step = f"{{ W{bits}(c->rdi, R{bits}(c->rsi)); int64_t _d = c->df ? -{sz} : {sz}; c->rsi += _d; c->rdi += _d; }}"
-        return f"while ({cx_expr}) {{ {step} c->rcx--; }}" if pfx == "rep" else step
+        step = f"{{ W{bits}({di_r}, R{bits}({si_r})); int64_t _d = c->df ? -{sz} : {sz}; {si_adv('_d')} {di_adv('_d')} }}"
+        return f"while ({cx_expr}) {{ {step} c->rcx--; }}" if is_rep else step
     if m in ("stosb", "stosw", "stosd", "stosq"):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
         val = {8: "GET8L(c->rax)", 16: "GET16(c->rax)", 32: "GET32(c->rax)", 64: "c->rax"}[bits]
-        step = f"{{ W{bits}(c->rdi, {val}); c->rdi += c->df ? -{sz} : {sz}; }}"
-        return f"while ({cx_expr}) {{ {step} c->rcx--; }}" if pfx == "rep" else step
+        step = f"{{ W{bits}({di_r}, {val}); {di_adv(f'(c->df ? -{sz} : {sz})')} }}"
+        return f"while ({cx_expr}) {{ {step} c->rcx--; }}" if is_rep else step
     if m in ("lodsb", "lodsw", "lodsd", "lodsq"):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
         set_ax = {8: "SET8L(c->rax, _v)", 16: "SET16(c->rax, _v)", 32: "SET32(c->rax, _v)", 64: "c->rax = _v"}[bits]
-        step = f"{{ uint{bits}_t _v = R{bits}(c->rsi); {set_ax}; c->rsi += c->df ? -{sz} : {sz}; }}"
-        return f"while ({cx_expr}) {{ {step} c->rcx--; }}" if pfx == "rep" else step
+        step = f"{{ uint{bits}_t _v = R{bits}({si_r}); {set_ax}; {si_adv(f'(c->df ? -{sz} : {sz})')} }}"
+        return f"while ({cx_expr}) {{ {step} c->rcx--; }}" if is_rep else step
     if m in ("scasb", "scasw", "scasd", "scasq"):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
         val = {8: "GET8L(c->rax)", 16: "GET16(c->rax)", 32: "GET32(c->rax)", 64: "c->rax"}[bits]
-        step = f"f_sub(c, {val}, R{bits}(c->rdi), {bits}); c->rdi += c->df ? -{sz} : {sz};"
+        step = f"f_sub(c, {val}, R{bits}({di_r}), {bits}); {di_adv(f'(c->df ? -{sz} : {sz})')}"
         if pfx in ("rep", "repe", "repz"):
             return f"while ({cx_expr}) {{ {step} c->rcx--; if (!c->zf) break; }}"
         if pfx in ("repne", "repnz"):
@@ -3883,7 +4090,7 @@ def lift_insn(
     if not has_xmm_op and m in ("cmpsb", "cmpsw", "cmpsd", "cmpsq") and (len(ops) == 0 or "ptr" in ops[0]):
         sz = {"b": 1, "w": 2, "d": 4, "q": 8}[m[-1]]
         bits = sz * 8
-        step = f"f_sub(c, R{bits}(c->rsi), R{bits}(c->rdi), {bits}); int64_t _d = c->df ? -{sz} : {sz}; c->rsi += _d; c->rdi += _d;"
+        step = f"f_sub(c, R{bits}({si_r}), R{bits}({di_r}), {bits}); int64_t _d = c->df ? -{sz} : {sz}; {si_adv('_d')} {di_adv('_d')}"
         if pfx in ("rep", "repe", "repz"):
             return f"while ({cx_expr}) {{ {step} c->rcx--; if (!c->zf) break; }}"
         if pfx in ("repne", "repnz"):
@@ -4195,7 +4402,7 @@ def emit_function_c(
     else:
         for ins in func.insns:
             if (ins.mnemonic == "jmp" or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)
-                    or ins.mnemonic in ("jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")) and ins.ops:
+                    or ins.mnemonic in ("jcxz", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")) and ins.ops:
                 t = parse_imm(ins.ops[0])
                 if t is not None and t in local_addrs:
                     labels.add(t)
@@ -4482,6 +4689,16 @@ def _lift_missed_ext_shard(
         fn = LiftedFunc(addr, f"sub_{addr:x}", insns)
         _prune_inline_jump_tables([fn], mod_base, eff_fmt)
         insns = fn.insns
+        pic_jts = _find_pic_jt_by_lea(insns, lambda a: any(lo <= a < hi for lo, hi in er))
+        if pic_jts:
+            jt_cut = insns[-1].next_addr
+            for k, ins in enumerate(insns):
+                if ins.addr >= jt_cut:
+                    insns = insns[:k]
+                    break
+                if ins.addr in pic_jts and ins.next_addr <= pic_jts[ins.addr] < jt_cut:
+                    jt_cut = pic_jts[ins.addr]
+            fn.insns = insns
         # Trim cleanly at the first unreachable padding byte after a terminator unless jumped to.
         fn_end = insns[-1].next_addr
         max_tgt = addr
@@ -4506,7 +4723,7 @@ def _lift_missed_ext_shard(
         batch_funcs.append(fn)
         for ins in insns:
             if ins.ops and (
-                ins.mnemonic in ("call", "jmp", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
+                ins.mnemonic in ("call", "jmp", "jcxz", "jecxz", "jrcxz", "loop", "loope", "loopz", "loopne", "loopnz")
                 or (ins.mnemonic.startswith("j") and ins.mnemonic[1:] in CC_EXPR)
             ):
                 t = parse_imm(ins.ops[0])
@@ -4529,9 +4746,10 @@ def _lift_missed_ext_shard(
         if fn.insns and fn.insns[-1].next_addr < pre_ends[fn.addr]
     ]
     if jt_tails:
+        missed_set = set(missed)
         batch_funcs = [
             fn for fn in batch_funcs
-            if not any(lo <= fn.addr < hi for lo, hi in jt_tails)
+            if fn.addr in missed_set or not any(lo <= fn.addr < hi for lo, hi in jt_tails)
         ]
     with open(cpath, "w") as out:
         out.write(header)
