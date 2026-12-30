@@ -62,11 +62,12 @@ static void parse_sig(const uint8_t *payload, uint32_t sz, DxbcSigElem *arr, int
 
 typedef struct {
     uint32_t reg_type;
-    uint32_t idx[2];
+    uint32_t idx[3];
     uint32_t idx_dim;
-    int      rel_dim[2];
-    uint32_t rel_reg[2];
-    uint32_t rel_comp[2];
+    int      rel_dim[3];
+    uint32_t rel_type[3];
+    uint32_t rel_reg[3];
+    uint32_t rel_comp[3];
     uint32_t sel_mode;
     uint32_t mask;
     uint32_t swizzle;
@@ -97,7 +98,7 @@ static size_t decode_operand(const uint32_t *toks, size_t pos, size_t end, DxbcO
     for (uint32_t d = 0; d < op->idx_dim; d++) {
         uint32_t rep = (t >> (22 + d * 3)) & 7U;
         DxbcOp scratch_op;
-        uint32_t *dst_idx = (d < 2) ? &op->idx[d] : &scratch_op.idx[0];
+        uint32_t *dst_idx = (d < 3) ? &op->idx[d] : &scratch_op.idx[0];
         if (rep == 0 && pos < end) {
             *dst_idx = toks[pos++];
         } else if (rep == 1 && pos + 1 < end) {
@@ -105,8 +106,9 @@ static size_t decode_operand(const uint32_t *toks, size_t pos, size_t end, DxbcO
         } else if (rep == 2 && pos < end) {
             DxbcOp sub;
             pos = decode_operand(toks, pos, end, &sub);
-            if (d < 2) {
+            if (d < 3) {
                 op->rel_dim[d] = 1;
+                op->rel_type[d] = sub.reg_type;
                 op->rel_reg[d] = sub.idx[0];
                 op->rel_comp[d] = (sub.sel_mode == 2) ? sub.select1 : (sub.swizzle & 3U);
             }
@@ -114,8 +116,9 @@ static size_t decode_operand(const uint32_t *toks, size_t pos, size_t end, DxbcO
             *dst_idx = toks[pos++];
             DxbcOp sub;
             pos = decode_operand(toks, pos, end, &sub);
-            if (d < 2) {
+            if (d < 3) {
                 op->rel_dim[d] = 1;
+                op->rel_type[d] = sub.reg_type;
                 op->rel_reg[d] = sub.idx[0];
                 op->rel_comp[d] = (sub.sel_mode == 2) ? sub.select1 : (sub.swizzle & 3U);
             }
@@ -198,35 +201,67 @@ static void fmt_sem_attr(const DxbcSigElem *e, char *out, size_t cap) {
 
 static _Thread_local uint32_t g_cb_emitted = 0xFFFFFFFFU;
 
-static void fmt_src(const DxbcOp *op, uint32_t dst_mask, char *out, size_t cap) {
+static void fmt_rel_idx(const DxbcOp *op, uint32_t d, char *out, size_t cap) {
     static const char ch[4] = {'x', 'y', 'z', 'w'};
-    char base[192];
+    char c = ch[op->rel_comp[d] & 3U];
+    uint32_t rt = op->rel_type[d];
+    if (rt == 1)      snprintf(out, cap, "(uint)(as_type<int>(v%u.%c) + %u)", op->rel_reg[d], c, op->idx[d]);
+    else if (rt == 32) snprintf(out, cap, "(uint)(int(_tid.%c) + %u)", c, op->idx[d]);
+    else if (rt == 33) snprintf(out, cap, "(uint)(int(_gid.%c) + %u)", c, op->idx[d]);
+    else if (rt == 34) snprintf(out, cap, "(uint)(int(_gtid.%c) + %u)", c, op->idx[d]);
+    else if (rt == 36) snprintf(out, cap, "(uint)(_gidx + %u)", op->idx[d]);
+    else              snprintf(out, cap, "(uint)(as_type<int>(r%u.%c) + %u)", op->rel_reg[d], c, op->idx[d]);
+}
+
+static void fmt_interp_type(uint32_t comp_type, const char **out_ty, const char **out_qual) {
+    if (comp_type == 1)      { *out_ty = "uint4";  *out_qual = " [[flat]]"; }
+    else if (comp_type == 2) { *out_ty = "int4";   *out_qual = " [[flat]]"; }
+    else                     { *out_ty = "float4"; *out_qual = ""; }
+}
+
+static void fmt_stage_field(const char *pfx, uint32_t r, int elem_i, uint32_t *seen, char out[24]) {
+    if (*seen & (1U << r)) snprintf(out, 24, "%s%u_%d", pfx, r, elem_i);
+    else { *seen |= (1U << r); snprintf(out, 24, "%s%u", pfx, r); }
+}
+
+static void emit_vs_clip(StrBuf *sb, int clip_cnt, const int clip_reg[8], const int clip_comp[8]) {
+    if (clip_cnt == 1) {
+        sb_appendf(sb, "    _out._clip = o%d.%c;\n", clip_reg[0], "xyzw"[clip_comp[0] & 3]);
+    } else if (clip_cnt > 1) {
+        for (int k = 0; k < clip_cnt; k++)
+            sb_appendf(sb, "    _out._clip[%d] = o%d.%c;\n", k, clip_reg[k], "xyzw"[clip_comp[k] & 3]);
+    }
+}
+
+static void fmt_src(const DxbcOp *op, uint32_t dst_mask, char *out, size_t cap) {
+    char base[192], ridx[96];
     if (op->reg_type == 0) {
         snprintf(base, sizeof(base), "r%u", op->idx[0]);
     } else if (op->reg_type == 3) {
         if (op->rel_dim[1]) {
-            snprintf(base, sizeof(base), "x%u[(uint)(as_type<int>(r%u.%c) + %u)]",
-                     op->idx[0], op->rel_reg[1], ch[op->rel_comp[1] & 3U], op->idx[1]);
+            fmt_rel_idx(op, 1, ridx, sizeof(ridx));
+            snprintf(base, sizeof(base), "x%u[%s]", op->idx[0], ridx);
         } else {
             snprintf(base, sizeof(base), "x%u[%u]", op->idx[0], op->idx[1]);
         }
     } else if (op->reg_type == 1) {
         snprintf(base, sizeof(base), "v%u", op->idx[0]);
     } else if (op->reg_type == 8) {
+        uint32_t cd = (op->idx_dim >= 3) ? 2U : 1U;
         if (op->idx[0] >= 14 || !(g_cb_emitted & (1U << op->idx[0]))) {
             if (getenv("ELF64_D3D11_TRACE"))
                 fprintf(stderr, "[dxbc] dropped/undeclared cb%u reference\n", op->idx[0]);
             snprintf(base, sizeof(base), "float4(0.0)");
-        } else if (op->rel_dim[1]) {
-            snprintf(base, sizeof(base), "cb%u[(uint)(as_type<int>(r%u.%c) + %u)]",
-                     op->idx[0], op->rel_reg[1], ch[op->rel_comp[1] & 3U], op->idx[1]);
+        } else if (op->rel_dim[cd]) {
+            fmt_rel_idx(op, cd, ridx, sizeof(ridx));
+            snprintf(base, sizeof(base), "cb%u[%s]", op->idx[0], ridx);
         } else {
-            snprintf(base, sizeof(base), "cb%u[%u]", op->idx[0], op->idx[1]);
+            snprintf(base, sizeof(base), "cb%u[%u]", op->idx[0], op->idx[cd]);
         }
     } else if (op->reg_type == 9) {
         if (op->rel_dim[0]) {
-            snprintf(base, sizeof(base), "_icb[(uint)(as_type<int>(r%u.%c) + %u)]",
-                     op->rel_reg[0], ch[op->rel_comp[0] & 3U], op->idx[0]);
+            fmt_rel_idx(op, 0, ridx, sizeof(ridx));
+            snprintf(base, sizeof(base), "_icb[%s]", ridx);
         } else {
             snprintf(base, sizeof(base), "_icb[%u]", op->idx[0]);
         }
@@ -299,16 +334,16 @@ static void fmt_src_i(const DxbcOp *op, uint32_t dst_mask, char *out, size_t cap
 }
 
 static void fmt_dst(const DxbcOp *op, char *out, size_t cap, char mask_str[8]) {
-    static const char ch[4] = {'x', 'y', 'z', 'w'};
     uint32_t m = op->mask ? op->mask : 0xF;
     fmt_mask(m, mask_str);
     if (op->reg_type == 0)      snprintf(out, cap, "r%u.%s", op->idx[0], mask_str);
     else if (op->reg_type == 2) snprintf(out, cap, "o%u.%s", op->idx[0], mask_str);
     else if (op->reg_type == 3) {
-        if (op->rel_dim[1])
-            snprintf(out, cap, "x%u[(uint)(as_type<int>(r%u.%c) + %u)].%s",
-                     op->idx[0], op->rel_reg[1], ch[op->rel_comp[1] & 3U], op->idx[1], mask_str);
-        else
+        if (op->rel_dim[1]) {
+            char ridx[96];
+            fmt_rel_idx(op, 1, ridx, sizeof(ridx));
+            snprintf(out, cap, "x%u[%s].%s", op->idx[0], ridx, mask_str);
+        } else
             snprintf(out, cap, "x%u[%u].%s", op->idx[0], op->idx[1], mask_str);
     } else if (op->reg_type == 12 || op->reg_type == 38 || op->reg_type == 39) { /* oDepth, oDepthGE, oDepthLE */
         snprintf(out, cap, "_odepth.%s", mask_str);
@@ -451,7 +486,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                     tgsm_stride[g.idx[0]] = st;
                     tgsm_words[g.idx[0]] = bytes > 32768ULL ? 8192U : (uint32_t)((bytes + 3ULL) / 4ULL);
                 } else {
-                    tgsm_stride[g.idx[0]] = 4;
+                    tgsm_stride[g.idx[0]] = 0;
                     uint64_t bytes = (uint64_t)toks[nxt];
                     tgsm_words[g.idx[0]] = bytes > 32768ULL ? 8192U : (uint32_t)((bytes + 3ULL) / 4ULL);
                 }
@@ -595,7 +630,8 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         sb_appendf(&sb, "};\n\n");
     }
 
-    int has_vid = 0, has_iid = 0, clip_reg = -1, has_ff = 0, has_rtai = 0, ps_rt_count = 0, vs_n_stage_in = 0;
+    int has_vid = 0, has_iid = 0, has_ff = 0, has_rtai = 0, has_primid = 0, has_sampid = 0, ps_rt_count = 0, vs_n_stage_in = 0;
+    int clip_cnt = 0, clip_reg[8] = {0}, clip_comp[8] = {0};
     if (out->is_compute) {
         sb_appendf(&sb, "kernel void cs_main(");
         sb_appendf(&sb, "uint3 _tid [[thread_position_in_grid]], "
@@ -667,25 +703,27 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         seen_out = 0;
         for (int i = 0; i < out->num_outputs; i++) {
             uint32_t r = out->outputs[i].reg & 31U;
-            if (seen_out & (1U << r)) continue;
-            seen_out |= (1U << r);
-            if (out->outputs[i].sys_val == 1 || strcasecmp(out->outputs[i].semantic, "SV_POSITION") == 0) {
-                sb_appendf(&sb, "    float4 o%u [[position, invariant]];\n", r);
-                has_pos = 1;
-            } else if (out->outputs[i].sys_val == 2 || strncasecmp(out->outputs[i].semantic, "SV_CLIPDISTANCE", 15) == 0) {
-                if (clip_reg < 0) {
-                    clip_reg = (int)r;
-                    sb_appendf(&sb, "    float _clip [[clip_distance]];\n");
+            if (out->outputs[i].sys_val == 2 || strncasecmp(out->outputs[i].semantic, "SV_CLIPDISTANCE", 15) == 0) {
+                uint8_t cm = out->outputs[i].mask ? out->outputs[i].mask : 1U;
+                for (int k = 0; k < 4 && clip_cnt < 8; k++) {
+                    if (cm & (1U << k)) { clip_reg[clip_cnt] = (int)r; clip_comp[clip_cnt] = k; clip_cnt++; }
                 }
-                char sattr[48];
-                fmt_sem_attr(&out->outputs[i], sattr, sizeof(sattr));
-                sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
+            }
+            char fn[24];
+            fmt_stage_field("o", r, i, &seen_out, fn);
+            if (out->outputs[i].sys_val == 1 || strcasecmp(out->outputs[i].semantic, "SV_POSITION") == 0) {
+                sb_appendf(&sb, "    float4 %s [[position, invariant]];\n", fn);
+                has_pos = 1;
             } else {
+                const char *ty, *qual;
+                fmt_interp_type(out->outputs[i].comp_type, &ty, &qual);
                 char sattr[48];
                 fmt_sem_attr(&out->outputs[i], sattr, sizeof(sattr));
-                sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
+                sb_appendf(&sb, "    %s %s [[user(%s)]]%s;\n", ty, fn, sattr, qual);
             }
         }
+        if (clip_cnt == 1) sb_appendf(&sb, "    float _clip [[clip_distance]];\n");
+        else if (clip_cnt > 1) sb_appendf(&sb, "    float _clip[%d] [[clip_distance]];\n", clip_cnt);
         if (!has_pos) sb_appendf(&sb, "    float4 _pos [[position, invariant]];\n");
         out->vs_writes_layer = vs_layer_output(out) != NULL;
         if (out->vs_writes_layer) sb_appendf(&sb, "    uint _layer [[render_target_array_index]];\n");
@@ -696,17 +734,21 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             seen_out = 0;
             for (int i = 0; i < out->num_outputs; i++) {
                 uint32_t r = out->outputs[i].reg & 31U;
-                if (seen_out & (1U << r)) continue;
-                seen_out |= (1U << r);
+                char fn[24];
+                fmt_stage_field("o", r, i, &seen_out, fn);
                 if (out->outputs[i].sys_val == 1 || strcasecmp(out->outputs[i].semantic, "SV_POSITION") == 0) {
-                    sb_appendf(&sb, "    float4 o%u [[position, invariant]];\n", r);
+                    sb_appendf(&sb, "    float4 %s [[position, invariant]];\n", fn);
                     has_pos2 = 1;
                 } else {
+                    const char *ty, *qual;
+                    fmt_interp_type(out->outputs[i].comp_type, &ty, &qual);
                     char sattr[48];
                     fmt_sem_attr(&out->outputs[i], sattr, sizeof(sattr));
-                    sb_appendf(&sb, "    float4 o%u [[user(%s)]];\n", r, sattr);
+                    sb_appendf(&sb, "    %s %s [[user(%s)]]%s;\n", ty, fn, sattr, qual);
                 }
             }
+            if (clip_cnt == 1) sb_appendf(&sb, "    float _clip [[clip_distance]];\n");
+            else if (clip_cnt > 1) sb_appendf(&sb, "    float _clip[%d] [[clip_distance]];\n", clip_cnt);
             if (!has_pos2) sb_appendf(&sb, "    float4 _pos [[position, invariant]];\n");
             sb_appendf(&sb, "    uint _rtai [[render_target_array_index]];\n};\n\n");
         }
@@ -795,8 +837,15 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 has_rtai = 1;
                 continue;
             }
-            uint32_t r = out->inputs[i].reg & 31U;
-            if (!(seen_in & (1U << r))) { seen_in |= (1U << r); n_ps_in++; }
+            if (out->inputs[i].sys_val == 7 || strcasecmp(out->inputs[i].semantic, "SV_PRIMITIVEID") == 0) {
+                has_primid = 1;
+                continue;
+            }
+            if (out->inputs[i].sys_val == 10 || strcasecmp(out->inputs[i].semantic, "SV_SAMPLEINDEX") == 0) {
+                has_sampid = 1;
+                continue;
+            }
+            n_ps_in++;
         }
         for (int i = 0; i < out->num_outputs; i++) {
             uint32_t r = out->outputs[i].reg & 31U;
@@ -818,15 +867,19 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             for (int i = 0; i < out->num_inputs; i++) {
                 if (out->inputs[i].sys_val == 9 || strcasecmp(out->inputs[i].semantic, "SV_ISFRONTFACE") == 0) continue;
                 if (out->inputs[i].sys_val == 4 || strcasecmp(out->inputs[i].semantic, "SV_RENDERTARGETARRAYINDEX") == 0) continue;
+                if (out->inputs[i].sys_val == 7 || strcasecmp(out->inputs[i].semantic, "SV_PRIMITIVEID") == 0) continue;
+                if (out->inputs[i].sys_val == 10 || strcasecmp(out->inputs[i].semantic, "SV_SAMPLEINDEX") == 0) continue;
                 uint32_t r = out->inputs[i].reg & 31U;
-                if (seen_in & (1U << r)) continue;
-                seen_in |= (1U << r);
+                char fn[24];
+                fmt_stage_field("v", r, i, &seen_in, fn);
                 if (out->inputs[i].sys_val == 1 || strcasecmp(out->inputs[i].semantic, "SV_POSITION") == 0) {
-                    sb_appendf(&sb, "    float4 v%u [[position]];\n", r);
+                    sb_appendf(&sb, "    float4 %s [[position]];\n", fn);
                 } else {
+                    const char *ty, *qual;
+                    fmt_interp_type(out->inputs[i].comp_type, &ty, &qual);
                     char sattr[48];
                     fmt_sem_attr(&out->inputs[i], sattr, sizeof(sattr));
-                    sb_appendf(&sb, "    float4 v%u [[user(%s)]];\n", r, sattr);
+                    sb_appendf(&sb, "    %s %s [[user(%s)]]%s;\n", ty, fn, sattr, qual);
                 }
             }
             sb_appendf(&sb, "};\n\n");
@@ -846,6 +899,8 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         if (n_ps_in > 0) { sb_appendf(&sb, "PSIn in [[stage_in]]"); first_arg = 0; }
         if (has_ff) { sb_appendf(&sb, "%sbool _ff [[front_facing]]", first_arg ? "" : ", "); first_arg = 0; }
         if (has_rtai) { sb_appendf(&sb, "%suint _rtai [[render_target_array_index]]", first_arg ? "" : ", "); first_arg = 0; }
+        if (has_primid) { sb_appendf(&sb, "%suint _primid [[primitive_id]]", first_arg ? "" : ", "); first_arg = 0; }
+        if (has_sampid) { sb_appendf(&sb, "%suint _sampid [[sample_id]]", first_arg ? "" : ", "); first_arg = 0; }
         for (uint32_t j = 0; j < out->uav_buf_n; j++) {
             sb_appendf(&sb, "%sdevice uint *u%u [[buffer(%u)]]", first_arg ? "" : ", ", out->uav_buf_reg[j], out->uav_buf_slot[j]);
             first_arg = 0;
@@ -883,14 +938,36 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
         seen_in = 0;
         for (int i = 0; i < out->num_inputs; i++) {
             uint32_t r = out->inputs[i].reg & 31U;
-            if (seen_in & (1U << r)) continue;
-            seen_in |= (1U << r);
             if (out->inputs[i].sys_val == 9 || strcasecmp(out->inputs[i].semantic, "SV_ISFRONTFACE") == 0) {
+                if (seen_in & (1U << r)) continue;
+                seen_in |= (1U << r);
                 sb_appendf(&sb, "    float4 v%u = as_type<float4>(uint4(_ff ? 0xFFFFFFFFu : 0u, 0u, 0u, 0u));\n", r);
             } else if (out->inputs[i].sys_val == 4 || strcasecmp(out->inputs[i].semantic, "SV_RENDERTARGETARRAYINDEX") == 0) {
+                if (seen_in & (1U << r)) continue;
+                seen_in |= (1U << r);
                 sb_appendf(&sb, "    float4 v%u = as_type<float4>(uint4(_rtai, 0u, 0u, 0u));\n", r);
+            } else if (out->inputs[i].sys_val == 7 || strcasecmp(out->inputs[i].semantic, "SV_PRIMITIVEID") == 0) {
+                if (seen_in & (1U << r)) continue;
+                seen_in |= (1U << r);
+                sb_appendf(&sb, "    float4 v%u = as_type<float4>(uint4(_primid, 0u, 0u, 0u));\n", r);
+            } else if (out->inputs[i].sys_val == 10 || strcasecmp(out->inputs[i].semantic, "SV_SAMPLEINDEX") == 0) {
+                if (seen_in & (1U << r)) continue;
+                seen_in |= (1U << r);
+                sb_appendf(&sb, "    float4 v%u = as_type<float4>(uint4(_sampid, 0u, 0u, 0u));\n", r);
             } else {
-                sb_appendf(&sb, "    float4 v%u = in.v%u;\n", r, r);
+                int first = !(seen_in & (1U << r));
+                char fn[24];
+                fmt_stage_field("v", r, i, &seen_in, fn);
+                int is_int = (out->inputs[i].comp_type == 1 || out->inputs[i].comp_type == 2);
+                if (first) {
+                    if (is_int) sb_appendf(&sb, "    float4 v%u = as_type<float4>(in.%s);\n", r, fn);
+                    else        sb_appendf(&sb, "    float4 v%u = in.%s;\n", r, fn);
+                } else {
+                    char pm[8];
+                    fmt_mask(out->inputs[i].mask ? out->inputs[i].mask : 0xF, pm);
+                    if (is_int) sb_appendf(&sb, "    v%u.%s = as_type<float4>(in.%s).%s;\n", r, pm, fn, pm);
+                    else        sb_appendf(&sb, "    v%u.%s = in.%s.%s;\n", r, pm, fn, pm);
+                }
             }
         }
         sb_appendf(&sb, "    float4 o0 = float4(0.0);\n");
@@ -1016,8 +1093,9 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             if (is_cmp) {
                 char cbuf[256];
                 fmt_src(&scmp, 0x1, cbuf, sizeof(cbuf));
-                sb_appendf(&sb, "uint _ce = as_type<uint>(%s); atomic_compare_exchange_weak_explicit((%s atomic_uint *)&%s%u[_bo], &_ce, as_type<uint>(%s), memory_order_relaxed, memory_order_relaxed);",
-                           cbuf, aspace, bname, ridx, a2);
+                sb_appendf(&sb, "uint _want = as_type<uint>(%s), _ce = _want, _nv = as_type<uint>(%s); "
+                                "while (!atomic_compare_exchange_weak_explicit((%s atomic_uint *)&%s%u[_bo], &_ce, _nv, memory_order_relaxed, memory_order_relaxed) && _ce == _want) {}",
+                           cbuf, a2, aspace, bname, ridx);
                 if (is_imm) { fmt_dst(&dimm, ds, sizeof(ds), dm); sb_appendf(&sb, " %s = as_type<float>(_ce);", ds); }
             } else {
                 sb_appendf(&sb, "%s _ov = %s((%s %s *)&%s%u[_bo], as_type<%s>(%s), memory_order_relaxed);",
@@ -1045,11 +1123,18 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 sb_appendf(&sb, "    VSOut _out = {};\n");
                 for (int i = 0; i < out->num_outputs; i++) {
                     uint32_t r = out->outputs[i].reg & 31U;
-                    if (seen_out & (1U << r)) continue;
-                    seen_out |= (1U << r);
-                    sb_appendf(&sb, "    _out.o%u = o%u;\n", r, r);
+                    char fn[24];
+                    fmt_stage_field("o", r, i, &seen_out, fn);
+                    if (out->outputs[i].sys_val == 1 || strcasecmp(out->outputs[i].semantic, "SV_POSITION") == 0)
+                        sb_appendf(&sb, "    _out.%s = o%u;\n", fn, r);
+                    else if (out->outputs[i].comp_type == 1)
+                        sb_appendf(&sb, "    _out.%s = as_type<uint4>(o%u);\n", fn, r);
+                    else if (out->outputs[i].comp_type == 2)
+                        sb_appendf(&sb, "    _out.%s = as_type<int4>(o%u);\n", fn, r);
+                    else
+                        sb_appendf(&sb, "    _out.%s = o%u;\n", fn, r);
                 }
-                if (clip_reg >= 0) sb_appendf(&sb, "    _out._clip = o%d.x;\n", clip_reg);
+                emit_vs_clip(&sb, clip_cnt, clip_reg, clip_comp);
                 emit_vs_layer(&sb, out);
                 sb_appendf(&sb, "    return _out;\n");
             } else {
@@ -1241,7 +1326,6 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             cur = decode_operand(toks, cur, end, &s0);
             uint32_t m = d.mask ? d.mask : 0xF;
             static const char ch4[4] = {'x', 'y', 'z', 'w'};
-            const char *dpfx = (d.reg_type == 2) ? "o" : "r";
             sb_appendf(&sb, "    { uint4 _t;\n");
             for (int i = 0; i < 4; i++) {
                 if (!(m & (1U << i))) continue;
@@ -1249,8 +1333,13 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 sb_appendf(&sb, "    { uint _u = as_type<uint>(%s); uint _m = (as_type<int>(_u) < 0) ? ~_u : _u; _t.%c = _m == 0u ? 0xFFFFFFFFu : clz(_m); }\n",
                            a0, ch4[i]);
             }
-            for (int i = 0; i < 4; i++)
-                if (m & (1U << i)) sb_appendf(&sb, "    %s%u.%c = as_type<float>(_t.%c);\n", dpfx, d.idx[0], ch4[i], ch4[i]);
+            for (int i = 0; i < 4; i++) {
+                if (m & (1U << i)) {
+                    char dl[128];
+                    fmt_dst_lane(&d, i, dl, sizeof(dl));
+                    sb_appendf(&sb, "    %s = as_type<float>(_t.%c);\n", dl, ch4[i]);
+                }
+            }
             sb_appendf(&sb, "    }\n");
         } else if (opc == 142) { /* SWAPC (dst0, dst1, cond, src1, src2) */
             DxbcOp d1;
@@ -1291,8 +1380,8 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 fmt_src(&s0, 1U << i, a0, sizeof(a0));
                 fmt_src(&s1, 1U << i, a1, sizeof(a1));
                 fmt_src(&s2, 1U << i, a2, sizeof(a2));
-                sb_appendf(&sb, "    _t.%c = as_type<float>(extract_bits(as_type<%s>(%s), as_type<uint>(%s) & 31u, as_type<uint>(%s) & 31u));\n",
-                           ch4[i], it, a2, a1, a0);
+                sb_appendf(&sb, "    { uint _off = as_type<uint>(%s) & 31u; uint _w = min(as_type<uint>(%s) & 31u, 32u - _off); _t.%c = as_type<float>(extract_bits(as_type<%s>(%s), _off, _w)); }\n",
+                           a1, a0, ch4[i], it, a2);
             }
             for (int i = 0; i < 4; i++) {
                 if (m & (1U << i)) {
@@ -1319,8 +1408,8 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 fmt_src(&s1, 1U << i, a1, sizeof(a1));
                 fmt_src(&s2, 1U << i, a2, sizeof(a2));
                 fmt_src(&s3, 1U << i, a3, sizeof(a3));
-                sb_appendf(&sb, "    _t.%c = as_type<float>(insert_bits(as_type<uint>(%s), as_type<uint>(%s), as_type<uint>(%s) & 31u, as_type<uint>(%s) & 31u));\n",
-                           ch4[i], a3, a2, a1, a0);
+                sb_appendf(&sb, "    { uint _off = as_type<uint>(%s) & 31u; uint _w = min(as_type<uint>(%s) & 31u, 32u - _off); _t.%c = as_type<float>(insert_bits(as_type<uint>(%s), as_type<uint>(%s), _off, _w)); }\n",
+                           a1, a0, ch4[i], a3, a2);
             }
             for (int i = 0; i < 4; i++) {
                 if (m & (1U << i)) {
@@ -1343,7 +1432,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 char lanes[5]; int nl = 0;
                 for (int i = 0; i < 4; i++) if (m & (1U << i)) lanes[nl++] = "xyzw"[i];
                 lanes[nl] = '\0';
-                sb_appendf(&sb, "    %s = sin(_s.%s);\n", ds, lanes);
+                sb_appendf(&sb, sat ? "    %s = saturate(sin(_s.%s));\n" : "    %s = sin(_s.%s);\n", ds, lanes);
             }
             if (dcos.reg_type != 13) {
                 uint32_t m = dcos.mask ? dcos.mask : 0xF;
@@ -1351,7 +1440,7 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 char lanes[5]; int nl = 0;
                 for (int i = 0; i < 4; i++) if (m & (1U << i)) lanes[nl++] = "xyzw"[i];
                 lanes[nl] = '\0';
-                sb_appendf(&sb, "    %s = cos(_s.%s);\n", ds, lanes);
+                sb_appendf(&sb, sat ? "    %s = saturate(cos(_s.%s));\n" : "    %s = cos(_s.%s);\n", ds, lanes);
             }
             sb_appendf(&sb, "    }\n");
         } else if (opc == 55) { /* MOVC */
@@ -1404,8 +1493,13 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             fmt_dst(&d, ds, sizeof(ds), dm);
             fmt_src_i(&s0, m, a0, sizeof(a0));
             fmt_src_i(&s1, m, a1, sizeof(a1));
-            if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(as_type<%s>(%s) %s as_type<%s>(%s));\n", ds, it, a0, bop, it, a1);
-            else         sb_appendf(&sb, "    %s = as_type<float%d>(as_type<%s%d>(%s) %s as_type<%s%d>(%s));\n", ds, nc, it, nc, a0, bop, it, nc, a1);
+            if (opc == 41 || opc == 42 || opc == 85) {
+                if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(as_type<%s>(%s) %s as_type<%s>(as_type<uint>(%s) & 31u));\n", ds, it, a0, bop, it, a1);
+                else         sb_appendf(&sb, "    %s = as_type<float%d>(as_type<%s%d>(%s) %s as_type<%s%d>(as_type<uint%d>(%s) & 31u));\n", ds, nc, it, nc, a0, bop, it, nc, nc, a1);
+            } else {
+                if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(as_type<%s>(%s) %s as_type<%s>(%s));\n", ds, it, a0, bop, it, a1);
+                else         sb_appendf(&sb, "    %s = as_type<float%d>(as_type<%s%d>(%s) %s as_type<%s%d>(%s));\n", ds, nc, it, nc, a0, bop, it, nc, a1);
+            }
         } else if (opc == 38 || opc == 81) { /* IMUL / UMUL (dhi, dlo, s0, s1) */
             DxbcOp dlo;
             const char *it = (opc == 38) ? "int" : "uint";
@@ -1508,12 +1602,14 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             uint32_t m = d.mask ? d.mask : 0xF;
             int nc = mask_lane_count(m);
             fmt_dst(&d, ds, sizeof(ds), dm);
-            fmt_src(&s0, m, a0, sizeof(a0));
             if (opc == 43 || opc == 86) {
+                fmt_src_i(&s0, m, a0, sizeof(a0));
                 const char *it = (opc == 43) ? "int" : "uint";
                 if (nc == 1) sb_appendf(&sb, "    %s = float(as_type<%s>(%s));\n", ds, it, a0);
                 else         sb_appendf(&sb, "    %s = float%d(as_type<%s%d>(%s));\n", ds, nc, it, nc, a0);
+                wrote_dst = 1;
             } else {
+                fmt_src(&s0, m, a0, sizeof(a0));
                 const char *it = (opc == 27) ? "int" : "uint";
                 if (nc == 1) sb_appendf(&sb, "    %s = as_type<float>(%s(%s));\n", ds, it, a0);
                 else         sb_appendf(&sb, "    %s = as_type<float%d>(%s%d(%s));\n", ds, nc, it, nc, a0);
@@ -1627,9 +1723,14 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 } else if (dim == 5) {
                     fmt_src(&s0, 0x3, a0, sizeof(a0));
                     fmt_src(&s0, 0x4, a1, sizeof(a1));
-                    fmt_src(&s0, 0x8, a2, sizeof(a2));
-                    sb_appendf(&sb, "    %s = %st%u.read(uint2(as_type<int2>(%s)), uint(as_type<int>(%s)), uint(as_type<int>(%s)))).%s;\n",
-                               ds, wp, stex.idx[0], a0, a1, a2, proj);
+                    if (opc == 46) {
+                        sb_appendf(&sb, "    %s = %st%u.read(uint2(as_type<int2>(%s)), uint(as_type<int>(%s)), 0u)).%s;\n",
+                                   ds, wp, stex.idx[0], a0, a1, proj);
+                    } else {
+                        fmt_src(&s0, 0x8, a2, sizeof(a2));
+                        sb_appendf(&sb, "    %s = %st%u.read(uint2(as_type<int2>(%s)), uint(as_type<int>(%s)), uint(as_type<int>(%s)))).%s;\n",
+                                   ds, wp, stex.idx[0], a0, a1, a2, proj);
+                    }
                 } else if (is_1d) { /* TEXTURE1D: x=coord, y=mip */
                     fmt_src(&s0, 0x1, a0, sizeof(a0));
                     fmt_src(&s0, 0x2, a1, sizeof(a1));
@@ -2034,11 +2135,18 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
             sb_appendf(&sb, "    VSOut _out = {};\n");
             for (int i = 0; i < out->num_outputs; i++) {
                 uint32_t r = out->outputs[i].reg & 31U;
-                if (seen_out2 & (1U << r)) continue;
-                seen_out2 |= (1U << r);
-                sb_appendf(&sb, "    _out.o%u = o%u;\n", r, r);
+                char fn[24];
+                fmt_stage_field("o", r, i, &seen_out2, fn);
+                if (out->outputs[i].sys_val == 1 || strcasecmp(out->outputs[i].semantic, "SV_POSITION") == 0)
+                    sb_appendf(&sb, "    _out.%s = o%u;\n", fn, r);
+                else if (out->outputs[i].comp_type == 1)
+                    sb_appendf(&sb, "    _out.%s = as_type<uint4>(o%u);\n", fn, r);
+                else if (out->outputs[i].comp_type == 2)
+                    sb_appendf(&sb, "    _out.%s = as_type<int4>(o%u);\n", fn, r);
+                else
+                    sb_appendf(&sb, "    _out.%s = o%u;\n", fn, r);
             }
-            if (clip_reg >= 0) sb_appendf(&sb, "    _out._clip = o%d.x;\n", clip_reg);
+            emit_vs_clip(&sb, clip_cnt, clip_reg, clip_comp);
             emit_vs_layer(&sb, out);
             sb_appendf(&sb, "    return _out;\n");
         } else {
@@ -2093,9 +2201,13 @@ int dxbc_to_msl(const void *bytecode, size_t size, DxbcTranslated *out) {
                 uint32_t seen_l = 0;
                 for (int i = 0; i < out->num_outputs; i++) {
                     uint32_t r = out->outputs[i].reg & 31U;
-                    if (seen_l & (1U << r)) continue;
-                    seen_l |= (1U << r);
-                    sb_appendf(&sb, "    _l.o%u = _o.o%u;\n", r, r);
+                    char fn[24];
+                    fmt_stage_field("o", r, i, &seen_l, fn);
+                    sb_appendf(&sb, "    _l.%s = _o.%s;\n", fn, fn);
+                }
+                if (clip_cnt == 1) sb_appendf(&sb, "    _l._clip = _o._clip;\n");
+                else if (clip_cnt > 1) {
+                    for (int k = 0; k < clip_cnt; k++) sb_appendf(&sb, "    _l._clip[%d] = _o._clip[%d];\n", k, k);
                 }
                 sb_appendf(&sb, "    _l._rtai = _iid;\n    return _l;\n}\n");
             }

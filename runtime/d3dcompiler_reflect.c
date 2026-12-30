@@ -517,6 +517,7 @@ static void parse_stat(const uint8_t *data, uint32_t size, ReflStats *st) {
     st->mov_count              = rd_u32(p + 0x4C);
     st->movc_count             = rd_u32(p + 0x50);
     st->conv_count             = rd_u32(p + 0x54);
+    st->bitwise_count          = rd_u32(p + 0x58);
     st->input_primitive        = rd_u32(p + 0x5C);
     st->gs_output_topology     = rd_u32(p + 0x60);
     st->gs_max_output_vertices = rd_u32(p + 0x64);
