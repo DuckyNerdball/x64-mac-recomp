@@ -429,8 +429,8 @@ static uint32_t run_native_alert64(const char *cap, const char *msg, uint32_t ty
     @autoreleasepool {
         if (!NSApp) [NSApplication sharedApplication];
         NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = [NSString stringWithUTF8String:(cap && cap[0]) ? cap : "Notice"];
-        alert.informativeText = [NSString stringWithUTF8String:msg ? msg : ""];
+        alert.messageText = safe_nsstr_u8((cap && cap[0]) ? cap : "Notice");
+        alert.informativeText = safe_nsstr_u8(msg ? msg : "");
         uint32_t btns = type & 0x0FU;
         uint32_t ret = 1U;
         if (btns == 1U) {
@@ -548,7 +548,7 @@ static void w_AppendMenu64(CPU64 *c, int wide) {
     it->flags = (uint32_t)c->rdx;
     it->id = c->r8;
     it->submenu = (it->flags & 0x10U) ? c->r8 : 0;
-    if (c->r9) {
+    if (c->r9 && !(it->flags & 0x904U /* MF_BITMAP | MF_OWNERDRAW | MF_SEPARATOR */)) {
         if (wide) win32_w16_to_u8((const uint16_t *)(uintptr_t)c->r9, it->text, sizeof(it->text));
         else snprintf(it->text, sizeof(it->text), "%s", (const char *)(uintptr_t)c->r9);
     }

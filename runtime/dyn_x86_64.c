@@ -530,11 +530,16 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
             uint64_t dst = dyn_atomic_cmpxchg_mem(ea, w, acc, src);
             f_sub(c, acc, dst, w);
             if (!c->zf) dyn_write_reg(c, 0, dst, w, has_rex);
+            else if (w == 32) SET32(c->rax, acc);
         } else {
             uint64_t dst = dyn_read_rm(c, is_reg, rm_reg, ea, w, has_rex);
             f_sub(c, acc, dst, w);
-            if (c->zf) dyn_write_rm(c, is_reg, rm_reg, ea, src, w, has_rex);
-            else       dyn_write_reg(c, 0, dst, w, has_rex);
+            if (c->zf) {
+                if (w == 32) SET32(c->rax, acc);
+                dyn_write_rm(c, is_reg, rm_reg, ea, src, w, has_rex);
+            } else {
+                dyn_write_reg(c, 0, dst, w, has_rex);
+            }
         }
         *p_pc = p + (uint64_t)mlen; return 1;
     }
@@ -765,15 +770,23 @@ static int dyn_exec_0f(CPU64 *c, uint64_t *p_pc, uint64_t p, uint8_t rex, int ha
         *p_pc = p + (uint64_t)mlen; return 1;
     }
     if (op2 == 0x54 || op2 == 0x55 || op2 == 0x56 || op2 == 0x57 ||
-        op2 == 0xDB || op2 == 0xDF || op2 == 0xEB || op2 == 0xEF) { /* bitwise XMM */
+        op2 == 0xDB || op2 == 0xDF || op2 == 0xEB || op2 == 0xEF) { /* bitwise XMM / MMX */
         uint64_t ea = dyn_decode_rm(c, p, rex, addr32, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
         if (!tls_dyn_fetch_ok) return -1;
-        Xmm128 bv = is_reg ? c->xmm[rm_reg] : R128(ea);
-        for (int i = 0; i < 2; i++) {
-            if (op2 == 0x54 || op2 == 0xDB)      c->xmm[reg].q[i] &= bv.q[i];
-            else if (op2 == 0x55 || op2 == 0xDF) c->xmm[reg].q[i] = (~c->xmm[reg].q[i]) & bv.q[i];
-            else if (op2 == 0x56 || op2 == 0xEB) c->xmm[reg].q[i] |= bv.q[i];
-            else                                 c->xmm[reg].q[i] ^= bv.q[i];
+        if ((op2 == 0xDB || op2 == 0xDF || op2 == 0xEB || op2 == 0xEF) && !pfx66) {
+            uint64_t bv = is_reg ? c->mm[rm_reg & 7] : R64(ea);
+            if (op2 == 0xDB)      c->mm[reg & 7] &= bv;
+            else if (op2 == 0xDF) c->mm[reg & 7] = (~c->mm[reg & 7]) & bv;
+            else if (op2 == 0xEB) c->mm[reg & 7] |= bv;
+            else                  c->mm[reg & 7] ^= bv;
+        } else {
+            Xmm128 bv = is_reg ? c->xmm[rm_reg] : R128(ea);
+            for (int i = 0; i < 2; i++) {
+                if (op2 == 0x54 || op2 == 0xDB)      c->xmm[reg].q[i] &= bv.q[i];
+                else if (op2 == 0x55 || op2 == 0xDF) c->xmm[reg].q[i] = (~c->xmm[reg].q[i]) & bv.q[i];
+                else if (op2 == 0x56 || op2 == 0xEB) c->xmm[reg].q[i] |= bv.q[i];
+                else                                 c->xmm[reg].q[i] ^= bv.q[i];
+            }
         }
         *p_pc = p + (uint64_t)mlen; return 1;
     }
@@ -1057,10 +1070,10 @@ unreadable:
         if (op == 0x68) { int32_t imm = (int32_t)dyn_f32(p); if (!tls_dyn_fetch_ok) goto unreadable; push64(c, (uint64_t)(int64_t)imm); pc = p + 4ULL; continue; }
         if (op == 0x8F) { /* POP r/m64 */
             int mlen, reg, is_reg, rm_reg;
-            uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
-            if (!tls_dyn_fetch_ok) goto unreadable;
-            if ((reg & 7) != 0) goto unimpl;
             uint64_t v = pop64(c);
+            uint64_t ea = dyn_decode_rm(c, p, rex, pfx67, seg_base, 0, &mlen, &reg, &is_reg, &rm_reg);
+            if (!tls_dyn_fetch_ok) { push64(c, v); goto unreadable; }
+            if ((reg & 7) != 0) { push64(c, v); goto unimpl; }
             dyn_write_rm(c, is_reg, rm_reg, ea, v, 64, has_rex);
             pc = p + (uint64_t)mlen; continue;
         }

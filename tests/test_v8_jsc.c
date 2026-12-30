@@ -1957,12 +1957,12 @@ int main(void) {
         uint8_t x3d_inst[20] = {0};
         call_shim("X3DAudioInitialize", 3, 0, (uint64_t)(uintptr_t)x3d_inst, 0, 0);
         assert(g_cpu.rax == 0);
-        uint8_t listener[64] = {0}, emitter[96] = {0}, dsp[64] = {0};
+        uint8_t listener[64] = {0}, emitter[128] = {0}, dsp[64] = {0};
         float one = 1.0f, three = 3.0f;
         memcpy(listener + 8,  &one, 4);   /* OrientFront = (0,0,1) */
         memcpy(listener + 16, &one, 4);   /* OrientTop   = (0,1,0) */
-        memcpy(emitter  + 24, &three, 4); /* Position    = (3,0,0) */
-        memcpy(emitter  + 68, &one, 4);   /* CurveDistanceScaler = 1 */
+        memcpy(emitter  + 32, &three, 4); /* Position    = (3,0,0) (after 8B pCone) */
+        memcpy(emitter  + 120, &one, 4);  /* CurveDistanceScaler = 1 */
         float mat[2] = {0.0f, 0.0f};
         W64((uint64_t)(uintptr_t)dsp + 0, (uint64_t)(uintptr_t)mat);
         W32((uint64_t)(uintptr_t)dsp + 16, 1);

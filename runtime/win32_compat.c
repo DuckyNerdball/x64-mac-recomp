@@ -833,7 +833,7 @@ typedef struct MsvcpCnd { uint64_t addr; pthread_cond_t  cv; int inited; struct 
 static pthread_mutex_t g_msvcp_ht_mu = PTHREAD_MUTEX_INITIALIZER;
 static MsvcpMtx *g_msvcp_mtx_ht[MSVCP_HT_BUCKETS];
 static MsvcpCnd *g_msvcp_cnd_ht[MSVCP_HT_BUCKETS];
-static pthread_mutex_t g_msvcp_lockit_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_msvcp_lockit_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static uint8_t g_msvcp_cout[256];
 static uint8_t g_msvcp_locimp[128];
 static uint64_t g_msvcp_facet_id = 1;
@@ -1126,10 +1126,22 @@ static void w_msvcp_Strxfrm(CPU64 *c, void *ud) {
 static void w_msvcp_FiopenA(CPU64 *c, void *ud) {
     (void)ud;
     const char *path = (const char *)(uintptr_t)c->rcx;
+    if (!path) { c->rax = 0; return; }
+    char px[1024];
+    win32_path_to_posix(path, px, sizeof(px));
     int mode = (int)c->rdx;
-    const char *m = (mode & 2 /* out */) ? ((mode & 0x20) ? "wb" : "w") : ((mode & 0x20) ? "rb" : "r");
-    if ((mode & 3) == 3) m = (mode & 0x20) ? "r+b" : "r+";
-    FILE *fp = path ? fopen(path, m) : NULL;
+    int bin = (mode & 0x20) != 0;
+    const char *m;
+    if (mode & 0x08 /* ios::app */) {
+        m = (mode & 0x01 /* in */) ? (bin ? "a+b" : "a+") : (bin ? "ab" : "a");
+    } else if ((mode & 0x03) == 0x03 /* in | out */) {
+        m = (mode & 0x10 /* trunc */) ? (bin ? "w+b" : "w+") : (bin ? "r+b" : "r+");
+    } else if (mode & 0x02 /* out */) {
+        m = bin ? "wb" : "w";
+    } else {
+        m = bin ? "rb" : "r";
+    }
+    FILE *fp = fopen(px, m);
     c->rax = (uint64_t)(uintptr_t)fp;
 }
 static void w_msvcp_Lockit_ctor(CPU64 *c, void *ud) {
@@ -2140,7 +2152,8 @@ static void w_MapViewOfFile3(CPU64 *c, void *ud) {
     CPU64 tmp = {0};
     tmp.rsp = (uint64_t)(uintptr_t)stk;
     tmp.rcx = c->rcx;
-    tmp.rdx = (prot & 0xCCU) ? 0x06U : 0x04U; /* FILE_MAP_READ | optional FILE_MAP_WRITE */
+    tmp.rdx = (prot & 0x88U) ? 0x01U /* FILE_MAP_COPY */
+            : ((prot & 0xCCU) ? 0x06U /* FILE_MAP_READ | FILE_MAP_WRITE */ : 0x04U /* FILE_MAP_READ */);
     tmp.r8  = (uint32_t)(off >> 32);
     tmp.r9  = (uint32_t)off;
     fn(&tmp, sud);
@@ -2481,6 +2494,7 @@ static void w_GetQueuedCompletionStatusEx(CPU64 *c, void *ud) {
         struct timespec ts = {0, (long)ms * 1000000L};
         nanosleep(&ts, NULL);
     }
+    win32_set_last_error(258U /* WAIT_TIMEOUT */);
     c->rax = 0;
 }
 
@@ -2540,7 +2554,7 @@ static void w_std_atomic_notify_one(CPU64 *c, void *ud) {
     (void)ud;
     AtomicWaitBucket *b = aw_bucket(c->rcx);
     pthread_mutex_lock(&b->mu);
-    pthread_cond_signal(&b->cv);
+    pthread_cond_broadcast(&b->cv);
     pthread_mutex_unlock(&b->mu);
     c->rax = 0;
 }
@@ -2595,11 +2609,11 @@ static void w_X3DAudioCalculate(CPU64 *c, void *ud) {
         memcpy(&lz, (const void *)(uintptr_t)(p_listener + 32), 4);
     }
     if (p_emitter) {
-        memcpy(&ex, (const void *)(uintptr_t)(p_emitter + 24), 4);
-        memcpy(&ey, (const void *)(uintptr_t)(p_emitter + 28), 4);
-        memcpy(&ez, (const void *)(uintptr_t)(p_emitter + 32), 4);
+        memcpy(&ex, (const void *)(uintptr_t)(p_emitter + 32), 4);
+        memcpy(&ey, (const void *)(uintptr_t)(p_emitter + 36), 4);
+        memcpy(&ez, (const void *)(uintptr_t)(p_emitter + 40), 4);
         float sc = 0.0f;
-        memcpy(&sc, (const void *)(uintptr_t)(p_emitter + 68), 4);
+        memcpy(&sc, (const void *)(uintptr_t)(p_emitter + 120), 4);
         if (sc > 0.0001f) scaler = sc;
     }
     float dx = ex - lx, dy = ey - ly, dz = ez - lz;

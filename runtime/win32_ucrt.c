@@ -130,6 +130,51 @@ static void w_stdio_common_vsprintf(CPU64 *c, void *ud) {
     if ((opts & 0x02ULL) && (!dst || cap == 0)) { c->rax = (uint64_t)(int64_t)n; return; }
     c->rax = (uint64_t)(int64_t)n;
 }
+static size_t u8_w16_len(const char *src) {
+    if (!src) return 0;
+    const uint8_t *s = (const uint8_t *)src;
+    size_t out = 0;
+    while (*s) {
+        uint8_t b0 = *s++;
+        uint32_t cp;
+        if (b0 < 0x80U) {
+            cp = b0;
+        } else if ((b0 & 0xE0U) == 0xC0U && (s[0] & 0xC0U) == 0x80U) {
+            cp = ((uint32_t)(b0 & 0x1FU) << 6) | (uint32_t)(s[0] & 0x3FU); s += 1;
+        } else if ((b0 & 0xF0U) == 0xE0U && (s[0] & 0xC0U) == 0x80U && (s[1] & 0xC0U) == 0x80U) {
+            cp = ((uint32_t)(b0 & 0x0FU) << 12) | ((uint32_t)(s[0] & 0x3FU) << 6) | (uint32_t)(s[1] & 0x3FU); s += 2;
+        } else if ((b0 & 0xF8U) == 0xF0U && (s[0] & 0xC0U) == 0x80U &&
+                   (s[1] & 0xC0U) == 0x80U && (s[2] & 0xC0U) == 0x80U) {
+            cp = ((uint32_t)(b0 & 0x07U) << 18) | ((uint32_t)(s[0] & 0x3FU) << 12) |
+                 ((uint32_t)(s[1] & 0x3FU) << 6) | (uint32_t)(s[2] & 0x3FU); s += 3;
+        } else {
+            cp = b0;
+        }
+        out += (cp > 0xFFFFU && cp <= 0x10FFFFU) ? 2 : (cp <= 0xFFFFU ? 1 : 0);
+    }
+    return out;
+}
+static size_t w16_u8_len(const uint16_t *src) {
+    if (!src) return 0;
+    size_t out = 0;
+    while (*src) {
+        uint32_t cp = *src++;
+        if (cp >= 0xD800U && cp <= 0xDBFFU && src[0] >= 0xDC00U && src[0] <= 0xDFFFU) {
+            cp = 0x10000U + (((cp - 0xD800U) << 10) | ((uint32_t)(*src++) - 0xDC00U));
+        }
+        out += (cp < 0x80U) ? 1 : (cp < 0x800U ? 2 : (cp < 0x10000U ? 3 : 4));
+    }
+    return out;
+}
+static int w_wvfmt_dyn(char *stack_buf, size_t stack_cap, char **out_buf, const char *fmt8, uint64_t va) {
+    int n = win32_wvfmt(stack_buf, stack_cap, fmt8, va);
+    *out_buf = stack_buf;
+    if (n >= (int)stack_cap) {
+        char *big = (char *)malloc((size_t)n + 1);
+        if (big) { n = win32_wvfmt(big, (size_t)n + 1, fmt8, va); *out_buf = big; }
+    }
+    return n;
+}
 static void w_stdio_common_vsnprintf_s(CPU64 *c, void *ud) {
     (void)ud;
     /* (opts, dst, cap, maxcount, fmt, locale, va_list) */
@@ -138,21 +183,33 @@ static void w_stdio_common_vsnprintf_s(CPU64 *c, void *ud) {
     size_t maxc = (size_t)c->r9;
     const char *fmt = (const char *)(uintptr_t)win64_arg_i(c, 4);
     uint64_t va = win64_arg_i(c, 6);
-    if (maxc != (size_t)-1 && maxc + 1 < cap) cap = maxc + 1;
-    c->rax = (uint64_t)(int64_t)win32_vfmt(dst, cap, fmt, va);
+    if (!dst || cap == 0) { c->rax = (uint64_t)-1LL; return; }
+    int truncate = (maxc == (size_t)-1);
+    size_t lim = (!truncate && maxc + 1 < cap) ? (maxc + 1) : cap;
+    int n = win32_vfmt(dst, lim, fmt, va);
+    if (n < 0 || (size_t)n >= lim) {
+        if (!truncate && (n < 0 || (size_t)n >= cap)) dst[0] = '\0';
+        c->rax = (uint64_t)-1LL;
+        return;
+    }
+    c->rax = (uint64_t)(int64_t)n;
 }
 static void w_stdio_common_vswprintf(CPU64 *c, void *ud) {
     (void)ud;
     /* (opts, wdst, cap, wfmt, locale, va_list) */
+    uint64_t opts = c->rcx;
     uint16_t *wdst = (uint16_t *)(uintptr_t)c->rdx;
     size_t cap = (size_t)c->r8;
     const uint16_t *wfmt = (const uint16_t *)(uintptr_t)c->r9;
     uint64_t va = win64_arg_i(c, 5);
-    char fmt8[2048], out8[8192];
+    char fmt8[2048], stack8[8192], *out8 = stack8;
     win32_w16_to_u8(wfmt, fmt8, sizeof(fmt8));
-    int n = win32_wvfmt(out8, sizeof(out8), fmt8, va);
+    w_wvfmt_dyn(stack8, sizeof(stack8), &out8, fmt8, va);
+    size_t wn = u8_w16_len(out8);
     if (wdst && cap > 0) win32_u8_to_w16(out8, wdst, cap);
-    c->rax = (uint64_t)(int64_t)n;
+    if (out8 != stack8) free(out8);
+    if ((!wdst || cap == 0 || wn >= cap) && !(opts & 0x02ULL)) { c->rax = (uint64_t)-1LL; return; }
+    c->rax = (uint64_t)wn;
 }
 static void w_stdio_common_vsnwprintf_s(CPU64 *c, void *ud) {
     (void)ud;
@@ -162,12 +219,21 @@ static void w_stdio_common_vsnwprintf_s(CPU64 *c, void *ud) {
     size_t maxc = (size_t)c->r9;
     const uint16_t *wfmt = (const uint16_t *)(uintptr_t)win64_arg_i(c, 4);
     uint64_t va = win64_arg_i(c, 6);
-    if (maxc != (size_t)-1 && maxc + 1 < cap) cap = maxc + 1;
-    char fmt8[2048], out8[8192];
+    if (!wdst || cap == 0) { c->rax = (uint64_t)-1LL; return; }
+    int truncate = (maxc == (size_t)-1);
+    size_t lim = (!truncate && maxc + 1 < cap) ? (maxc + 1) : cap;
+    char fmt8[2048], stack8[8192], *out8 = stack8;
     win32_w16_to_u8(wfmt, fmt8, sizeof(fmt8));
-    int n = win32_wvfmt(out8, sizeof(out8), fmt8, va);
-    if (wdst && cap > 0) win32_u8_to_w16(out8, wdst, cap);
-    c->rax = (uint64_t)(int64_t)n;
+    w_wvfmt_dyn(stack8, sizeof(stack8), &out8, fmt8, va);
+    size_t wn = u8_w16_len(out8);
+    win32_u8_to_w16(out8, wdst, lim);
+    if (out8 != stack8) free(out8);
+    if (wn >= lim) {
+        if (!truncate && wn >= cap) wdst[0] = 0;
+        c->rax = (uint64_t)-1LL;
+        return;
+    }
+    c->rax = (uint64_t)wn;
 }
 static void w_stdio_common_vfwprintf(CPU64 *c, void *ud) {
     (void)ud;
@@ -181,18 +247,28 @@ static void w_stdio_common_vfwprintf(CPU64 *c, void *ud) {
 static void w_stdio_common_vsscanf(CPU64 *c, void *ud) {
     (void)ud;
     /* (opts, buf, len, fmt, locale, va_list) — handles common %d/%u/%lld/%f/%lf/%x/%s */
+    uint64_t opts = c->rcx;
     const char *s = (const char *)(uintptr_t)c->rdx;
     const char *s_end = (c->r8 == ~0ULL) ? NULL : (s + (size_t)c->r8);
     const char *fmt = (const char *)(uintptr_t)c->r9;
     uint64_t va = win64_arg_i(c, 5);
     if (!s || !fmt) { c->rax = (uint64_t)-1LL; return; }
-    int matched = 0;
+    int matched = 0, secure = (opts & 1ULL) != 0;
     uint64_t slot = 0;
-    while (*fmt && (!s_end || s < s_end) && *s) {
-        if (isspace((unsigned char)*fmt)) { while ((!s_end || s < s_end) && isspace((unsigned char)*s)) s++; fmt++; continue; }
-        if (*fmt != '%') { if (*s != *fmt) break; s++; fmt++; continue; }
+    while (*fmt) {
+        if (isspace((unsigned char)*fmt)) {
+            while ((!s_end || s < s_end) && isspace((unsigned char)*s)) s++;
+            fmt++; continue;
+        }
+        if (*fmt != '%') {
+            if ((s_end && s >= s_end) || *s != *fmt) break;
+            s++; fmt++; continue;
+        }
         fmt++;
-        if (*fmt == '%') { if (*s != '%') break; s++; fmt++; continue; }
+        if (*fmt == '%') {
+            if ((s_end && s >= s_end) || *s != '%') break;
+            s++; fmt++; continue;
+        }
         int suppress = 0;
         if (*fmt == '*') { suppress = 1; fmt++; }
         size_t width = 0;
@@ -201,35 +277,59 @@ static void w_stdio_common_vsscanf(CPU64 *c, void *ud) {
         if (*fmt == 'l') { is_l = 1; fmt++; if (*fmt == 'l') { is_ll = 1; fmt++; } }
         char conv = *fmt ? *fmt++ : 0;
         if (!conv) break;
+        while ((!s_end || s < s_end) && isspace((unsigned char)*s)) s++;
+        if ((s_end && s >= s_end) || !*s) {
+            if (matched == 0) { c->rax = (uint64_t)-1LL; return; }
+            break;
+        }
         uint64_t ptr = (!suppress && va) ? R64(va + (slot++) * 8ULL) : 0;
-        char *end = NULL;
-        if (conv == 'd' || conv == 'i') {
-            long long v = strtoll(s, &end, conv == 'i' ? 0 : 10);
-            if (end == s) break;
-            if (ptr) { if (is_ll) W64(ptr, (uint64_t)v); else W32(ptr, (uint32_t)v); }
-            s = end; if (!suppress) matched++;
-        } else if (conv == 'u' || conv == 'x' || conv == 'X') {
-            unsigned long long v = strtoull(s, &end, conv == 'u' ? 10 : 16);
-            if (end == s) break;
-            if (ptr) { if (is_ll) W64(ptr, v); else W32(ptr, (uint32_t)v); }
-            s = end; if (!suppress) matched++;
-        } else if (conv == 'f' || conv == 'g' || conv == 'e') {
-            double v = strtod(s, &end);
-            if (end == s) break;
-            if (ptr) {
-                if (is_l) { uint64_t u; memcpy(&u, &v, 8); W64(ptr, u); }
-                else { float fv = (float)v; uint32_t u; memcpy(&u, &fv, 4); W32(ptr, u); }
-            }
-            s = end; if (!suppress) matched++;
-        } else if (conv == 's') {
-            while ((!s_end || s < s_end) && isspace((unsigned char)*s)) s++;
+        if (conv == 's') {
+            size_t cap = (!suppress && secure && va) ? (size_t)R64(va + (slot++) * 8ULL) : (size_t)-1;
             char *dst = (char *)(uintptr_t)ptr;
+            if (dst && cap == 0) break;
             size_t k = 0;
-            while ((!s_end || s < s_end) && *s && !isspace((unsigned char)*s) && (!width || k < width)) { if (dst) dst[k++] = *s; else k++; s++; }
+            while ((!s_end || s < s_end) && *s && !isspace((unsigned char)*s) && (!width || k < width)) {
+                if (dst) {
+                    if (cap != (size_t)-1 && k + 1 >= cap) { dst[0] = '\0'; c->rax = (uint64_t)(int64_t)matched; return; }
+                    dst[k++] = *s;
+                } else {
+                    k++;
+                }
+                s++;
+            }
             if (dst) dst[k] = '\0';
             if (k == 0) break;
             if (!suppress) matched++;
-        } else break;
+        } else {
+            char tok[128];
+            size_t rem = s_end ? (size_t)(s_end - s) : (sizeof(tok) - 1);
+            if (rem >= sizeof(tok)) rem = sizeof(tok) - 1;
+            if (width && width < rem) rem = width;
+            size_t tl = 0;
+            while (tl < rem && s[tl]) { tok[tl] = s[tl]; tl++; }
+            tok[tl] = '\0';
+            char *end = NULL;
+            if (conv == 'd' || conv == 'i') {
+                long long v = strtoll(tok, &end, conv == 'i' ? 0 : 10);
+                if (end == tok) break;
+                if (ptr) { if (is_ll) W64(ptr, (uint64_t)v); else W32(ptr, (uint32_t)v); }
+            } else if (conv == 'u' || conv == 'x' || conv == 'X') {
+                unsigned long long v = strtoull(tok, &end, conv == 'u' ? 10 : 16);
+                if (end == tok) break;
+                if (ptr) { if (is_ll) W64(ptr, v); else W32(ptr, (uint32_t)v); }
+            } else if (conv == 'f' || conv == 'g' || conv == 'e') {
+                double v = strtod(tok, &end);
+                if (end == tok) break;
+                if (ptr) {
+                    if (is_l) { uint64_t u; memcpy(&u, &v, 8); W64(ptr, u); }
+                    else { float fv = (float)v; uint32_t u; memcpy(&u, &fv, 4); W32(ptr, u); }
+                }
+            } else {
+                break;
+            }
+            s += (size_t)(end - tok);
+            if (!suppress) matched++;
+        }
     }
     c->rax = (uint64_t)(int64_t)matched;
 }
@@ -611,12 +711,21 @@ static void w_strtof(CPU64 *c, void *ud) {
 }
 static void w_strtol(CPU64 *c, void *ud) {
     (void)ud; char *end = NULL;
-    c->rax = c->rcx ? (uint64_t)(int64_t)(int32_t)strtol((const char *)(uintptr_t)c->rcx, &end, (int)c->r8) : 0;
+    if (!c->rcx) { c->rax = 0; if (c->rdx) W64(c->rdx, 0); return; }
+    errno = 0;
+    long v = strtol((const char *)(uintptr_t)c->rcx, &end, (int)c->r8);
+    if (v > INT32_MAX) { v = INT32_MAX; errno = ERANGE; }
+    else if (v < INT32_MIN) { v = INT32_MIN; errno = ERANGE; }
+    c->rax = (uint64_t)(int64_t)(int32_t)v;
     if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)end);
 }
 static void w_strtoul(CPU64 *c, void *ud) {
     (void)ud; char *end = NULL;
-    c->rax = c->rcx ? (uint64_t)(uint32_t)strtoul((const char *)(uintptr_t)c->rcx, &end, (int)c->r8) : 0;
+    if (!c->rcx) { c->rax = 0; if (c->rdx) W64(c->rdx, 0); return; }
+    errno = 0;
+    unsigned long v = strtoul((const char *)(uintptr_t)c->rcx, &end, (int)c->r8);
+    if (v > UINT32_MAX) { v = UINT32_MAX; errno = ERANGE; }
+    c->rax = (uint64_t)(uint32_t)v;
     if (c->rdx) W64(c->rdx, (uint64_t)(uintptr_t)end);
 }
 static void w_strtoll(CPU64 *c, void *ud) {
@@ -680,13 +789,17 @@ static void w_mktime64(CPU64 *c, void *ud) {
     (void)ud;
     if (!c->rcx) { c->rax = (uint64_t)-1LL; return; }
     struct tm t; win_to_tm(c->rcx, &t);
-    c->rax = (uint64_t)(int64_t)mktime(&t);
+    time_t r = mktime(&t);
+    if (r != (time_t)-1) tm_to_win(&t, c->rcx);
+    c->rax = (uint64_t)(int64_t)r;
 }
 static void w_mkgmtime64(CPU64 *c, void *ud) {
     (void)ud;
     if (!c->rcx) { c->rax = (uint64_t)-1LL; return; }
     struct tm t; win_to_tm(c->rcx, &t);
-    c->rax = (uint64_t)(int64_t)timegm(&t);
+    time_t r = timegm(&t);
+    if (r != (time_t)-1) tm_to_win(&t, c->rcx);
+    c->rax = (uint64_t)(int64_t)r;
 }
 
 /* ---- UCRT Heap / Locale / VCRuntime ---- */
@@ -905,21 +1018,40 @@ static void w_mbrtowc(CPU64 *c, void *ud) {
     uint16_t *pwc = (uint16_t *)(uintptr_t)c->rcx;
     const char *s = (const char *)(uintptr_t)c->rdx;
     size_t n = (size_t)c->r8;
-    if (!s) { c->rax = 0; return; }
-    if (n == 0) { c->rax = (uint64_t)-2; return; }
-    unsigned char ch = (unsigned char)s[0];
+    uint32_t *ps = (uint32_t *)(uintptr_t)c->r9;
+    if (!s) { if (ps) *ps = 0; c->rax = 0; return; }
+    if (ps && *ps) {
+        if (pwc) *pwc = (uint16_t)*ps;
+        *ps = 0;
+        c->rax = (uint64_t)-3LL;
+        return;
+    }
+    if (n == 0) { c->rax = (uint64_t)-2LL; return; }
+    const unsigned char *u = (const unsigned char *)s;
+    unsigned char ch = u[0];
     if (ch == 0) { if (pwc) *pwc = 0; c->rax = 0; return; }
-    if (ch < 0x80) { if (pwc) *pwc = ch; c->rax = 1; return; }
-    if ((ch & 0xE0) == 0xC0 && n >= 2) {
-        if (pwc) *pwc = (uint16_t)(((ch & 0x1F) << 6) | (s[1] & 0x3F));
-        c->rax = 2; return;
+    if (ch < 0x80U) { if (pwc) *pwc = ch; c->rax = 1; return; }
+    size_t seq = ((ch & 0xE0U) == 0xC0U) ? 2 : ((ch & 0xF0U) == 0xE0U) ? 3 : ((ch & 0xF8U) == 0xF0U) ? 4 : 0;
+    if (!seq) { errno = EILSEQ; c->rax = (uint64_t)-1LL; return; }
+    for (size_t k = 1; k < seq; k++) {
+        if (k >= n) { c->rax = (uint64_t)-2LL; return; }
+        if ((u[k] & 0xC0U) != 0x80U) { errno = EILSEQ; c->rax = (uint64_t)-1LL; return; }
     }
-    if ((ch & 0xF0) == 0xE0 && n >= 3) {
-        if (pwc) *pwc = (uint16_t)(((ch & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F));
-        c->rax = 3; return;
+    uint32_t cp = (seq == 2) ? (((uint32_t)(ch & 0x1FU) << 6) | (u[1] & 0x3FU))
+                : (seq == 3) ? (((uint32_t)(ch & 0x0FU) << 12) | ((uint32_t)(u[1] & 0x3FU) << 6) | (u[2] & 0x3FU))
+                : (((uint32_t)(ch & 0x07U) << 18) | ((uint32_t)(u[1] & 0x3FU) << 12) | ((uint32_t)(u[2] & 0x3FU) << 6) | (u[3] & 0x3FU));
+    if ((seq == 2 && cp < 0x80U) || (seq == 3 && cp < 0x800U) ||
+        (seq == 4 && (cp < 0x10000U || cp > 0x10FFFFU))) {
+        errno = EILSEQ; c->rax = (uint64_t)-1LL; return;
     }
-    if (pwc) *pwc = ch;
-    c->rax = 1;
+    if (cp <= 0xFFFFU) {
+        if (pwc) *pwc = (uint16_t)cp;
+    } else {
+        uint32_t v = cp - 0x10000U;
+        if (pwc) *pwc = (uint16_t)(0xD800U + (v >> 10));
+        if (ps) *ps = 0xDC00U + (v & 0x3FFU);
+    }
+    c->rax = seq;
 }
 static void w_mbsrtowcs(CPU64 *c, void *ud) {
     (void)ud;
@@ -930,12 +1062,37 @@ static void w_mbsrtowcs(CPU64 *c, void *ud) {
     const char *s = *psrc;
     size_t out = 0;
     while (*s && (!dst || out < len)) {
-        unsigned char ch = (unsigned char)*s++;
-        uint16_t wc = ch;
-        if ((ch & 0xE0) == 0xC0 && *s) { wc = (uint16_t)(((ch & 0x1F) << 6) | (*s++ & 0x3F)); }
-        else if ((ch & 0xF0) == 0xE0 && s[0] && s[1]) { wc = (uint16_t)(((ch & 0x0F) << 12) | ((s[0] & 0x3F) << 6) | (s[1] & 0x3F)); s += 2; }
-        if (dst) dst[out] = wc;
-        out++;
+        const unsigned char *u = (const unsigned char *)s;
+        unsigned char ch = u[0];
+        uint32_t cp = ch;
+        size_t seq = 1;
+        if (ch >= 0x80U) {
+            seq = ((ch & 0xE0U) == 0xC0U) ? 2 : ((ch & 0xF0U) == 0xE0U) ? 3 : ((ch & 0xF8U) == 0xF0U) ? 4 : 0;
+            if (!seq) { errno = EILSEQ; if (dst) *psrc = s; c->rax = (uint64_t)-1LL; return; }
+            for (size_t k = 1; k < seq; k++) {
+                if ((u[k] & 0xC0U) != 0x80U) { errno = EILSEQ; if (dst) *psrc = s; c->rax = (uint64_t)-1LL; return; }
+            }
+            cp = (seq == 2) ? (((uint32_t)(ch & 0x1FU) << 6) | (u[1] & 0x3FU))
+               : (seq == 3) ? (((uint32_t)(ch & 0x0FU) << 12) | ((uint32_t)(u[1] & 0x3FU) << 6) | (u[2] & 0x3FU))
+               : (((uint32_t)(ch & 0x07U) << 18) | ((uint32_t)(u[1] & 0x3FU) << 12) | ((uint32_t)(u[2] & 0x3FU) << 6) | (u[3] & 0x3FU));
+            if ((seq == 2 && cp < 0x80U) || (seq == 3 && cp < 0x800U) ||
+                (seq == 4 && (cp < 0x10000U || cp > 0x10FFFFU))) {
+                errno = EILSEQ; if (dst) *psrc = s; c->rax = (uint64_t)-1LL; return;
+            }
+        }
+        if (cp <= 0xFFFFU) {
+            if (dst) dst[out] = (uint16_t)cp;
+            out++;
+        } else {
+            if (dst && out + 1 >= len) break;
+            uint32_t v = cp - 0x10000U;
+            if (dst) {
+                dst[out] = (uint16_t)(0xD800U + (v >> 10));
+                dst[out + 1] = (uint16_t)(0xDC00U + (v & 0x3FFU));
+            }
+            out += 2;
+        }
+        s += seq;
     }
     if (dst && out < len) dst[out] = 0;
     if (dst) *psrc = *s ? s : NULL;
@@ -1315,7 +1472,12 @@ static void w_wcstoul_common(CPU64 *c, int mode) {
     if (!ws) { c->rax = 0; return; }
     char u8[256]; win32_w16_to_u8(ws, u8, sizeof(u8));
     char *end = NULL;
-    if (mode == 0)      c->rax = (uint32_t)strtoul(u8, &end, base);
+    if (mode == 0) {
+        errno = 0;
+        unsigned long v = strtoul(u8, &end, base);
+        if (v > UINT32_MAX) { v = UINT32_MAX; errno = ERANGE; }
+        c->rax = (uint64_t)(uint32_t)v;
+    }
     else if (mode == 1) c->rax = (uint64_t)strtoll(u8, &end, base);
     else if (mode == 2) c->rax = (uint64_t)strtoull(u8, &end, base);
     else if (mode == 3) c->xmm[0].df[0] = strtod(u8, &end);
@@ -1350,25 +1512,27 @@ static void w_mbstowcs_s(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t pconv = c->rcx; uint16_t *dst = (uint16_t *)(uintptr_t)c->rdx;
     size_t dsz = (size_t)c->r8; const char *src = (const char *)(uintptr_t)c->r9;
-    size_t n = 0;
-    if (src) {
-        if (dst && dsz > 0) n = win32_u8_to_w16(src, dst, dsz) + 1;
-        else n = strlen(src) + 1;
-    }
-    if (pconv) W64(pconv, n);
-    c->rax = 0;
+    size_t count = (size_t)win64_arg_i(c, 4);
+    if (!src || (dst && dsz == 0)) { if (pconv) W64(pconv, 0); c->rax = EINVAL; return; }
+    size_t full_n = u8_w16_len(src);
+    if (!dst) { if (pconv) W64(pconv, full_n + 1); c->rax = 0; return; }
+    size_t max_chars = (count == (size_t)-1) ? (dsz - 1) : (count < dsz - 1 ? count : dsz - 1);
+    size_t conv = win32_u8_to_w16(src, dst, max_chars + 1);
+    if (pconv) W64(pconv, conv + 1);
+    c->rax = (full_n > conv) ? 80ULL /* STRUNCATE */ : 0ULL;
 }
 static void w_wcstombs_s(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t pconv = c->rcx; char *dst = (char *)(uintptr_t)c->rdx;
     size_t dsz = (size_t)c->r8; const uint16_t *src = (const uint16_t *)(uintptr_t)c->r9;
-    size_t n = 0;
-    if (src) {
-        if (dst && dsz > 0) { win32_w16_to_u8(src, dst, dsz); n = strlen(dst) + 1; }
-        else { char tmp[2048]; win32_w16_to_u8(src, tmp, sizeof(tmp)); n = strlen(tmp) + 1; }
-    }
-    if (pconv) W64(pconv, n);
-    c->rax = 0;
+    size_t count = (size_t)win64_arg_i(c, 4);
+    if (!src || (dst && dsz == 0)) { if (pconv) W64(pconv, 0); c->rax = EINVAL; return; }
+    size_t full_n = w16_u8_len(src);
+    if (!dst) { if (pconv) W64(pconv, full_n + 1); c->rax = 0; return; }
+    size_t max_bytes = (count == (size_t)-1) ? (dsz - 1) : (count < dsz - 1 ? count : dsz - 1);
+    size_t conv = win32_w16_to_u8(src, dst, max_bytes + 1);
+    if (pconv) W64(pconv, conv + 1);
+    c->rax = (full_n > conv) ? 80ULL /* STRUNCATE */ : 0ULL;
 }
 static void w_wcrtomb_s(CPU64 *c, void *ud) {
     (void)ud;

@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -18,6 +19,7 @@
 #include <unistd.h>
 
 extern uint64_t win32_steam_flat_proc(const char *sym);
+extern void     win32_nt_dir_close(int fd);
 static _Thread_local uint32_t g_last_error = 0;
 
 uint32_t win32_get_last_error(void) { return g_last_error; }
@@ -76,38 +78,48 @@ static int win64_vsnprintf(char *out, size_t cap, const char *fmt, const CPU64 *
 
         char tmp[1024];
         int n = 0;
-        #define W64_SN(arg) \
-            (has_w_star && has_p_star ? snprintf(tmp, sizeof(tmp), spec, w_arg, p_arg, (arg)) : \
-             has_w_star               ? snprintf(tmp, sizeof(tmp), spec, w_arg, (arg)) : \
-             has_p_star               ? snprintf(tmp, sizeof(tmp), spec, p_arg, (arg)) : \
-                                        snprintf(tmp, sizeof(tmp), spec, (arg)))
+        #define W64_SN(b, bsz, arg) \
+            (has_w_star && has_p_star ? snprintf((b), (bsz), spec, w_arg, p_arg, (arg)) : \
+             has_w_star               ? snprintf((b), (bsz), spec, w_arg, (arg)) : \
+             has_p_star               ? snprintf((b), (bsz), spec, p_arg, (arg)) : \
+                                        snprintf((b), (bsz), spec, (arg)))
+        char *big = NULL;
+        #define W64_FMT(arg) do { \
+            n = W64_SN(tmp, sizeof(tmp), (arg)); \
+            if (n >= (int)sizeof(tmp)) { \
+                big = (char *)malloc((size_t)n + 1); \
+                if (big) n = W64_SN(big, (size_t)n + 1, (arg)); \
+            } \
+        } while (0)
         if (conv == 'n') {
             uint64_t np = win64_arg_i(c, slot++);
             if (np) { if (is_64) W64(np, pos); else W32(np, (uint32_t)pos); }
             continue;
         } else if (conv == 'f' || conv == 'F' || conv == 'e' || conv == 'E' || conv == 'g' || conv == 'G') {
             double d = win64_arg_d(c, slot++);
-            n = W64_SN(d);
+            W64_FMT(d);
         } else if (conv == 's') {
             const char *s = (const char *)(uintptr_t)win64_arg_i(c, slot++);
-            n = W64_SN(s ? s : "(null)");
+            W64_FMT(s ? s : "(null)");
         } else if (conv == 'p') {
             void *ptr = (void *)(uintptr_t)win64_arg_i(c, slot++);
-            n = W64_SN(ptr);
+            W64_FMT(ptr);
         } else {
             uint64_t v = win64_arg_i(c, slot++);
-            if (is_64) n = W64_SN((long long)v);
-            else       n = W64_SN((int)v);
+            if (is_64) W64_FMT((long long)v);
+            else       W64_FMT((int)v);
         }
+        #undef W64_FMT
         #undef W64_SN
         if (n > 0) {
-            int avail = n < (int)sizeof(tmp) ? n : (int)sizeof(tmp) - 1;
+            const char *src = big ? big : tmp;
+            int avail = big ? n : (n < (int)sizeof(tmp) ? n : (int)sizeof(tmp) - 1);
             for (int i = 0; i < avail; i++) {
-                if (pos + 1 < cap) out[pos] = tmp[i];
+                if (pos + 1 < cap) out[pos] = src[i];
                 pos++;
             }
-            if (n > avail) pos += (size_t)(n - avail);
         }
+        free(big);
     }
     if (cap > 0) out[(pos < cap) ? pos : (cap - 1)] = '\0';
     return (int)pos;
@@ -289,9 +301,15 @@ static void w_HeapAlloc(CPU64 *c, void *ud) {
 static void w_HeapReAlloc(CPU64 *c, void *ud) {
     (void)ud;
     uint32_t flags = (uint32_t)c->rdx;
+    void *old_ptr = (void *)(uintptr_t)c->r8;
     size_t sz = (size_t)c->r9;
-    void *p = realloc((void *)(uintptr_t)c->r8, sz ? sz : 1);
-    if (p && (flags & 0x08) && !c->r8) memset(p, 0, sz ? sz : 1);
+    size_t alloc_sz = sz ? sz : 1;
+    size_t old_sz = (old_ptr && (flags & 0x08)) ? malloc_size(old_ptr) : 0;
+    void *p = realloc(old_ptr, alloc_sz);
+    if (p && (flags & 0x08)) {
+        if (!old_ptr) memset(p, 0, alloc_sz);
+        else if (alloc_sz > old_sz) memset((uint8_t *)p + old_sz, 0, alloc_sz - old_sz);
+    }
     c->rax = (uint64_t)(uintptr_t)p;
 }
 static void w_HeapFree(CPU64 *c, void *ud) {
@@ -346,18 +364,42 @@ static void vm_decommit(uint64_t addr, uint64_t size) {
     uint64_t lo = addr & ~0xFFFULL;
     uint64_t hi = size ? (addr + size + 0xFFFULL) & ~0xFFFULL : base + len;
     if (hi < lo || hi > base + len) hi = base + len;
-    uint64_t plo = (lo + 0x3FFFULL) & ~0x3FFFULL, phi = hi & ~0x3FFFULL; /* whole 16 KiB host pages */
+    uint64_t pg = (uint64_t)getpagesize();
+    if (pg < 0x1000ULL) pg = 0x1000ULL;
+    uint64_t plo = (lo + pg - 1ULL) & ~(pg - 1ULL), phi = hi & ~(pg - 1ULL);
     if (plo >= phi || mmap((void *)(uintptr_t)plo, (size_t)(phi - plo), PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        uint64_t hlo = lo & ~(pg - 1ULL), hhi = (hi + pg - 1ULL) & ~(pg - 1ULL);
+        if (hhi > base + len) hhi = base + len;
+        if (hlo < hhi) mprotect((void *)(uintptr_t)hlo, (size_t)(hhi - hlo), PROT_READ | PROT_WRITE);
         memset((void *)(uintptr_t)lo, 0, (size_t)(hi - lo));
     } else {
-        memset((void *)(uintptr_t)lo, 0, (size_t)(plo - lo));
-        memset((void *)(uintptr_t)phi, 0, (size_t)(hi - phi));
+        if (lo < plo) {
+            uint64_t hlo = lo & ~(pg - 1ULL);
+            mprotect((void *)(uintptr_t)hlo, (size_t)(plo - hlo), PROT_READ | PROT_WRITE);
+            memset((void *)(uintptr_t)lo, 0, (size_t)(plo - lo));
+        }
+        if (hi > phi) {
+            uint64_t hhi = (hi + pg - 1ULL) & ~(pg - 1ULL);
+            if (hhi > base + len) hhi = base + len;
+            mprotect((void *)(uintptr_t)phi, (size_t)(hhi - phi), PROT_READ | PROT_WRITE);
+            memset((void *)(uintptr_t)phi, 0, (size_t)(hi - phi));
+        }
     }
     if (r->page_prot) {
         size_t i0 = (size_t)((lo - base) >> 12);
         size_t i1 = (size_t)((hi - base) >> 12);
         for (size_t i = i0; i < i1; i++) r->page_prot[i] = (uint8_t)(PROT_READ | PROT_WRITE);
+        uint64_t hlo = lo & ~(pg - 1ULL), hhi = (hi + pg - 1ULL) & ~(pg - 1ULL);
+        if (hhi > base + len) hhi = base + len;
+        size_t step = (size_t)(pg >> 12), total_sub = (size_t)(len >> 12);
+        for (uint64_t hpg = hlo; hpg < hhi; hpg += pg) {
+            size_t s0 = (size_t)((hpg - base) >> 12);
+            size_t s1 = (s0 + step <= total_sub) ? (s0 + step) : total_sub;
+            int uprot = PROT_NONE;
+            for (size_t s = s0; s < s1; s++) uprot |= (int)r->page_prot[s];
+            mprotect((void *)(uintptr_t)hpg, (size_t)((hpg + pg <= base + len) ? pg : (base + len - hpg)), uprot);
+        }
     }
     pthread_mutex_unlock(&g_vm_mu);
 }
@@ -479,17 +521,75 @@ static void w_VirtualFree(CPU64 *c, void *ud) {
     }
     c->rax = 1;
 }
+static uint32_t posix_to_win_prot(int p) {
+    if (p == PROT_NONE) return 0x01U; /* PAGE_NOACCESS */
+    if (p == PROT_READ) return 0x02U; /* PAGE_READONLY */
+    return 0x04U; /* PAGE_READWRITE */
+}
 static void w_VirtualProtect(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t addr = c->rcx;
     size_t sz = (size_t)c->rdx;
     uint32_t np = (uint32_t)c->r8;
-    if (c->r9) W32(c->r9, 0x04 /* PAGE_READWRITE */);
-    if (!addr || sz == 0) { c->rax = 0; return; }
+    if (!addr || sz == 0) { if (c->r9) W32(c->r9, 0x04U); c->rax = 0; return; }
+    int new_prot = win_prot_to_posix(np);
     uint64_t pg = (uint64_t)getpagesize();
-    uint64_t lo = addr & ~(pg - 1ULL);
-    uint64_t hi = (addr + sz + pg - 1ULL) & ~(pg - 1ULL);
-    c->rax = (mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), win_prot_to_posix(np)) == 0) ? 1 : 0;
+    if (pg < 0x1000ULL) pg = 0x1000ULL;
+    uint32_t old_prot = 0x04U;
+    int ok = 1;
+    pthread_mutex_lock(&g_vm_mu);
+    VmRegion *r = NULL;
+    for (size_t i = 0; i < g_vm_n; i++) {
+        if (addr >= g_vm_regs[i].base && addr - g_vm_regs[i].base < g_vm_regs[i].size) {
+            r = &g_vm_regs[i];
+            break;
+        }
+    }
+    if (r) {
+        uint64_t rbase = r->base, rsize = r->size, rend = rbase + rsize;
+        uint64_t sub_lo = addr & ~0xFFFULL;
+        uint64_t sub_off = addr - sub_lo;
+        uint64_t max_span = rend - sub_lo;
+        uint64_t end_off = ((uint64_t)sz > max_span - sub_off) ? max_span : (sub_off + (uint64_t)sz);
+        uint64_t sub_hi = sub_lo + ((end_off + 0xFFFULL) & ~0xFFFULL);
+        if (sub_hi > rend) sub_hi = rend;
+        if (!r->page_prot) {
+            size_t npages = (size_t)(rsize >> 12);
+            r->page_prot = (uint8_t *)malloc(npages);
+            if (r->page_prot) memset(r->page_prot, (uint8_t)(PROT_READ | PROT_WRITE), npages);
+        }
+        uint64_t lo = sub_lo & ~(pg - 1ULL);
+        uint64_t hi = (sub_hi + pg - 1ULL) & ~(pg - 1ULL);
+        if (lo < rbase) lo = rbase;
+        if (hi > rend) hi = rend;
+        if (r->page_prot) {
+            size_t i0 = (size_t)((sub_lo - rbase) >> 12);
+            size_t i1 = (size_t)((sub_hi - rbase) >> 12);
+            old_prot = posix_to_win_prot((int)r->page_prot[i0]);
+            for (size_t i = i0; i < i1; i++) r->page_prot[i] = (uint8_t)new_prot;
+            size_t step = (size_t)(pg >> 12);
+            size_t total_sub = (size_t)(rsize >> 12);
+            for (uint64_t hpg = lo; hpg < hi; hpg += pg) {
+                size_t s0 = (size_t)((hpg - rbase) >> 12);
+                size_t s1 = (s0 + step <= total_sub) ? (s0 + step) : total_sub;
+                int uprot = PROT_NONE;
+                for (size_t s = s0; s < s1; s++) uprot |= (int)r->page_prot[s];
+                size_t hlen = (size_t)((hpg + pg <= rend) ? pg : (rend - hpg));
+                if (mprotect((void *)(uintptr_t)hpg, hlen, uprot) != 0) ok = 0;
+            }
+        } else {
+            ok = (mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), new_prot) == 0);
+        }
+        pthread_mutex_unlock(&g_vm_mu);
+    } else {
+        pthread_mutex_unlock(&g_vm_mu);
+        uint64_t lo = addr & ~(pg - 1ULL);
+        uint64_t hi = (addr + sz + pg - 1ULL) & ~(pg - 1ULL);
+        ok = (mprotect((void *)(uintptr_t)lo, (size_t)(hi - lo), new_prot) == 0);
+    }
+    if (c->r9) W32(c->r9, old_prot);
+    if (ok) dyn_x86_invalidate();
+    c->rax = ok ? 1 : 0;
 }
 
 void win32_set_last_error(uint32_t err) { g_last_error = err; }
@@ -1120,33 +1220,42 @@ static void w_GetThreadContext(CPU64 *c, void *ud) {
     (void)ud;
     uint64_t ctx = c->rdx;
     if (!ctx) { c->rax = 0; return; }
-    CPU64 *tcpu = NULL;
+    CPU64 snap;
+    int have = 0;
     if (c->rcx == (uint64_t)-2ULL) {
-        tcpu = g_tls_cpu;
+        if (g_tls_cpu) { snap = *g_tls_cpu; have = 1; }
     } else {
         pthread_mutex_lock(&g_wh_mu);
         WinHandleObj *ho = wh_get(c->rcx);
-        if (ho && ho->kind == WH_THREAD && !ho->finished) tcpu = ho->cpu;
+        if (ho && ho->kind == WH_THREAD && !ho->finished && ho->cpu) {
+            snap = *ho->cpu;
+            have = 1;
+        }
         pthread_mutex_unlock(&g_wh_mu);
     }
-    if (!tcpu) { c->rax = 0; return; }
-    W64(ctx + 0x78, tcpu->rax);
-    W64(ctx + 0x80, tcpu->rcx);
-    W64(ctx + 0x88, tcpu->rdx);
-    W64(ctx + 0x90, tcpu->rbx);
-    W64(ctx + 0x98, tcpu->rsp);
-    W64(ctx + 0xa0, tcpu->rbp);
-    W64(ctx + 0xa8, tcpu->rsi);
-    W64(ctx + 0xb0, tcpu->rdi);
-    W64(ctx + 0xb8, tcpu->r8);
-    W64(ctx + 0xc0, tcpu->r9);
-    W64(ctx + 0xc8, tcpu->r10);
-    W64(ctx + 0xd0, tcpu->r11);
-    W64(ctx + 0xd8, tcpu->r12);
-    W64(ctx + 0xe0, tcpu->r13);
-    W64(ctx + 0xe8, tcpu->r14);
-    W64(ctx + 0xf0, tcpu->r15);
-    W64(ctx + 0xf8, tcpu->rip);
+    if (!have) { c->rax = 0; return; }
+    W32(ctx + 0x34, snap.mxcsr);
+    uint32_t ef = 0x202U | (snap.cf & 1U) | ((snap.pf & 1U) << 2) | ((snap.af & 1U) << 4)
+                | ((snap.zf & 1U) << 6) | ((snap.sf & 1U) << 7) | ((snap.df & 1U) << 10) | ((snap.of & 1U) << 11);
+    W32(ctx + 0x44, ef);
+    W64(ctx + 0x78, snap.rax);
+    W64(ctx + 0x80, snap.rcx);
+    W64(ctx + 0x88, snap.rdx);
+    W64(ctx + 0x90, snap.rbx);
+    W64(ctx + 0x98, snap.rsp);
+    W64(ctx + 0xa0, snap.rbp);
+    W64(ctx + 0xa8, snap.rsi);
+    W64(ctx + 0xb0, snap.rdi);
+    W64(ctx + 0xb8, snap.r8);
+    W64(ctx + 0xc0, snap.r9);
+    W64(ctx + 0xc8, snap.r10);
+    W64(ctx + 0xd0, snap.r11);
+    W64(ctx + 0xd8, snap.r12);
+    W64(ctx + 0xe0, snap.r13);
+    W64(ctx + 0xe8, snap.r14);
+    W64(ctx + 0xf0, snap.r15);
+    W64(ctx + 0xf8, snap.rip);
+    for (int i = 0; i < 16; i++) W128(ctx + 0x1A0ULL + (uint64_t)i * 16ULL, snap.xmm[i]);
     c->rax = 1;
 }
 
@@ -1296,11 +1405,12 @@ static void w_CancelWaitableTimer(CPU64 *c, void *ud) {
 static int wh_is_signaled_locked(uint64_t h) {
     if (h >= WIN32_HANDLE_MUTEX_BASE && h < WIN32_HANDLE_MUTEX_LIMIT) return 1; /* mutex */
     WinHandleObj *ho = wh_get(h);
-    if (!ho) return 1;
+    if (!ho || ho->closed) return -1;
     if (ho->kind == WH_EVENT || ho->kind == WH_TIMER) return ho->ev_signaled;
     if (ho->kind == WH_SEMAPHORE) return ho->sem_count > 0;
     if (ho->kind == WH_THREAD) return ho->finished;
-    return 1;
+    if (ho->kind == WH_FILE) return 1;
+    return -1;
 }
 
 static __thread int g_tls_waited_thread; /* the satisfied wait was on a thread, which then has to be joined */
@@ -1340,7 +1450,13 @@ static uint32_t wait_handles_locked(const uint64_t *handles, uint32_t count, int
         if (wait_all) {
             int all_ready = 1;
             for (uint32_t i = 0; i < count; i++) {
-                if (!wh_is_signaled_locked(handles[i])) { all_ready = 0; break; }
+                int st = wh_is_signaled_locked(handles[i]);
+                if (st < 0) {
+                    pthread_mutex_unlock(&g_wh_mu);
+                    win32_set_last_error(6U /* ERROR_INVALID_HANDLE */);
+                    return 0xFFFFFFFFU;
+                }
+                if (!st) all_ready = 0;
             }
             if (all_ready) {
                 for (uint32_t i = 0; i < count; i++) wh_consume_locked(handles[i]);
@@ -1349,7 +1465,13 @@ static uint32_t wait_handles_locked(const uint64_t *handles, uint32_t count, int
             }
         } else {
             for (uint32_t i = 0; i < count; i++) {
-                if (wh_is_signaled_locked(handles[i])) {
+                int st = wh_is_signaled_locked(handles[i]);
+                if (st < 0) {
+                    pthread_mutex_unlock(&g_wh_mu);
+                    win32_set_last_error(6U /* ERROR_INVALID_HANDLE */);
+                    return 0xFFFFFFFFU;
+                }
+                if (st > 0) {
                     wh_consume_locked(handles[i]);
                     pthread_mutex_unlock(&g_wh_mu);
                     return i; /* WAIT_OBJECT_0 + i */
@@ -1500,7 +1622,7 @@ static void w_CloseHandle(CPU64 *c, void *ud) {
     if (win32_close_file_mapping(c->rcx)) { c->rax = 1; return; }
     int fd = win32_handle_to_fd(c->rcx);
     if (fd >= 0) {
-        if (fd > 2) close(fd);
+        if (fd > 2) { win32_nt_dir_close(fd); close(fd); }
         c->rax = 1;
         return;
     }
@@ -1519,7 +1641,7 @@ static void w_CloseHandle(CPU64 *c, void *ud) {
     if (g_wh_multi_waiters > 0) pthread_cond_broadcast(&g_wh_cv);
     wh_free_locked(ho);
     pthread_mutex_unlock(&g_wh_mu);
-    if (fd_to_close >= 0) close(fd_to_close);
+    if (fd_to_close >= 0) { win32_nt_dir_close(fd_to_close); close(fd_to_close); }
     c->rax = 1;
 }
 
@@ -1674,7 +1796,11 @@ static void w_MultiByteToWideChar(CPU64 *c, void *ud) {
             out += 2;
         }
     }
-    if (dst && dst_cap > 0 && out > (size_t)dst_cap) out = (size_t)dst_cap;
+    if (dst && dst_cap > 0 && out > (size_t)dst_cap) {
+        win32_set_last_error(122U /* ERROR_INSUFFICIENT_BUFFER */);
+        c->rax = 0;
+        return;
+    }
     c->rax = out;
 }
 static void w_WideCharToMultiByte(CPU64 *c, void *ud) {
@@ -1715,7 +1841,11 @@ static void w_WideCharToMultiByte(CPU64 *c, void *ud) {
             nb = 4;
         }
         if (dst && dst_cap > 0) {
-            if (out + nb > (size_t)dst_cap) break;
+            if (out + nb > (size_t)dst_cap) {
+                win32_set_last_error(122U /* ERROR_INSUFFICIENT_BUFFER */);
+                c->rax = 0;
+                return;
+            }
             memcpy(dst + out, tmp, nb);
         }
         out += nb;
@@ -1818,7 +1948,7 @@ static WinHwndObj  *g_hwnds[64];
 static WinClassObj  g_wndclasses[32];
 static int          g_wndclass_count = 0;
 static uint64_t     g_last_class_wndproc = 0;
-static uint64_t     g_primary_hwnd = 0x1000ULL;
+static uint64_t     g_primary_hwnd = 0;
 static uint64_t     g_capture_hwnd = 0;
 static uint8_t      g_vk_down[256];
 static uint8_t      g_xbtn_down[2];
@@ -2308,21 +2438,33 @@ uint32_t win32_get_raw_input_buffer(uint64_t pdata, uint64_t pcb_va, uint32_t hd
         W32(pcb_va, first_sz);
         return (uint32_t)-1;
     }
+    uint64_t consumed[WIN32_MSG_Q_SIZE];
     uint32_t count = 0;
     uint32_t off = 0;
     while (g_raw_buf_head != g_raw_buf_tail) {
         uint32_t sz = raw_rec_size(g_raw_buf_q[g_raw_buf_head]);
         if (off + sz > cap) break;
         memcpy((void *)(uintptr_t)(pdata + off), g_raw_buf_q[g_raw_buf_head], sz);
+        consumed[count] = g_raw_buf_hraw[g_raw_buf_head];
         g_raw_buf_head = (g_raw_buf_head + 1) & WIN32_MSG_Q_MASK;
         off += sz;
         count++;
     }
-    /* Remove matching WM_INPUT entries from msg queue to avoid double delivery. */
+    /* Remove only matching consumed WM_INPUT entries from msg queue to avoid double delivery. */
     if (count > 0 && g_msg_head != g_msg_tail) {
         int r = g_msg_head, w = g_msg_head;
         while (r != g_msg_tail) {
-            if (g_msg_q[r].wm != 0x00FF) {
+            int drop = 0;
+            if (g_msg_q[r].wm == 0x00FF) {
+                for (uint32_t i = 0; i < count; i++) {
+                    if (consumed[i] && g_msg_q[r].lp == consumed[i]) {
+                        consumed[i] = 0;
+                        drop = 1;
+                        break;
+                    }
+                }
+            }
+            if (!drop) {
                 if (w != r) g_msg_q[w] = g_msg_q[r];
                 w = (w + 1) & WIN32_MSG_Q_MASK;
             }
@@ -2497,7 +2639,8 @@ static void create_window_common(CPU64 *c, const char *cls_name, const char *tit
     int raw_h = (int)win64_arg_i(c, 7);
     uint64_t parent = win64_arg_i(c, 8);
     int is_helper = (g_primary_hwnd != 0) &&
-                    ((raw_w <= 1 && raw_h <= 1) || (style & 0x48000000U /* WS_CHILD | WS_DISABLED */) ||
+                    ((raw_w != (int)0x80000000U && raw_h != (int)0x80000000U && raw_w <= 1 && raw_h <= 1) ||
+                     (style & 0x48000000U /* WS_CHILD | WS_DISABLED */) ||
                      parent != 0 || (cls_name && strcasecmp(cls_name, "shaderdx8") == 0));
     int w = (raw_w > 0 && raw_w <= 8192) ? raw_w : (is_helper ? 1 : 1280);
     int h = (raw_h > 0 && raw_h <= 8192) ? raw_h : (is_helper ? 1 : 720);

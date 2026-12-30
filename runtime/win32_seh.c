@@ -3,6 +3,7 @@
 #include "win32_common.h"
 #include "win64_abi.h"
 
+#include <mach/mach.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -25,9 +26,22 @@
 #define SEH_STATUS_GCC_UNWIND     0x21474343U
 #define SEH_STATUS_MS_VC_NAME     0x406D1388U
 
-static uint64_t        g_veh_list[SEH_MAX_VEH];
-static int             g_veh_count = 0;
+typedef struct {
+    int      count;
+    uint64_t list[SEH_MAX_VEH];
+} VehSnapshot;
+
+static VehSnapshot     g_veh_snaps[64];
+static uint32_t        g_veh_snap_idx = 0;
+static VehSnapshot    *g_veh_active = &g_veh_snaps[0];
 static pthread_mutex_t g_veh_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static int seh_read_u64(uint64_t addr, uint64_t *out) {
+    if (addr < 0x10000ULL) return 0;
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)addr, 8,
+                             (vm_address_t)out, &got) == KERN_SUCCESS && got == 8;
+}
 
 static _Thread_local uint8_t  g_seh_raise_ctx[SEH_MAX_RAISE_DEPTH][SEH_CONTEXT_SIZE];
 static _Thread_local uint64_t g_seh_raise_exc[SEH_MAX_RAISE_DEPTH];
@@ -95,7 +109,9 @@ static void seh_capture_context(const CPU64 *c, uint64_t ctx_va) {
     W64(ctx_va + 0xC8, c->r10); W64(ctx_va + 0xD0, c->r11);
     W64(ctx_va + 0xD8, c->r12); W64(ctx_va + 0xE0, c->r13);
     W64(ctx_va + 0xE8, c->r14); W64(ctx_va + 0xF0, c->r15);
-    W64(ctx_va + 0xF8, c->rsp ? R64(c->rsp) : c->rip);
+    uint64_t ret_ip = c->rip;
+    if (c->rsp) seh_read_u64(c->rsp, &ret_ip);
+    W64(ctx_va + 0xF8, ret_ip);
     for (int i = 0; i < 16; i++) W128(ctx_va + 0x1A0ULL + (uint64_t)i * 16ULL, c->xmm[i]);
 }
 
@@ -188,6 +204,7 @@ static uint64_t seh_virtual_unwind_step(
         }
         uint32_t prolog_off = (hop == 0 && control_pc >= image_base + beg_rva)
                               ? (uint32_t)(control_pc - (image_base + beg_rva)) : 0xFFFFU;
+        int fpreg_active = 0;
         for (uint32_t i = 0; i < ncodes; ) {
             uint8_t coff = R8(uw + 4 + i * 2ULL);
             uint8_t op_info = R8(uw + 4 + i * 2ULL + 1);
@@ -210,18 +227,23 @@ static uint64_t seh_virtual_unwind_step(
                     rsp += ((uint64_t)info + 1ULL) * 8ULL;
                 } else if (op == 3 && fpreg) {
                     rsp = R64(ctx_va + 0x78ULL + (uint64_t)fpreg * 8ULL) - (uint64_t)fpoff * 16ULL;
+                    fpreg_active = 1;
                 } else if (op == 4) {
                     uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 8ULL;
-                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
+                    uint64_t sbase = (fpreg && fpreg_active) ? est : rsp;
+                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(sbase + off));
                 } else if (op == 5) {
                     uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
-                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(rsp + off));
+                    uint64_t sbase = (fpreg && fpreg_active) ? est : rsp;
+                    W64(ctx_va + 0x78ULL + (uint64_t)info * 8ULL, R64(sbase + off));
                 } else if (op == 8) {
                     uint64_t off = (uint64_t)R16(uw + 4 + (i + 1) * 2ULL) * 16ULL;
-                    W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
+                    uint64_t sbase = (fpreg && fpreg_active) ? est : rsp;
+                    W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(sbase + off));
                 } else if (op == 9) {
                     uint64_t off = R32(uw + 4 + (i + 1) * 2ULL);
-                    W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(rsp + off));
+                    uint64_t sbase = (fpreg && fpreg_active) ? est : rsp;
+                    W128(ctx_va + 0x1A0ULL + (uint64_t)info * 16ULL, R128(sbase + off));
                 } else if (op == 10) {
                     uint64_t mf = rsp + (info ? 8ULL : 0ULL);
                     W64(ctx_va + 0xF8, R64(mf));
@@ -276,8 +298,6 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
     if ((orig_flags & SEH_EXC_TARGET_UNWIND) && target_ip && g_seh_target_ctx_va) {
         uint64_t tctx = g_seh_target_ctx_va;
         g_seh_target_ctx_va = 0;
-        if (g_seh_raise_depth > 0 && (!had_exc_rec || g_seh_raise_exc[g_seh_raise_depth - 1] == exc_rec))
-            g_seh_raise_depth--;
         seh_apply_context(c, tctx);
         if (retval) c->rax = retval;
         if (R32(exc_rec) == SEH_STATUS_GCC_UNWIND) {
@@ -303,9 +323,8 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
     for (int depth = 0; depth < SEH_MAX_WALK_DEPTH; depth++) {
         uint64_t cur_rip = R64(ctx_va + 0xF8);
         if (cur_rip < 0x10000ULL) break;
-        uint64_t img_base = 0, lookup_pc = (depth > 0) ? (cur_rip - 1ULL) : cur_rip;
+        uint64_t img_base = 0, lookup_pc = cur_rip - 1ULL;
         uint64_t rf = seh_lookup_pdata(lookup_pc, &img_base);
-        if (!rf && depth == 0) { lookup_pc = cur_rip - 1ULL; rf = seh_lookup_pdata(lookup_pc, &img_base); }
         if (!rf) {
             uint64_t sp = R64(ctx_va + 0x98);
             if (sp < 0x10000ULL) break;
@@ -342,7 +361,6 @@ static void seh_unwind_ex(CPU64 *c, uint64_t target_frame, uint64_t target_ip,
                 rt_invoke_win64(c, handler, exc_rec, est_frame, ctx_va, (uint64_t)(uintptr_t)disp_ctx, 0, 0);
                 g_seh_target_ctx_va = prev_tctx;
             }
-            if (popped_raise && g_seh_raise_depth > 0) g_seh_raise_depth--;
             seh_apply_context(c, ctx_va);
             if (target_ip) {
                 uint64_t tf_base = 0;
@@ -431,18 +449,22 @@ static void w_AddVectoredExceptionHandler(CPU64 *c, void *ud) {
     uint64_t fn = c->rdx;
     if (!fn) { c->rax = 0; return; }
     pthread_mutex_lock(&g_veh_mu);
-    if (g_veh_count >= SEH_MAX_VEH) {
+    const VehSnapshot *cur = g_veh_active;
+    if (cur->count >= SEH_MAX_VEH) {
         pthread_mutex_unlock(&g_veh_mu);
         c->rax = 0;
         return;
     }
-    if (first && g_veh_count > 0) {
-        memmove(&g_veh_list[1], &g_veh_list[0], (size_t)g_veh_count * sizeof(uint64_t));
-        g_veh_list[0] = fn;
+    VehSnapshot *nxt = &g_veh_snaps[(++g_veh_snap_idx) & 63U];
+    if (first && cur->count > 0) {
+        nxt->list[0] = fn;
+        memcpy(&nxt->list[1], cur->list, (size_t)cur->count * sizeof(uint64_t));
     } else {
-        g_veh_list[g_veh_count] = fn;
+        if (cur->count > 0) memcpy(nxt->list, cur->list, (size_t)cur->count * sizeof(uint64_t));
+        nxt->list[cur->count] = fn;
     }
-    g_veh_count++;
+    nxt->count = cur->count + 1;
+    __atomic_store_n(&g_veh_active, nxt, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_veh_mu);
     c->rax = fn;
 }
@@ -452,10 +474,15 @@ static void w_RemoveVectoredExceptionHandler(CPU64 *c, void *ud) {
     uint64_t h = c->rcx;
     int removed = 0;
     pthread_mutex_lock(&g_veh_mu);
-    for (int i = 0; i < g_veh_count; i++) {
-        if (g_veh_list[i] == h) {
-            memmove(&g_veh_list[i], &g_veh_list[i + 1], (size_t)(g_veh_count - 1 - i) * sizeof(uint64_t));
-            g_veh_count--;
+    const VehSnapshot *cur = g_veh_active;
+    for (int i = 0; i < cur->count; i++) {
+        if (cur->list[i] == h) {
+            VehSnapshot *nxt = &g_veh_snaps[(++g_veh_snap_idx) & 63U];
+            if (i > 0) memcpy(nxt->list, cur->list, (size_t)i * sizeof(uint64_t));
+            if (i + 1 < cur->count)
+                memcpy(&nxt->list[i], &cur->list[i + 1], (size_t)(cur->count - 1 - i) * sizeof(uint64_t));
+            nxt->count = cur->count - 1;
+            __atomic_store_n(&g_veh_active, nxt, __ATOMIC_RELEASE);
             removed = 1;
             break;
         }
@@ -493,11 +520,9 @@ static void w_RaiseException(CPU64 *c, void *ud) {
     uint64_t exc_ptrs[2] = { (uint64_t)(uintptr_t)exc_rec, (uint64_t)(uintptr_t)ctx_buf };
 
     uint64_t vehs[SEH_MAX_VEH];
-    int nveh = 0;
-    pthread_mutex_lock(&g_veh_mu);
-    nveh = g_veh_count;
-    for (int i = 0; i < nveh; i++) vehs[i] = g_veh_list[i];
-    pthread_mutex_unlock(&g_veh_mu);
+    const VehSnapshot *vs = __atomic_load_n(&g_veh_active, __ATOMIC_ACQUIRE);
+    int nveh = vs->count;
+    for (int i = 0; i < nveh; i++) vehs[i] = vs->list[i];
     for (int i = 0; i < nveh; i++) {
         int32_t disp = (int32_t)rt_invoke_win64(c, vehs[i], (uint64_t)(uintptr_t)exc_ptrs, 0, 0, 0, 0, 0);
         if (disp == -1 /* EXCEPTION_CONTINUE_EXECUTION */) {
@@ -597,8 +622,9 @@ static int seh_unwind_leaf(uint64_t fn_va, uint64_t ctx_va,
     if (out_ctrl_pc) *out_ctrl_pc = 0;
     if (!rf) {
         uint64_t sp = R64(ctx_va + 0x98);
-        if (!seh_return_follows_call(R64(sp), fn_va)) return 0;
-        W64(ctx_va + 0xF8, R64(sp));
+        uint64_t ret = 0;
+        if (!seh_read_u64(sp, &ret) || !seh_return_follows_call(ret, fn_va)) return 0;
+        W64(ctx_va + 0xF8, ret);
         W64(ctx_va + 0x98, sp + 8ULL);
         return 1;
     }
@@ -637,13 +663,12 @@ int rt_seh_memory_fault(CPU64 *c, uint64_t fn_va, uint64_t fault_va, int is_writ
     W64((uint64_t)(uintptr_t)exc_rec + 40, fault_va);
     seh_capture_context(c, ctx_va);
     W64(ctx_va + 0x98, c->rsp); /* no return address has been pushed for this "call" */
+    W64(ctx_va + 0xF8, fn_va);
     /* Offer hardware fault to registered Vectored Exception Handlers first, matching w_RaiseException. */
     uint64_t vehs[SEH_MAX_VEH];
-    int nveh = 0;
-    pthread_mutex_lock(&g_veh_mu);
-    nveh = g_veh_count;
-    for (int i = 0; i < nveh; i++) vehs[i] = g_veh_list[i];
-    pthread_mutex_unlock(&g_veh_mu);
+    const VehSnapshot *vs = __atomic_load_n(&g_veh_active, __ATOMIC_ACQUIRE);
+    int nveh = vs->count;
+    for (int i = 0; i < nveh; i++) vehs[i] = vs->list[i];
     if (nveh > 0) {
         uint64_t exc_ptrs[2] = { (uint64_t)(uintptr_t)exc_rec, ctx_va };
         for (int i = 0; i < nveh; i++) {
@@ -688,6 +713,7 @@ int rt_seh_memory_fault(CPU64 *c, uint64_t fn_va, uint64_t fault_va, int is_writ
             g_seh_raise_depth = saved_depth;
             if ((uint32_t)d == 0U /* ExceptionContinueExecution */) {
                 seh_apply_context(c, ctx_va);
+                if (R64(ctx_va + 0xF8) == leaf_pc) c->rip = saved.rip;
                 return 1;
             }
         }

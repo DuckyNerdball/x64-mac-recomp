@@ -401,7 +401,7 @@ static OSStatus au_Render(void *self, AudioUnitRenderActionFlags *ioFlags, const
     if (inFrames > (UInt32)INT32_MAX) return kAudio_ParamError;
     size_t need = (size_t)inFrames * sizeof(float);
     UInt32 nch = ioData->mNumberBuffers;
-    for (UInt32 ch = 0; ch < nch && ch < 2; ch++) {
+    for (UInt32 ch = 0; ch < nch && ch < VST2_MAX_CH; ch++) {
         if (ioData->mBuffers[ch].mData && ioData->mBuffers[ch].mDataByteSize < need)
             return kAudio_ParamError;
     }
@@ -412,7 +412,7 @@ static OSStatus au_Render(void *self, AudioUnitRenderActionFlags *ioFlags, const
         OSStatus st = cb.inputProc(cb.inputProcRefCon, ioFlags, inTimeStamp, inBus, inFrames, ioData);
         if (st != noErr) return st;
         nch = ioData->mNumberBuffers;
-        for (UInt32 ch = 0; ch < nch && ch < 2; ch++) {
+        for (UInt32 ch = 0; ch < nch && ch < VST2_MAX_CH; ch++) {
             if (ioData->mBuffers[ch].mData && ioData->mBuffers[ch].mDataByteSize < need)
                 return kAudio_ParamError;
         }
@@ -431,7 +431,7 @@ static OSStatus au_Render(void *self, AudioUnitRenderActionFlags *ioFlags, const
         memset(inst->out_bufs[ch], 0, need);
     }
     vst2_call_process_replacing(inst, inst->in_ptrs, inst->out_ptrs, (int32_t)inFrames);
-    for (UInt32 ch = 0; ch < nch && ch < 2; ch++) {
+    for (UInt32 ch = 0; ch < nch && ch < VST2_MAX_CH; ch++) {
         if (ioData->mBuffers[ch].mData) {
             memcpy(ioData->mBuffers[ch].mData, inst->out_bufs[ch], need);
         }
@@ -468,18 +468,20 @@ static OSStatus au_Open(void *self, AudioComponentInstance comp) {
         rt_destroy_thread_cpu(&inst->cpu);
         return kAudioUnitErr_FailedInitialization;
     }
+    int32_t num_in  = (int32_t)R32(eff + VST_OFF_NUM_INPUTS);
+    int32_t num_out = (int32_t)R32(eff + VST_OFF_NUM_OUTPUTS);
+    if (num_in < 0 || num_in > VST2_MAX_CH || num_out < 0 || num_out > VST2_MAX_CH) {
+        rt_destroy_thread_cpu(&inst->cpu);
+        return kAudioUnitErr_FailedInitialization;
+    }
     inst->effect_va       = eff;
     inst->dispatcher_va   = R64(eff + VST_OFF_DISPATCHER);
     inst->set_param_va    = R64(eff + VST_OFF_SETPARAM);
     inst->get_param_va    = R64(eff + VST_OFF_GETPARAM);
     inst->process_repl_va = R64(eff + VST_OFF_PROCESS_REPL);
     inst->num_params      = (int32_t)R32(eff + VST_OFF_NUM_PARAMS);
-    inst->num_inputs      = (int32_t)R32(eff + VST_OFF_NUM_INPUTS);
-    inst->num_outputs     = (int32_t)R32(eff + VST_OFF_NUM_OUTPUTS);
-    if (inst->num_inputs > VST2_MAX_CH || inst->num_outputs > VST2_MAX_CH) {
-        rt_destroy_thread_cpu(&inst->cpu);
-        return kAudioUnitErr_FailedInitialization;
-    }
+    inst->num_inputs      = num_in;
+    inst->num_outputs     = num_out;
     inst->sample_rate     = 44100.0;
     inst->max_frames      = 512;
     inst->stream_fmt.mSampleRate       = 44100.0;
@@ -500,7 +502,7 @@ static OSStatus au_Close(void *self) {
         vst2_call_dispatcher(inst, VST_EFF_CLOSE, 0, 0, NULL, 0.0f);
         inst->effect_va = 0;
     }
-    for (int ch = 0; ch < 2; ch++) {
+    for (int ch = 0; ch < VST2_MAX_CH; ch++) {
         free(inst->in_bufs[ch]);
         free(inst->out_bufs[ch]);
     }
