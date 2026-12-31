@@ -66,7 +66,7 @@ See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) for the public game/API matri
 
 Planned games currently being integrated or queued for testing (not yet verified playable):
 
-- **Unity (D3D11):** Content Warning, ULTRAKILL, Mouthwashing, MiSide, Iron Lung, Supermarket Simulator, Schedule I, Outer Wilds, Risk of Rain 2, The Forest, Sons of the Forest
+- **Unity (D3D11):** Content Warning, ULTRAKILL, Mouthwashing, MiSide, Iron Lung, Supermarket Simulator, Outer Wilds, Risk of Rain 2, The Forest, Sons of the Forest
 - **Unreal Engine 4/5 (D3D11):** Deep Rock Galactic, Escape the Backrooms, Poppy Playtime Chapter 1, Chained Together
 - **Source 1 (D3D9):** Left 4 Dead 2, Black Mesa
 

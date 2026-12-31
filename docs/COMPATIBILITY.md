@@ -8,18 +8,19 @@ Public tracker of games, engines, and binary formats tested with **x64-mac-recom
 
 ## Games & Applications
 
-| Title | Target / AppID | Engine & Graphics API | Hardware Tested | Status | Measured FPS | Known Issues | Proof |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **Buckshot Roulette** | Win64 PE32+ | Godot 3/4 | M4 Pro (macOS) | Playable | 120 FPS | — | [Visual demos](#visual-demos) |
-| **Level Up Game Shop** | Win64 PE32+ | Godot 3/4 | M4 Pro (macOS) | In-game | — | — | [Screenshot](godot_levelup_demo.jpg) |
-| **One-armed cook** | Win64 PE32+ (78 MB + 13 DLLs) | UE4/5 · D3D11 SM5 deferred · EOS + Steamworks | M4 Pro (macOS) | In-game | — | — | [Screenshot](ue4_oac_demo.jpg) |
-| **R.E.P.O.** | Win64 PE32+ · Steam `3241660` | Unity 6 (`6000.3.28f1`) · Mono · D3D11 SM5 → Metal · PhysX 4.1.2 | M4 Pro (macOS) | In-game | — | Menus, tutorial, single player and a private online lobby work up to an activated extraction point. The microphone is captured in an online match (recorded audio). Not tested: a second player, voice between players, a full extraction. Outdoor scenes are GPU-heavy | [Menu](unity_repo_menu.jpg) · [Gameplay](unity_repo_gameplay.jpg) |
-| **Lethal Company** | Win64 PE32+ · Steam `1966720` | Unity 2022.3 (`2022.3.62f2`) · Mono · HDRP D3D11 SM5 → Metal | M4 Pro (macOS) | In-game | — | Two local copies tested over LAN: joining, landing, voice in both directions (recorded audio in place of a microphone). Hosting through Steam works alone; joining over Steam not tested. Global and local volumetric fog are drawn; the game pauses about 10 s while a moon is generated | [Menu](unity_lc_menu.jpg) · [Ship](unity_lc_ingame.jpg) · [Exterior](unity_lc_exterior.jpg) |
-| **Phasmophobia** | Win64 PE32+ · Steam `739630` | Unity 6 (`6000.0.71f1`) · IL2CPP · D3D11 SM5 → Metal | M4 Pro (macOS) | In-game | — | Menus, options, a full solo contract and a contract from a private online room work, up to the debriefing. Vivox voice connects and sends (recorded audio in place of a microphone); hearing a second player, ghost answers to speech and the tutorial are not tested. Build with `libRecognissimo.dll`, `opus_egpv.dll` and `AudioIn.dll` as extra modules | [Splash](unity_phasmo_splash.jpg) · [Gameplay](unity_phasmo_house.jpg) |
-| **Portal: Revolution** | Win64 PE32+ · Steam `601360` | Source · `libsteam_api.dylib` (Cloud, playtime, achievements) | M4 Pro (macOS) | Playable | — | Requires own Steam depots (`601361`, `601363`) | [GIF](portal_revolution_demo.gif) · [Steam](portal_revolution_steam_macos.jpg) · [Recipe](../scripts/build_portal_revolution.sh) |
-| **Team Fortress 2** | Win64 PE32+ (`tf_win64.exe` + 31 DLLs) · Steam `440` | Source · DXVK/MoltenVK · XAudio2 · CoreText GDI | M4 Pro (macOS) | In-game (alpha) | — | **`-insecure` only (no VAC)**; requires depots `441`, `232251` | [GIF](tf2_demo.gif) · [Steam](tf2_steam_macos.jpg) · [Recipe](../scripts/build_tf2.sh) |
-| **Portal** | Win32 PE32 | Source · D3D9 SM1–3 → Metal | M4 Pro (macOS) | In-game | — | — | [Visual demos](#visual-demos) |
-| **Portal 2** | Win32 PE32 | Source · D3D9 SM1–3 → Metal | M4 Pro (macOS) | In-game | — | — | [Visual demos](#visual-demos) |
+| Title | Hardware Tested | Status | Measured FPS | Known Issues | Proof |
+| --- | --- | --- | --- | --- | --- |
+| **Buckshot Roulette** | M4 Pro (macOS) | Playable | 120 FPS | — | [Visual demos](#visual-demos) |
+| **Lethal Company** | M4 Pro (macOS) | In-game | — | LAN co-op & voice work; Steam join untested. ~10 s pause on moon gen | [Menu](unity_lc_menu.jpg) · [Ship](unity_lc_ingame.jpg) · [Exterior](unity_lc_exterior.jpg) |
+| **Level Up Game Shop** | M4 Pro (macOS) | In-game | — | — | [Screenshot](godot_levelup_demo.jpg) |
+| **One-armed cook** | M4 Pro (macOS) | In-game | — | — | [Screenshot](ue4_oac_demo.jpg) |
+| **Phasmophobia** | M4 Pro (macOS) | In-game | — | Solo/private lobby & Vivox send work; 2nd-player audio, ghost speech & tutorial untested. Extra DLLs: `libRecognissimo.dll`, `opus_egpv.dll`, `AudioIn.dll` | [Splash](unity_phasmo_splash.jpg) · [Gameplay](unity_phasmo_house.jpg) |
+| **Portal** | M4 Pro (macOS) | In-game | — | — | [Visual demos](#visual-demos) |
+| **Portal 2** | M4 Pro (macOS) | In-game | 155–200 FPS | — | [Visual demos](#visual-demos) |
+| **Portal: Revolution** | M4 Pro (macOS) | Playable | — | Requires depots `601361`, `601363` | [GIF](portal_revolution_demo.gif) · [Steam](portal_revolution_steam_macos.jpg) · [Recipe](../scripts/build_portal_revolution.sh) |
+| **R.E.P.O.** | M4 Pro (macOS) | In-game | — | Solo/private lobby & mic work; 2nd player, voice chat & full extract untested. GPU-heavy outdoors | [Menu](unity_repo_menu.jpg) · [Gameplay](unity_repo_gameplay.jpg) |
+| **Schedule I** | M4 Pro (macOS) | In-game | 60–67 FPS | Solo intro & RV spawn work (walk, look, phone). White Steam avatar; co-op & full progression untested | [Menu](unity_schedule1_menu.jpg) · [Gameplay](unity_schedule1_gameplay.jpg) · [Phone](unity_schedule1_phone.jpg) |
+| **Team Fortress 2** | M4 Pro (macOS) | In-game (alpha) | — | **`-insecure` only (no VAC)**; depots `441`, `232251` | [GIF](tf2_demo.gif) · [Steam](tf2_steam_macos.jpg) · [Recipe](../scripts/build_tf2.sh) |
 
 > **Need reproducible numbers?** See the benchmark protocol in [DEEP_DIVE.md](DEEP_DIVE.md#benchmark-protocol-reproducible) to contribute FPS, 1% lows, RAM/CPU, and compile-time comparisons against Rosetta 2, CrossOver, and Parallels.
 
@@ -40,6 +41,14 @@ All captures below were recorded on a MacBook Pro M4 Pro running native ARM64 Me
 | ![R.E.P.O. main menu on Apple Silicon Metal](unity_repo_menu.jpg) | ![R.E.P.O. gameplay on Apple Silicon Metal](unity_repo_gameplay.jpg) |
 
 Unity 6000.3.28f1 via native ARM64 `Mono`, D3D11 SM5 to Metal, PhysX 4.1.2, and `libsteam_api.dylib`.
+
+### Unity 2022.3 — Schedule I
+
+| Main menu | In-game | Phone UI |
+| --- | --- | --- |
+| ![Schedule I main menu on Apple Silicon Metal](unity_schedule1_menu.jpg) | ![Schedule I RV gameplay on Apple Silicon Metal](unity_schedule1_gameplay.jpg) | ![Schedule I phone UI with DOF blur on Apple Silicon Metal](unity_schedule1_phone.jpg) |
+
+Unity 2022.3.62f2 (`IL2CPP`), D3D11 SM5 to Metal, ~60–67 FPS at `1800×1169` on M4 Pro.
 
 ### Source (Win64) — Team Fortress 2
 
