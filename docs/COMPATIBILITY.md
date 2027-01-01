@@ -10,6 +10,7 @@ Public tracker of games, engines, and binary formats tested with **x64-mac-recom
 
 | Title | Hardware Tested | Status | Measured FPS | Known Issues | Proof |
 | --- | --- | --- | --- | --- | --- |
+| **Among Us** | M4 Pro (macOS) | Boots | — | Smoke-tested 25 s (1,984 frames, 2 scene loads, no crash). EOS offline fallback error, Discord stub; matches & screenshot pending | Log only |
 | **Buckshot Roulette** | M4 Pro (macOS) | Playable | 120 FPS | — | [Visual demos](#visual-demos) |
 | **Lethal Company** | M4 Pro (macOS) | In-game | — | LAN co-op & voice work; Steam join untested. ~10 s pause on moon gen | [Menu](unity_lc_menu.jpg) · [Ship](unity_lc_ingame.jpg) · [Exterior](unity_lc_exterior.jpg) |
 | **Level Up Game Shop** | M4 Pro (macOS) | In-game | — | — | [Screenshot](godot_levelup_demo.jpg) |
