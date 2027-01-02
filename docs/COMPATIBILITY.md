@@ -10,11 +10,12 @@ Public tracker of games, engines, and binary formats tested with **x64-mac-recom
 
 | Title | Hardware Tested | Status | Measured FPS | Known Issues | Proof |
 | --- | --- | --- | --- | --- | --- |
-| **Among Us** | M4 Pro (macOS) | Boots | — | Smoke-tested 25 s (1,984 frames, 2 scene loads, no crash). EOS offline fallback error, Discord stub; matches & screenshot pending | Log only |
+| **Among Us** | M4 Pro (macOS) | Boots | 120 FPS | Stalls at 0% loading after EOS offline fallback (`UnrecognizedResponse`) & Addressables check; Discord stub | [Loading](unity_among_us_loading.jpg) |
 | **Buckshot Roulette** | M4 Pro (macOS) | Playable | 120 FPS | — | [Visual demos](#visual-demos) |
 | **Lethal Company** | M4 Pro (macOS) | In-game | — | LAN co-op & voice work; Steam join untested. ~10 s pause on moon gen | [Menu](unity_lc_menu.jpg) · [Ship](unity_lc_ingame.jpg) · [Exterior](unity_lc_exterior.jpg) |
 | **Level Up Game Shop** | M4 Pro (macOS) | In-game | — | — | [Screenshot](godot_levelup_demo.jpg) |
 | **One-armed cook** | M4 Pro (macOS) | In-game | — | — | [Screenshot](ue4_oac_demo.jpg) |
+| **PEAK** | M4 Pro (macOS) | In-game | 15–29 FPS | Menu & airport spawn work (walk, look, mic/Photon Voice); some airport floors/counters missing. Managed Burst fallback; offline only | [Menu](unity_peak_menu.jpg) · [Airport](unity_peak_airport.jpg) · [Lobby](unity_peak_lobby.jpg) |
 | **Phasmophobia** | M4 Pro (macOS) | In-game | — | Solo/private lobby & Vivox send work; 2nd-player audio, ghost speech & tutorial untested. Extra DLLs: `libRecognissimo.dll`, `opus_egpv.dll`, `AudioIn.dll` | [Splash](unity_phasmo_splash.jpg) · [Gameplay](unity_phasmo_house.jpg) |
 | **Portal** | M4 Pro (macOS) | In-game | — | — | [Visual demos](#visual-demos) |
 | **Portal 2** | M4 Pro (macOS) | In-game | 155–200 FPS | — | [Visual demos](#visual-demos) |
@@ -50,6 +51,14 @@ Unity 6000.3.28f1 via native ARM64 `Mono`, D3D11 SM5 to Metal, PhysX 4.1.2, and 
 | ![Schedule I main menu on Apple Silicon Metal](unity_schedule1_menu.jpg) | ![Schedule I RV gameplay on Apple Silicon Metal](unity_schedule1_gameplay.jpg) | ![Schedule I phone UI with DOF blur on Apple Silicon Metal](unity_schedule1_phone.jpg) |
 
 Unity 2022.3.62f2 (`IL2CPP`), D3D11 SM5 to Metal, ~60–67 FPS at `1800×1169` on M4 Pro.
+
+### Unity 6 — PEAK & Among Us
+
+| PEAK main menu | PEAK airport spawn | PEAK lobby walk | Among Us loading |
+| --- | --- | --- | --- |
+| ![PEAK 3D main menu on Apple Silicon Metal](unity_peak_menu.jpg) | ![PEAK airport lobby spawn on Apple Silicon Metal](unity_peak_airport.jpg) | ![PEAK walking forward in airport lobby](unity_peak_lobby.jpg) | ![Among Us loading screen on Apple Silicon Metal](unity_among_us_loading.jpg) |
+
+**PEAK** (`6000.3.15f1`, Mono, managed Burst fallback, real Steamworks auth) runs ~29 FPS in menu and ~15–18 FPS in the airport (`1280×720`); **Among Us** (`2022.3.44f1`, IL2CPP) hits ~120 FPS on the loading screen but stalls at 0% without native `EOSSDK`.
 
 ### Source (Win64) — Team Fortress 2
 
