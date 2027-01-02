@@ -55,6 +55,46 @@ static int32_t mono_gchandle_icall_check_domain(uintptr_t handle) {
     return 1;
 }
 
+static uintptr_t mono_gchandle_icall_get_target_handle(void *obj, uintptr_t handle, int32_t type) {
+    typedef uintptr_t (*NewFn)(void *, int);
+    typedef uintptr_t (*WeakFn)(void *, int);
+    typedef void (*FreeFn)(uintptr_t);
+    NewFn new_fn = (NewFn)mono_sym("mono_gchandle_new_v2");
+    WeakFn weak_fn = (WeakFn)mono_sym("mono_gchandle_new_weakref_v2");
+    FreeFn free_fn = (FreeFn)mono_sym("mono_gchandle_free_v2");
+    if (!new_fn || !weak_fn) return 0;
+    if (type == -1) {
+        if (free_fn && handle) free_fn(handle & ~(uintptr_t)1);
+        uintptr_t h = obj ? new_fn(obj, 1) : 0;
+        return h ? (h | 1ULL) : 0ULL;
+    }
+    uintptr_t h = 0;
+    if (type == 0 || type == 1) h = weak_fn(obj, type == 1);
+    else h = new_fn(obj, 1); /* pin strong handles so Unity C++ never sees moved SGen objects */
+    return h ? (h | 1ULL) : 0ULL;
+}
+
+static void *mono_gchandle_icall_get_addr_pinned(uintptr_t handle) {
+    typedef void *(*GetFn)(uintptr_t);
+    typedef void *(*ClsFn)(void *);
+    typedef int (*RankFn)(void *);
+    typedef void *(*StrClsFn)(void);
+    typedef void *(*StrCharsFn)(void *);
+    typedef void *(*ArrAddrFn)(void *, int, uintptr_t);
+    GetFn get_fn = (GetFn)mono_sym("mono_gchandle_get_target_v2");
+    void *obj = (get_fn && handle) ? get_fn(handle & ~(uintptr_t)1) : NULL;
+    if (!obj) return NULL;
+    ClsFn cls_fn = (ClsFn)mono_sym("mono_object_get_class");
+    RankFn rank_fn = (RankFn)mono_sym("mono_class_get_rank");
+    StrClsFn str_cls_fn = (StrClsFn)mono_sym("mono_get_string_class");
+    StrCharsFn str_chars_fn = (StrCharsFn)mono_sym("mono_string_chars");
+    ArrAddrFn arr_addr_fn = (ArrAddrFn)mono_sym("mono_array_addr_with_size");
+    void *klass = cls_fn ? cls_fn(obj) : NULL;
+    if (klass && rank_fn && arr_addr_fn && rank_fn(klass) > 0) return arr_addr_fn(obj, 1, 0);
+    if (klass && str_cls_fn && str_chars_fn && klass == str_cls_fn()) return str_chars_fn(obj);
+    return (uint8_t *)obj + 16; /* 64-bit MonoObject header is 16 bytes */
+}
+
 static void mono_register_compat_icalls(void) {
     static int done = 0;
     if (done) return;
@@ -66,6 +106,8 @@ static void mono_register_compat_icalls(void) {
     add_ic("System.Runtime.InteropServices.GCHandle::GetTarget", (const void *)mono_gchandle_icall_get_target);
     add_ic("System.Runtime.InteropServices.GCHandle::FreeHandle", (const void *)mono_gchandle_icall_free_handle);
     add_ic("System.Runtime.InteropServices.GCHandle::CheckCurrentDomain", (const void *)mono_gchandle_icall_check_domain);
+    add_ic("System.Runtime.InteropServices.GCHandle::GetTargetHandle", (const void *)mono_gchandle_icall_get_target_handle);
+    add_ic("System.Runtime.InteropServices.GCHandle::GetAddrOfPinnedObject", (const void *)mono_gchandle_icall_get_addr_pinned);
     typedef void (*LoadHookFn)(void (*)(void *, void *), void *);
     LoadHookFn install_hook = (LoadHookFn)mono_sym("mono_install_assembly_load_hook");
     if (install_hook) install_hook(mono_addressables_loaded, NULL);
@@ -247,14 +289,108 @@ static void mono_map_steam_fn(DllMapFn dmap, const char *name, const char *lib, 
     dmap(NULL, "steam_api64", name, lib, target);
     dmap(NULL, "steam_api64.dll", name, lib, target);
 }
+/* Safe stubs for optional/deprecated Steamworks flat exports dropped from Valve's newer macOS libsteam_api.dylib. */
+uint64_t rt_steam_host_ret0(void) { return 0; }
+uint64_t rt_steam_host_dummy_iface(void) { static uint64_t dummy; return (uint64_t)(uintptr_t)&dummy; }
+static void *g_steam_host_dl = NULL;
+/* SteamAPI_ISteamClient_* flat calls in macOS libsteam_api.dylib use its own SteamClient vtable
+ * (022/023), which mismatches older SteamClient020/021 pointers returned by CreateInterface. */
+void *rt_steam_host_create_interface(const char *ver) {
+    if (!g_steam_host_dl || !ver) return NULL;
+    typedef void *(*CreateFn)(const char *);
+    typedef void *(*ClientFn)(void);
+    CreateFn fn = (CreateFn)dlsym(g_steam_host_dl, "SteamInternal_CreateInterface");
+    if (strncmp(ver, "SteamClient0", 12) == 0) {
+        if (fn) {
+            for (int v = 25; v >= 20; v--) {
+                char cv[24];
+                snprintf(cv, sizeof(cv), "SteamClient%03d", v);
+                void *cl = fn(cv);
+                if (cl) return cl;
+            }
+        }
+        ClientFn sc = (ClientFn)dlsym(g_steam_host_dl, "SteamClient");
+        if (sc) return sc();
+    }
+    return fn ? fn(ver) : NULL;
+}
+
+static void *steam_latest_iface(const char *stem) {
+    if (!g_steam_host_dl) return NULL;
+    typedef void *(*AccFn)(void);
+    char sym[96];
+    for (int v = 40; v >= 1; v--) {
+        snprintf(sym, sizeof(sym), "SteamAPI_Steam%s_v%03d", stem, v);
+        AccFn fn = (AccFn)dlsym(g_steam_host_dl, sym);
+        if (fn) return fn();
+    }
+    return (void *)(uintptr_t)rt_steam_host_dummy_iface();
+}
+#define DEF_STEAM_GET_FALLBACK(stem) \
+    void *rt_steam_get_##stem(void *cl, int u, int p, const char *ver) { \
+        typedef void *(*Fn)(void *, int, int, const char *); \
+        Fn fn = g_steam_host_dl ? (Fn)dlsym(g_steam_host_dl, "SteamAPI_ISteamClient_GetISteam" #stem) : NULL; \
+        void *r = fn ? fn(cl, u, p, ver) : NULL; \
+        return r ? r : steam_latest_iface(#stem); \
+    }
+DEF_STEAM_GET_FALLBACK(UGC)
+DEF_STEAM_GET_FALLBACK(Input)
+DEF_STEAM_GET_FALLBACK(Inventory)
+DEF_STEAM_GET_FALLBACK(RemotePlay)
+DEF_STEAM_GET_FALLBACK(ParentalSettings)
+DEF_STEAM_GET_FALLBACK(Video)
+DEF_STEAM_GET_FALLBACK(Music)
+DEF_STEAM_GET_FALLBACK(Controller)
+DEF_STEAM_GET_FALLBACK(HTMLSurface)
+DEF_STEAM_GET_FALLBACK(AppList)
+DEF_STEAM_GET_FALLBACK(Parties)
+#undef DEF_STEAM_GET_FALLBACK
+
 static void mono_map_steam_compat(DllMapFn dmap, const char *path) {
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) return;
+    g_steam_host_dl = h;
     mono_map_steam_fn(dmap, "SteamAPI_ManualDispatch_GetNextCallback", "__Internal", "rt_steam_host_next_callback");
     mono_map_steam_fn(dmap, "SteamAPI_ISteamUtils_GetAPICallResult", "__Internal", "rt_steam_host_call_result");
+    mono_map_steam_fn(dmap, "SteamInternal_CreateInterface", "__Internal", "rt_steam_host_create_interface");
+    static const char *const fb_ifaces[] = {
+        "UGC", "Input", "Inventory", "RemotePlay", "ParentalSettings", "Video", "Music", "Controller", "HTMLSurface", "AppList", "Parties",
+    };
+    for (size_t i = 0; i < sizeof(fb_ifaces) / sizeof(fb_ifaces[0]); i++) {
+        char src[64], dst[64];
+        snprintf(src, sizeof(src), "SteamAPI_ISteamClient_GetISteam%s", fb_ifaces[i]);
+        snprintf(dst, sizeof(dst), "rt_steam_get_%s", fb_ifaces[i]);
+        mono_map_steam_fn(dmap, src, "__Internal", dst);
+    }
     /* Since SDK 1.58 SteamAPI_Init is an inline wrapper in Valve's headers and no longer exported. */
     if (!dlsym(h, "SteamAPI_Init") && dlsym(h, "SteamAPI_InitSafe"))
         mono_map_steam_fn(dmap, "SteamAPI_Init", path, "SteamAPI_InitSafe");
+    /* Steamworks.NET CSteamAPIContext.Init() fails if deprecated interface getters return NULL. */
+    static const char *const optional_iface[] = {
+        "SteamAPI_ISteamClient_GetISteamGameSearch",
+        "SteamAPI_ISteamClient_GetISteamMusicRemote",
+    };
+    for (size_t i = 0; i < sizeof(optional_iface) / sizeof(optional_iface[0]); i++) {
+        if (!dlsym(h, optional_iface[i]))
+            mono_map_steam_fn(dmap, optional_iface[i], "__Internal", "rt_steam_host_dummy_iface");
+    }
+    /* Avoid EntryPointNotFoundException for deprecated/optional Steamworks flat calls on newer macOS Steam libs. */
+    static const char *const optional_ret0[] = {
+        "SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck",
+        "SteamAPI_ISteamFriends_GetUserRestrictions",
+        "SteamAPI_ISteamFriends_SetPersonaName",
+        "SteamAPI_ISteamRemotePlay_BStartRemotePlayTogether",
+        "SteamAPI_ISteamGameServer_AssociateWithClan",
+        "SteamAPI_ISteamGameServer_ComputeNewPlayerCompatibility",
+        "SteamAPI_ISteamGameServer_SendUserConnectAndAuthenticate_DEPRECATED",
+        "SteamAPI_ISteamGameServer_SendUserDisconnect_DEPRECATED",
+        "SteamAPI_ISteamUser_InitiateGameConnection_DEPRECATED",
+        "SteamAPI_ISteamUser_TerminateGameConnection_DEPRECATED",
+    };
+    for (size_t i = 0; i < sizeof(optional_ret0) / sizeof(optional_ret0[0]); i++) {
+        if (!dlsym(h, optional_ret0[i]))
+            mono_map_steam_fn(dmap, optional_ret0[i], "__Internal", "rt_steam_host_ret0");
+    }
     /* Interface accessors carry a version (SteamAPI_SteamInput_v001). The flat methods of a library only match
      * its own version of the interface, so an older request gets the accessor this library has. */
     static const char *const ifaces[] = {
@@ -1646,8 +1782,8 @@ static int liveness_heap_cb(void *obj, void *klass, uintptr_t size, uintptr_t nu
                             void **refs, uintptr_t *offsets, void *data) {
     (void)size; (void)num; (void)refs; (void)offsets;
     MonoLivenessState *st = (MonoLivenessState *)data;
-    if (!obj || !klass) return 0;
-    if (!st->filter || (st->is_sub && st->is_sub(klass, st->filter, 0))) liveness_push(st, obj);
+    if (!obj || !klass || st->count >= st->cap) return 0; /* never realloc while world is stopped */
+    if (!st->filter || (st->is_sub && st->is_sub(klass, st->filter, 0))) st->items[st->count++] = obj;
     return 0;
 }
 static void m_unity_liveness_alloc(CPU64 *c, void *ud) {
@@ -1674,13 +1810,51 @@ static void m_unity_liveness_from_root(CPU64 *c, void *ud) {
         liveness_flush(c, st);
     }
 }
+typedef int (*MonoGcWalkFn)(int, int (*)(void *, void *, uintptr_t, uintptr_t, void **, uintptr_t *, void *), void *);
+static pthread_mutex_t g_liveness_mu = PTHREAD_MUTEX_INITIALIZER;
+static MonoLivenessState *g_liveness_walk_st = NULL;
+static MonoGcWalkFn g_liveness_walk_fn = NULL;
+static int g_liveness_prof_ready = 0;
+
+static void liveness_gc_event_cb(void *prof, int event, uint32_t generation, int is_serial) {
+    (void)prof; (void)generation; (void)is_serial;
+    /* MONO_GC_EVENT_POST_STOP_WORLD (7): all other threads are suspended so SGen's heap is consistent. */
+    if (event != 7) return;
+    MonoLivenessState *st = __atomic_load_n(&g_liveness_walk_st, __ATOMIC_ACQUIRE);
+    if (!st || !g_liveness_walk_fn) return;
+    __atomic_store_n(&g_liveness_walk_st, NULL, __ATOMIC_RELEASE);
+    g_liveness_walk_fn(0, liveness_heap_cb, st);
+}
+
 static void m_unity_liveness_from_statics(CPU64 *c, void *ud) {
     (void)ud;
     MonoLivenessState *st = (MonoLivenessState *)(uintptr_t)c->rcx;
     if (!st || !st->cb) return;
-    typedef int (*WalkFn)(int, int (*)(void *, void *, uintptr_t, uintptr_t, void **, uintptr_t *, void *), void *);
-    WalkFn walk = (WalkFn)mono_sym("mono_gc_walk_heap");
-    if (walk) walk(0, liveness_heap_cb, st);
+    typedef void *(*ProfCreateFn)(void *);
+    typedef void (*ProfSetGcFn)(void *, void (*)(void *, int, uint32_t, int));
+    typedef void (*GcCollectFn)(int);
+    /* Pre-allocate before stopping the world so liveness_heap_cb never calls realloc. */
+    if (st->cap < 65536) {
+        void **ni = (void **)realloc(st->items, 65536 * sizeof(void *));
+        if (ni) { st->items = ni; st->cap = 65536; }
+    }
+    pthread_mutex_lock(&g_liveness_mu);
+    if (!g_liveness_prof_ready) {
+        ProfCreateFn pcreate = (ProfCreateFn)mono_sym("mono_profiler_create");
+        ProfSetGcFn pset = (ProfSetGcFn)mono_sym("mono_profiler_set_gc_event_callback");
+        g_liveness_walk_fn = (MonoGcWalkFn)mono_sym("mono_gc_walk_heap");
+        if (pcreate && pset && g_liveness_walk_fn) {
+            void *ph = pcreate(NULL);
+            if (ph) { pset(ph, liveness_gc_event_cb); g_liveness_prof_ready = 1; }
+        }
+    }
+    GcCollectFn collect = (GcCollectFn)mono_sym("mono_gc_collect");
+    if (g_liveness_prof_ready && collect && st->items) {
+        __atomic_store_n(&g_liveness_walk_st, st, __ATOMIC_RELEASE);
+        collect(0);
+        __atomic_store_n(&g_liveness_walk_st, NULL, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&g_liveness_mu);
     liveness_flush(c, st);
 }
 static void m_unity_liveness_free(CPU64 *c, void *ud) {

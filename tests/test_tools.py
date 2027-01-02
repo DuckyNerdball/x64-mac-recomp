@@ -918,14 +918,18 @@ class TestRecompExe(unittest.TestCase):
             for dll in ("UnityPlayer.dll", "GameAssembly.dll"):
                 with open(os.path.join(il2, dll), "wb") as f:
                     f.write(self._make_fake_pe64(is_dll=True))
+            os.makedirs(os.path.join(il2, "SpaceGame_Data", "Plugins", "x86_64"))
+            with open(os.path.join(il2, "SpaceGame_Data", "Plugins", "x86_64", "lib_burst_generated.dll"), "wb") as f:
+                f.write(self._make_fake_pe64(is_dll=True))
             p1 = recomp_exe.analyze_exe(exe1)
             self.assertTrue(p1.is_unity)
             self.assertEqual(p1.unity_backend, "IL2CPP")
             self.assertEqual(os.path.basename(p1.unity_data_dir or ""), "SpaceGame_Data")
-            self.assertEqual(sorted(os.path.basename(x) for x in p1.guest_dlls), ["GameAssembly.dll", "UnityPlayer.dll"])
+            self.assertEqual(sorted(os.path.basename(x) for x in p1.guest_dlls), ["GameAssembly.dll", "UnityPlayer.dll", "lib_burst_generated.dll"])
 
             mono = os.path.join(d, "mono_game")
             os.makedirs(os.path.join(mono, "Indie_Data", "Managed"))
+            os.makedirs(os.path.join(mono, "Indie_Data", "Plugins", "x86_64"))
             os.makedirs(os.path.join(mono, "MonoBleedingEdge", "EmbedRuntime"))
             exe2 = os.path.join(mono, "Indie.exe")
             with open(exe2, "wb") as f:
@@ -934,12 +938,17 @@ class TestRecompExe(unittest.TestCase):
                 f.write(self._make_fake_pe64(is_dll=True))
             with open(os.path.join(mono, "MonoBleedingEdge", "EmbedRuntime", "mono-2.0-bdwgc.dll"), "wb") as f:
                 f.write(self._make_fake_pe64(is_dll=True))
+            with open(os.path.join(mono, "Indie_Data", "Plugins", "x86_64", "lib_burst_generated.dll"), "wb") as f:
+                f.write(self._make_fake_pe64(is_dll=True))
             p2 = recomp_exe.analyze_exe(exe2)
             self.assertTrue(p2.is_unity)
             self.assertEqual(p2.unity_backend, "Mono")
             # mono-2.0-bdwgc.dll is bridged natively via runtime/mono_bridge64.c, not lifted as guest x86_64
             self.assertNotIn("mono-2.0-bdwgc.dll", [os.path.basename(x) for x in p2.guest_dlls])
+            self.assertNotIn("lib_burst_generated.dll", [os.path.basename(x) for x in p2.guest_dlls])
             self.assertIn("UnityPlayer.dll", [os.path.basename(x) for x in p2.guest_dlls])
+            stage = recomp_exe.stage_game_dir(p2, os.path.join(d, "work_mono"))
+            self.assertFalse(os.path.exists(os.path.join(stage, "Indie_Data", "Plugins", "x86_64", "lib_burst_generated.dll")))
 
     def test_resolve_dropped_input_zip_folder_installer_and_vst2(self):
         import zipfile

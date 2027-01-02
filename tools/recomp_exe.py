@@ -547,7 +547,12 @@ def analyze_exe(exe_path: str) -> ExePlan:
                 low = fn.lower()
                 if low == "steam_api64.dll":
                     plan.needs_steam_dylib = True
-                if is_host_shimmed_dll(fn) or low in seen_dlls or low in ("libcef.dll", "chrome_elf.dll"):
+                if (
+                    is_host_shimmed_dll(fn)
+                    or low in seen_dlls
+                    or low in ("libcef.dll", "chrome_elf.dll")
+                    or (low == "lib_burst_generated.dll" and plan.is_unity and plan.unity_backend == "Mono")
+                ):
                     continue
                 full = os.path.join(d, fn)
                 if not os.path.isfile(full):
@@ -934,6 +939,13 @@ def stage_game_dir(plan: ExePlan, work_dir: str) -> str:
 
     # General Windows .exe: clone the whole game directory so embedded resources / sibling files stay accessible.
     package_macos_app.clone_tree_deref(plan.game_root, stage, skip, allow_external=False)
+    if plan.is_unity and plan.unity_backend == "Mono" and plan.unity_data_dir:
+        # Force managed Burst fallback; ARM64 Mono JIT cannot jump into x86-64 lib_burst_generated.dll.
+        rel_data = os.path.relpath(plan.unity_data_dir, plan.game_root)
+        for dp, _, fns in os.walk(os.path.join(stage, rel_data, "Plugins")):
+            for fn in fns:
+                if fn.lower() == "lib_burst_generated.dll":
+                    os.unlink(os.path.join(dp, fn))
     return stage
 
 
